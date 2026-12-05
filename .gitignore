@@ -1,0 +1,21 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.codegraph/
+# built panel: produced by `npm run build` in frontend/, shipped inside the wheel
+src/mrouteagent/static/
+*.spec
+.playwright-mcp/
+.mcp.json
+uv.lock
+pytest-of-*/
+.claude/
+.openidea/
+
+.qoder/
+.scratch/

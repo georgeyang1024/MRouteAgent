@@ -1,0 +1,3022 @@
+<script setup>
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, triggerRef, watch } from 'vue'
+import { api, listen, uploadFile, uploadImage } from '../api'
+import { t } from '../i18n'
+import { FINAL, fmtContext, fmtDuration, fmtTime, midEllipsis, promptSectionsText, turnText } from '../util'
+import { buildRows, findCall } from '../turnRows'
+import { followTrace, singleFlight } from '../traceStream'
+import { MAX_IMAGES, classifyFile, packDraft, shrinkImage, taskImages, unpackDraft } from '../images'
+import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceClock, insecureOriginGuide, insertAt, micUnavailable } from '../voice'
+import ChatTurn from '../components/ChatTurn.vue'
+import CopyMenu from '../components/CopyMenu.vue'
+import DiffModal from '../components/DiffModal.vue'
+import DirPicker from '../components/DirPicker.vue'
+import ImageThumb from '../components/ImageThumb.vue'
+import PromptSections from '../components/PromptSections.vue'
+import StatusBadge from '../components/StatusBadge.vue'
+import { copyText } from '../clipboard'
+import { askConfirm } from '../confirm'
+import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
+
+// -- the diff modal of an edit tool call ----------------------------------------
+// Held by the tool call's id and looked up in the current turns (DiffModal.vue).
+const diffId = ref('')      // the edit/write tool call whose diff is shown in the modal
+function openDiff(call) {
+  diffId.value = call.id
+}
+function closeDiff() {
+  diffId.value = ''
+}
+const diffCall = computed(() => {
+  if (!diffId.value) return null
+  for (const turn of turns.value) {
+    const c = findCall(turn.rows, diffId.value)
+    if (c) return c
+  }
+  return null
+})
+
+const props = defineProps({ id: String })
+
+// -- session list ------------------------------------------------------------
+const list = ref({ total: 0, items: [], running: 0, queued: 0 })
+const error = ref('')
+
+// -- client-started tasks and finished-but-unread sessions ----------------------
+// Only tasks sent by this browser are eligible to create a completion highlight.
+// Both lists are local to this browser, survive reloads, expire after three days,
+// and are bounded so old activity cannot accumulate indefinitely.
+const CLIENT_TASKS_KEY = 'chat.clientTasks'
+const UNREAD_DONE_KEY = 'chat.unreadDone'
+const CLIENT_RECORD_LIMIT = 50
+const CLIENT_RECORD_TTL = 3 * 24 * 60 * 60 * 1000
+
+function readClientRecords(key) {
+  const now = Date.now()
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || '[]')
+    if (!Array.isArray(value)) return []
+    return value.filter((x) => x && typeof x === 'object' && x.createdAt > now - CLIENT_RECORD_TTL)
+      .slice(-CLIENT_RECORD_LIMIT)
+  } catch { return [] }
+}
+function writeClientRecords(key, records) {
+  try { localStorage.setItem(key, JSON.stringify(records.slice(-CLIENT_RECORD_LIMIT))) } catch {}
+}
+
+const unreadDoneAt = new Map()
+const unreadDone = ref(new Set())
+function loadUnreadDone() {
+  const records = readClientRecords(UNREAD_DONE_KEY)
+  unreadDone.value = new Set(records.map((x) => x.sessionId).filter(Boolean))
+  unreadDoneAt.clear()
+  for (const x of records) unreadDoneAt.set(x.sessionId, x.createdAt)
+  writeClientRecords(UNREAD_DONE_KEY, records)
+}
+function saveUnreadDone() {
+  writeClientRecords(UNREAD_DONE_KEY, [...unreadDone.value].map((sessionId) => ({
+    sessionId, createdAt: unreadDoneAt.get(sessionId) || Date.now(),
+  })))
+}
+function addUnreadDone(sessionId) {
+  if (!sessionId || sessionId === props.id) return
+  unreadDone.value.add(sessionId)
+  unreadDoneAt.set(sessionId, Date.now())
+  while (unreadDone.value.size > CLIENT_RECORD_LIMIT) {
+    const oldest = [...unreadDone.value].sort((a, b) => (unreadDoneAt.get(a) || 0) - (unreadDoneAt.get(b) || 0))[0]
+    unreadDone.value.delete(oldest)
+    unreadDoneAt.delete(oldest)
+  }
+  saveUnreadDone()
+}
+
+function onGlobalStatus(ev) {
+  if (ev.type !== 'status' || !FINAL.includes(ev.data?.status)) return
+  const task = finishClientTask(ev.task_id)
+  if (task) addUnreadDone(task.sessionId || ev.session_id)
+}
+
+function rememberClientTask(taskId, sessionId) {
+  if (!taskId || !sessionId) return
+  const records = readClientRecords(CLIENT_TASKS_KEY).filter((x) => x.taskId !== taskId)
+  records.push({ taskId, sessionId, createdAt: Date.now() })
+  writeClientRecords(CLIENT_TASKS_KEY, records)
+}
+function finishClientTask(taskId) {
+  if (!taskId) return null
+  const records = readClientRecords(CLIENT_TASKS_KEY)
+  const hit = records.find((x) => x.taskId === taskId) || null
+  writeClientRecords(CLIENT_TASKS_KEY, records.filter((x) => x.taskId !== taskId))
+  return hit
+}
+async function reconcileClientTask(taskId, sessionId) {
+  try {
+    const task = await api.get('/tasks/' + taskId)
+    if (!FINAL.includes(task.status)) return
+    const tracked = finishClientTask(taskId)
+    if (tracked) addUnreadDone(tracked.sessionId || sessionId)
+  } catch {}
+}
+
+loadUnreadDone()
+
+async function loadList() {
+  try {
+    list.value = await api.get('/sessions?' + new URLSearchParams({ source: 'chat', limit: 100 }))
+  } catch (e) {
+    error.value = e.message
+  }
+}
+let listTimer
+const loadListSoon = () => {
+  clearTimeout(listTimer)
+  listTimer = setTimeout(loadList, 200)
+}
+
+// sessions grouped by their working directory, the busiest folder first
+const folded = ref((() => {
+  try { return new Set(JSON.parse(localStorage.getItem('chat.folded') || '[]')) } catch { return new Set() }
+})())
+
+// the whole sessions drawer folds against the left edge, dsh-style: a thin
+// vertical strip with an arrow stays clickable to bring it back
+const drawerFolded = ref((() => {
+  try { return localStorage.getItem('chat.drawerFolded') === '1' } catch { return false }
+})())
+
+function toggleDrawer() {
+  drawerFolded.value = !drawerFolded.value
+  try { localStorage.setItem('chat.drawerFolded', drawerFolded.value ? '1' : '0') } catch {}
+}
+
+function toggleFold(cwd) {
+  if (folded.value.has(cwd)) folded.value.delete(cwd)
+  else folded.value.add(cwd)
+  try { localStorage.setItem('chat.folded', JSON.stringify([...folded.value])) } catch {}
+}
+
+const groups = computed(() => {
+  const byCwd = new Map()
+  for (const s of list.value.items) {
+    if (!byCwd.has(s.cwd)) byCwd.set(s.cwd, [])
+    byCwd.get(s.cwd).push(s)
+  }
+  return [...byCwd.entries()]
+    .map(([cwd, items]) => ({
+      cwd,
+      name: cwd.split(/[\\/]/).filter(Boolean).pop() || cwd,
+      items, // the API returns them newest first
+    }))
+    .sort((a, b) => Math.max(...b.items.map((x) => x.updated_at)) - Math.max(...a.items.map((x) => x.updated_at)))
+})
+
+// -- the new-session dialog --------------------------------------------------
+// Both "＋ 新建对话" and a folder's "＋" open it: the settings a conversation
+// starts with are chosen while it does not exist yet, so no message goes to a
+// session built on defaults nobody was shown. The dialog opens with what the
+// service would have used on its own (GET /sessions/defaults) and sends back
+// only the switches the person actually changed — clicking through it must not
+// overwrite the skill switches the folder keeps for its conversations.
+const creating = ref(false)
+const browsing = ref(false) // the directory picker, standing in for the dialog
+const formError = ref('')
+// Two to a row, in pairs: modify-and-execute · background shell, memory ·
+// images (ADR 0054), schedules · agents, then the instruction files right
+// above MCP and Skills; in each of those three pairs the system's comes
+// first, the project's second. `wide` would give a switch a row of its own
+// (none has one now); `off` marks a switch whose missing default means off
+// (the image switch, ADR 0053) rather than on.
+const generationConfigured = ref({ image: false, video: false })
+const NEW_SWITCHES = [
+  { key: 'modify_exec', label: 'chat.modifyExecSwitch', hint: 'chat.modifyExecSwitchHint' },
+  { key: 'bash_bg', label: 'chat.bashBgSwitch', hint: 'chat.bashBgSwitchHint' },
+  { key: 'memory', label: 'chat.memorySwitch', hint: 'chat.memorySwitchHint' },
+  { key: 'vision', label: 'chat.visionSwitch', hint: 'chat.visionSwitchHint', off: true },
+  { key: 'image_gen', label: 'chat.imageGenSwitch', hint: 'chat.imageGenSwitchHint', off: true },
+  { key: 'video_gen', label: 'chat.videoGenSwitch', hint: 'chat.videoGenSwitchHint', off: true },
+  { key: 'schedules', label: 'chat.schedulesSwitch', hint: 'chat.schedulesSwitchHint' },
+  { key: 'tasks', label: 'chat.tasksSwitch', hint: 'chat.tasksSwitchHint' },
+  { key: 'system_instructions', label: 'chat.systemInstructionsSwitch', hint: 'chat.systemInstructionsSwitchHint' },
+  { key: 'project_instructions', label: 'chat.projectInstructionsSwitch', hint: 'chat.projectInstructionsSwitchHint' },
+  { key: 'system_mcp', label: 'chat.systemMcpSwitch', hint: 'chat.systemMcpSwitchHint' },
+  { key: 'project_mcp', label: 'chat.projectMcpSwitch', hint: 'chat.projectMcpSwitchHint' },
+  { key: 'system', label: 'chat.systemSwitch', hint: 'chat.systemSwitchHint' },
+  { key: 'skills', label: 'chat.skillsSwitch', hint: 'chat.skillsSwitchHint' },
+]
+// The conversation settings dialog shows the same pairs, two to a row, except
+// the MCP and Skills switches: each of those keeps a row of its own for its
+// list button. Its modify-and-execute switch says what changing it costs.
+const LISTED_SWITCHES = ['project_mcp', 'system_mcp', 'skills', 'system']
+const visibleNewSwitches = computed(() => NEW_SWITCHES.filter((s) => !s.key.endsWith('_gen') || generationConfigured.value[s.key === 'image_gen' ? 'image' : 'video']))
+const TUNE_SWITCHES = computed(() =>
+  visibleNewSwitches.value
+    .filter((s) => !LISTED_SWITCHES.includes(s.key))
+    .map((s) => (s.key === 'modify_exec' ? { ...s, hint: 'chat.tuningHint' } : s))
+)
+// Quick combinations above the switches: the defaults endpoint's own answer,
+// nothing at all, the editing core, that plus agents and schedules, or every
+// switch. Only "every switch" turns images on (ADR 0053); memory comes with
+// "regular" and "every switch" (ADR 0054).
+const SWITCH_PRESETS = [
+  { key: 'default', keys: null },
+  { key: 'chat', keys: [] },
+  { key: 'basic', keys: ['modify_exec', 'bash_bg'] },
+  { key: 'standard', keys: ['modify_exec', 'bash_bg', 'project_instructions', 'system_instructions', 'memory'] },
+  { key: 'regular', keys: ['modify_exec', 'bash_bg', 'project_instructions', 'system_instructions', 'tasks', 'schedules', 'memory'] },
+  { key: 'max', keys: 'all' },
+]
+// A switch's starting value in the defaults: on unless said off — except a
+// default-off switch, which is on only when said so.
+const defaultOn = (d, s) => (s.off ? d[s.key] === true : d[s.key] !== false)
+function applyPreset(p) {
+  if (!form.defaults) return
+  if (p.keys === null) form.switches = Object.fromEntries(visibleNewSwitches.value.map((s) => [s.key, defaultOn(form.defaults, s)]))
+  else {
+    const on = p.keys === 'all' ? visibleNewSwitches.value.map((s) => s.key) : p.keys
+    form.switches = Object.fromEntries(visibleNewSwitches.value.map((s) => [s.key, on.includes(s.key)]))
+  }
+}
+// The model choice is one value in the picker: 'auto:<order>' = an automatic
+// sort mode, 'm:<id>' = pinned to that model. A new session opens with the
+// system's current order (model_sort_chat). Both the new-session dialog and
+// the chat header use it, so they cannot drift apart.
+const form = reactive({ cwd: '', title: '', choice: '', lastModel: null, defaults: null, switches: {}, limits: limitsDraft() })
+
+// The step limit and the compaction threshold of a conversation, as the
+// new-chat and settings dialogs edit them (ADR 0059): each is either a number
+// of its own or follows the chat settings' default, and one "follow default"
+// checkbox covers both. `steps` and `pct` are what the controls show — the
+// default while following — and `stepsFollow` / `pctFollow` say whether the
+// value is the conversation's own.
+function limitsDraft() {
+  return reactive({ steps: '', stepsFollow: true, pct: 85, pctFollow: true })
+}
+// Fill a draft from stored values: null (or missing) follows the default.
+function resetLimits(d, maxSteps = null, threshold = null) {
+  d.stepsFollow = maxSteps === null || maxSteps === undefined
+  d.steps = d.stepsFollow ? (systemSteps.value ?? '') : maxSteps
+  d.pctFollow = threshold === null || threshold === undefined
+  d.pct = Math.round((d.pctFollow ? systemThreshold.value : threshold) * 100)
+}
+// The checkbox: ticking puts both back on the defaults; unticking keeps the
+// values shown and makes them the conversation's own.
+function followLimits(d, on) {
+  if (on) resetLimits(d)
+  else { d.stepsFollow = false; d.pctFollow = false }
+}
+// What the draft stores: null follows the default; an emptied step field does too.
+function limitsBody(d) {
+  const n = d.steps === '' || d.steps === null ? null : Math.max(0, Math.floor(Number(d.steps) || 0))
+  return { max_steps: d.stepsFollow ? null : n, compaction_threshold: d.pctFollow ? null : d.pct / 100 }
+}
+// The checkbox's words: the defaults it puts back.
+function followLimitsLabel() {
+  const steps = systemSteps.value === 0 ? t('chat.followNoLimit') : t('chat.followSteps', { n: systemSteps.value ?? '?' })
+  return t('chat.followDefaultBoth', { steps, pct: Math.round(systemThreshold.value * 100) })
+}
+let openSeq = 0 // which opening of the dialog a settings reply belongs to
+const createBlock = ref('') // why the conversation could not be created, shown as a dialog
+let defaultsSeq = 0 // a reply for a folder that has been typed over since is stale
+let cwdTimer
+
+async function loadDefaults() {
+  const seq = ++defaultsSeq
+  let d = null
+  try {
+    d = await api.get('/sessions/defaults?cwd=' + encodeURIComponent(form.cwd.trim()))
+  } catch {
+    // An older service has no defaults endpoint. Fall back to the chat
+    // settings' system defaults (the same keys the dialog there saves), so
+    // the switches still open with something real; the folder's inherited
+    // part is then simply unknown.
+    try {
+      const s = await api.get('/settings')
+      d = {
+        cwd: '',
+        project_mcp: s.default_session_mcp !== false,
+        // an older service reports no split system-MCP default: it follows the shared one
+        system_mcp: s.default_session_system_mcp !== undefined
+          ? s.default_session_system_mcp !== false
+          : s.default_session_mcp !== false,
+        skills: s.default_session_skills !== false,
+        system: s.default_session_system !== false,
+        schedules: s.default_session_schedules !== undefined ? s.default_session_schedules !== false : true,
+        tasks: s.default_session_tasks !== undefined ? s.default_session_tasks !== false : true,
+        bash_bg: s.default_session_bash_bg !== undefined ? s.default_session_bash_bg !== false : true,
+        vision: s.default_session_vision === true,
+        memory: s.default_session_memory !== false, // on unless switched off (ADR 0054)
+      }
+    } catch {}
+  }
+  if (!d || seq !== defaultsSeq) return
+  form.defaults = d
+  // "Last used model" shows only when a model was actually recorded; the
+  // backend returns null otherwise, which hides the option again.
+  form.lastModel = d.last_model || null
+  form.switches = Object.fromEntries(NEW_SWITCHES.map((s) => [s.key, defaultOn(d, s)]))
+  formError.value = ''
+}
+
+// The picker opens on the system's configured choice (default_chat_choice),
+// read fresh on every opening: it may have been changed in another tab or the
+// TUI since this page loaded. Until the reply is in the picker is empty and
+// disabled, so nothing stale can be created from. 'last' and 'random' are
+// offered whether or not they can be honoured; creating says so when not.
+async function openCreate(cwd = '') {
+  const seq = ++openSeq
+  form.cwd = cwd
+  form.title = ''
+  form.choice = ''
+  form.defaults = null
+  form.switches = {}
+  // A new conversation follows the chat defaults for its step limit and
+  // compaction threshold until a value is set here (ADR 0059). Unlike the
+  // switches, they do not depend on the folder: picking one keeps them.
+  resetLimits(form.limits)
+  formError.value = ''
+  creating.value = true
+  loadDefaults()
+  loadOcr()
+  await loadChoices()
+  if (seq !== openSeq || form.choice) return // reopened meanwhile, or already picked by hand
+  form.choice = defaultChoice.value === 'random' || defaultChoice.value === 'last'
+    ? defaultChoice.value
+    : 'auto:' + (defaultChatOrder.value || sortMode.value || 'high')
+}
+
+// The folder was typed or picked: the switches it hands down come with it.
+watch(() => form.cwd, () => {
+  clearTimeout(cwdTimer)
+  cwdTimer = setTimeout(loadDefaults, 250)
+})
+
+async function createSession() {
+  if (!form.choice) return // the system's choice has not arrived yet
+  formError.value = ''
+  const body = { cwd: form.cwd.trim() }
+  if (form.title.trim()) body.title = form.title.trim() // empty: the first message titles it
+  Object.assign(body, choiceBody(form.choice))
+  if (form.defaults) {
+    for (const s of visibleNewSwitches.value) {
+      if (!!form.switches[s.key] !== !!form.defaults[s.key]) body[s.key] = !!form.switches[s.key]
+    }
+    // The step limit and compaction threshold: a value of the conversation's
+    // own is sent, following the default is not (ADR 0059). 0 steps lifts the cap.
+    const limits = limitsBody(form.limits)
+    if (limits.max_steps !== null) body.max_steps = limits.max_steps
+    if (limits.compaction_threshold !== null) body.compaction_threshold = limits.compaction_threshold
+  }
+  try {
+    const created = await api.post('/sessions', body)
+    creating.value = false
+    // A title typed in the dialog becomes the first message's draft: it says
+    // what the conversation is about, so it starts in the editor, ready to send.
+    // Stored under the new id before the switch, or `open` would restore empty.
+    if (form.title.trim()) saveDraft(created.id, form.title.trim())
+    await loadList()
+    location.hash = '#/chat/' + created.id
+  } catch (e) {
+    // "Last used model" with nothing recorded (or its model deleted): a dialog
+    // says so, the form stays open to pick something else.
+    if (form.choice === 'last' && /no last-used model/.test(e.message)) createBlock.value = t('chat.noLastModel')
+    else formError.value = e.message
+  }
+}
+
+// -- current session ----------------------------------------------------------
+const session = ref(null)
+// Stored trace events, appended to and announced with triggerRef: they are never
+// changed in place, so deep reactivity would only cost (ADR 0048).
+const events = shallowRef([])
+// True from the moment a session is opened until its stored trace has been
+// replayed by the stream (the server marks that with a `caught_up` event).
+// While it lasts the conversation is hidden and a loading note is shown, so
+// the history does not pop onto the screen a few messages at a time.
+const loadingHistory = ref(false)
+const live = reactive({}) // task id -> text being streamed right now
+const draft = ref('')
+const now = ref(Date.now())
+const scroller = ref(null)
+let trace = null // the session's trace subscription (traceStream.js)
+// The stream has been down for a few seconds; the header says so (ADR 0048).
+const streamDown = ref(false)
+
+// -- following the stored trace -----------------------------------------------
+// traceStream.js pages through the backlog (the server caps one batch at 500
+// stored events, ADR 0019), resumes from the last stored event after a drop
+// instead of replaying everything, and drops what was seen (ADR 0048). Only
+// events of the session it was opened for get through.
+const TRACE_BATCH = 500
+
+function startStream(sid) {
+  if (!sid) return
+  trace = followTrace({
+    path: `/sessions/${sid}/stream`,
+    limit: TRACE_BATCH,
+    onEvent: (ev) => { if (sid === props.id) onEvent(ev) },
+    onCaughtUp: () => {
+      if (sid !== props.id) return
+      loadingHistory.value = false
+      reloadSession() // once for the whole replay, or for what a reconnect caught up on
+    },
+    onDown: (down) => { if (sid === props.id) streamDown.value = down },
+  })
+}
+function stopStream() {
+  trace?.stop()
+  trace = null
+  streamDown.value = false
+  clearTimeout(liveTimer)
+  liveTimer = null
+  pendingLive.clear()
+}
+
+// -- the model this session talks with -----------------------------------------
+// The choice is per session; empty means "follow the global default" (or no
+// default at all). The chosen model is tier 0 for this session's chat turns.
+const models = ref([])
+const systemSteps = ref(null) // the chat default step limit (0 = no limit), shown while following it
+const systemThreshold = ref(0.85) // the chat default compaction threshold (ADR 0059)
+// The system's automatic order for chat turns (model_sort_chat); the "follow system" choice uses it.
+const sortMode = ref('high')
+const defaultChoice = ref('high') // what a new chat's picker opens with
+// default_chat_choice when it names a sort order ('last' means the last-used
+// model, not a scheduler order — kept apart so the fallback below is right).
+const defaultChatOrder = computed(() =>
+  SORTS.includes(defaultChoice.value) ? defaultChoice.value : '')
+const SORTS = ['low', 'high', 'usage', 'delivery', 'speed']
+
+async function loadChoices() {
+  try {
+    const [ms, s] = await Promise.all([api.get('/models'), api.get('/settings')])
+    models.value = ms
+    sortMode.value = s.model_sort_chat || 'high'
+    defaultChoice.value = s.default_chat_choice || 'high'
+    const steps = Number(s.max_steps_chat)
+    systemSteps.value = s.max_steps_chat !== undefined && Number.isFinite(steps) ? steps : null
+    const threshold = Number(s.compaction_threshold_chat)
+    systemThreshold.value = threshold >= 0.2 && threshold <= 0.95 ? threshold : 0.85
+  } catch {}
+}
+// Defaults that arrive (or change) while a dialog is open: a draft following
+// them shows the new values.
+watch([systemSteps, systemThreshold], () => {
+  for (const d of [form.limits, tuneLimits]) {
+    if (d.stepsFollow) d.steps = systemSteps.value ?? ''
+    if (d.pctFollow) d.pct = Math.round(systemThreshold.value * 100)
+  }
+})
+
+// The picker's options, in order: the four automatic modes, then each model.
+// "Follow the system's order" is not an option: a session states its mode, and
+// a new session just opens with the system's current one.
+const pickerAuto = computed(() =>
+  SORTS.map((o) => ({ value: 'auto:' + o, label: t('chat.autoOrder_' + o) })))
+
+// The picker's model options: the models of open providers only. A closed
+// provider's models are not selectable (the model settings page still lists
+// them); checkPinned and checkVision keep the full list so a pin made before
+// the provider closed is still named and refused.
+const selectableModels = computed(() => models.value.filter((m) => m.provider_enabled))
+
+// A picker value -> the API body fields: exactly one of model_id / auto_order.
+function choiceBody(choice) {
+  if (choice.startsWith('m:')) return { model_id: Number(choice.slice(2)) }
+  if (choice === 'last') return { last_model: true }
+  if (choice === 'random') return { random_model: true } // drawn and pinned by the service (ADR 0033)
+  return { auto_order: choice.slice('auto:'.length) }
+}
+
+// A session's stored choice -> the picker value. A session without its own
+// order follows the system's setting; it shows as that order.
+function sessionChoice(s) {
+  if (s.model_id) return 'm:' + s.model_id
+  return 'auto:' + (s.auto_order || sortMode.value || 'high')
+}
+
+function modelState(m) {
+  if (!m.enabled || !m.provider_enabled) return t('chat.modelDisabled')
+  if (m.cooldown_until > now.value / 1000) return t('chat.modelCooling')
+  return ''
+}
+
+// The picker label: the person's label when they set one, else provider/model.
+function pickName(m) {
+  const base = m.provider_name + '/' + m.model
+  const effort = effortShort(m) ? ' · 🧠 ' + effortShort(m) : ''
+  return (m.label ? m.label + ' · ' : '') + base + effort
+}
+
+// The model's thinking strength in picker-label form: just the level for the
+// common OpenAI-style field, the whole pair otherwise. '' when unset.
+function effortShort(m) {
+  if (!m.effort_param || !m.effort_value) return ''
+  return m.effort_param === 'reasoning_effort' ? m.effort_value : m.effort_param + '=' + m.effort_value
+}
+
+async function setModel(e) {
+  const value = e.target.value
+  const old = { model_id: session.value.model_id, auto_order: session.value.auto_order }
+  const body = choiceBody(value)
+  // Local state mirrors what the service stores: a pin clears the order.
+  session.value.model_id = body.model_id || null
+  session.value.auto_order = body.auto_order || null
+  try {
+    await api.put('/sessions/' + props.id, body)
+    error.value = ''
+  } catch (err) {
+    Object.assign(session.value, old)
+    error.value = err.message
+  }
+}
+
+// A message that would certainly fail is refused with a dialog before it is sent:
+// the pinned model is gone, disabled or cooling down, or the context is already past
+// its window. A full model (concurrency) is not refused: the turn waits for a slot.
+const pinnedBlock = ref('')
+function checkPinned() {
+  const id = session.value?.model_id
+  if (!id) return ''
+  const m = models.value.find((x) => x.id === id)
+  if (!m) return t('chat.pinnedGone')
+  if (!m.enabled || !m.provider_enabled) return t('chat.pinnedDisabled', { name: pickName(m) })
+  if (m.cooldown_until > Date.now() / 1000) {
+    return t('chat.pinnedCooling', { name: pickName(m), time: new Date(m.cooldown_until * 1000).toLocaleTimeString() })
+  }
+  if (context.value && context.value.window && m.context_window && context.value.tokens >= m.context_window) {
+    return t('chat.pinnedFull', { name: pickName(m) })
+  }
+  return ''
+}
+
+// -- images (ADR 0053) -------------------------------------------------------------
+// A vision model is one ticked "takes images"; it counts when it and its
+// provider are enabled, cooling down or not — the service's own test.
+const hasVisionModel = computed(() => models.value.some((m) => m.vision && m.enabled && m.provider_enabled))
+// A message with images that no model could answer is refused before sending,
+// like checkPinned(): the pinned model does not take images, or (automatic)
+// no enabled model does. A vision model cooling down is not refused: it waits.
+function checkVision() {
+  const id = session.value?.model_id
+  if (id) {
+    const m = models.value.find((x) => x.id === id)
+    return m && !m.vision ? t('chat.pinnedNoVision', { name: pickName(m) }) : ''
+  }
+  return hasVisionModel.value ? '' : t('chat.noVisionModel')
+}
+// Whether OCR is installed (GET /meta), shown beside the image switch: a model
+// that cannot see images reads them through it.
+const ocr = ref(null) // { available, install }
+async function loadGeneration() {
+  try {
+    const cards = await api.get('/generation')
+    generationConfigured.value = { image: !!cards.find((x) => x.kind === 'image' && x.configured), video: !!cards.find((x) => x.kind === 'video' && x.configured) }
+  } catch {}
+}
+async function loadOcr() {
+  try {
+    ocr.value = (await api.get('/meta')).ocr || null
+  } catch {}
+}
+
+// -- what this session's turns are given: MCP tools and skills --------------------
+// The switches belong to the session. Skills are the ones found for its working
+// directory; each can be switched off by name, and one switch turns them all off.
+const skills = ref([])
+const tuning = ref(false)
+// Where this conversation's skills and MCP config come from, shown in the
+// tuning dialog: the system skills directory and the repository's .mcp.json
+// (paths only; project files are not managed here).
+const paths = ref(null)
+// The project MCP servers (.mcp.json) of this session's repository, with their
+// connection state and tools; read-only, they are managed by editing the file.
+const projectMcp = ref([])
+// The system MCP side: the service's built-in task tools plus the downstream
+// servers configured on the System MCP page, with their connection state.
+const systemMcp = ref(null)
+async function loadSystemMcp() {
+  try {
+    const [meta, servers] = await Promise.all([api.get('/meta'), api.get('/downstream')])
+    systemMcp.value = { servers }
+  } catch (e) {
+    systemMcp.value = { servers: [] }
+  }
+}
+// The tuning dialog stays short: its lists (project MCP servers, project and
+// system skills) open in their own sub-dialog instead of growing inline.
+const subDialog = ref('') // '' | 'mcp' | 'skills' | 'system'
+function openSubDialog(which) {
+  subDialog.value = which
+  if (which === 'mcp') loadProjectMcp()
+  else if (which === 'sysmcp') loadSystemMcp() // fresh state every time
+  else loadSkills() // fresh list every time the pane opens
+}
+// A new scheduled task for this session: the "+" menu only creates one. The
+// existing ones are listed, and cancelled, in the activity dialog (ADR 0034).
+const schedError = ref('')
+const schedForm = reactive({ kind: 'cron', cron: '', at: '', interval_s: 60, prompt: '' })
+// The title field is edited against a local copy: stream events reload the
+// session while a turn runs, and a fresh copy would otherwise wipe typing.
+const titleDraft = ref('')
+const tuneLimits = limitsDraft() // the step limit and compaction threshold being edited (ADR 0059)
+let titleVersion = 0 // bumped on every committed rename
+// The settings dialog is draft-based (ADR 0032): the switches live in `draft`
+// until Save is pressed; closing the dialog throws the draft away. The switches
+// that change the next turn's prompt (tools or system prompt) and so reset the
+// LLM's prompt cache — the cache matches the request prefix byte for byte
+// (tools → system → messages), per the Anthropic/OpenAI caching docs.
+const CACHE_SWITCHES = ['modify_exec', 'bash_bg', 'schedules', 'tasks', 'project_mcp',
+  'system_mcp', 'skills', 'system', 'skills_off', 'project_instructions', 'system_instructions', 'vision', 'image_gen', 'video_gen', 'memory']
+// The stored value of a switch: these are off unless set, the others on unless set.
+const OFF_UNLESS_SET = ['skills', 'system', 'project_mcp', 'system_mcp', 'vision', 'image_gen', 'video_gen']
+function storedSwitch(o, k) {
+  if (k === 'skills_off') return [...(o.skills_off || [])].sort()
+  return OFF_UNLESS_SET.includes(k) ? !!o[k] : o[k] !== false
+}
+const tuneDraft = ref({})
+const saving = ref(false)
+const cacheWarn = ref(false) // the confirm dialog in front of the PUT
+
+function loadDraft() {
+  const o = session.value?.options || {}
+  tuneDraft.value = {
+    modify_exec: o.modify_exec !== false,
+    bash_bg: o.bash_bg !== false,
+    schedules: o.schedules !== false,
+    tasks: o.tasks !== false,
+    project_mcp: !!o.project_mcp,
+    system_mcp: !!o.system_mcp,
+    skills: !!o.skills,
+    system: !!o.system,
+    skills_off: [...(o.skills_off || [])],
+    project_instructions: o.project_instructions !== false,
+    system_instructions: o.system_instructions !== false,
+    vision: o.vision === true,
+    image_gen: o.image_gen === true,
+    video_gen: o.video_gen === true,
+    memory: o.memory !== false, // on unless switched off (ADR 0054)
+  }
+}
+
+// Whether saving would change anything that reaches the next turn's prompt.
+function draftTouchesCache() {
+  const o = session.value?.options || {}
+  return CACHE_SWITCHES.some((k) => {
+    const now = storedSwitch(o, k)
+    const next = k === 'skills_off' ? [...tuneDraft.value[k]].sort() : tuneDraft.value[k]
+    return JSON.stringify(now) !== JSON.stringify(next)
+  })
+}
+
+// The list of switches whose saving changes the prompt, for the warning text.
+function draftChangedNames() {
+  const names = { modify_exec: 'chat.modifyExecSwitch', bash_bg: 'chat.bashBgSwitch', schedules: 'chat.schedulesSwitch',
+    tasks: 'chat.tasksSwitch', project_mcp: 'chat.projectMcpSwitch', system_mcp: 'chat.systemMcpSwitch',
+    skills: 'chat.skillsSwitch', system: 'chat.systemSwitch', project_instructions: 'chat.projectInstructionsSwitch',
+    system_instructions: 'chat.systemInstructionsSwitch', vision: 'chat.visionSwitch', image_gen: 'chat.imageGenSwitch', video_gen: 'chat.videoGenSwitch', memory: 'chat.memorySwitch' }
+  const o = session.value?.options || {}
+  const out = []
+  for (const k of CACHE_SWITCHES) {
+    const now = storedSwitch(o, k)
+    const next = k === 'skills_off' ? [...tuneDraft.value[k]].sort() : tuneDraft.value[k]
+    if (JSON.stringify(now) !== JSON.stringify(next)) out.push(k === 'skills_off' ? t('chat.skillsSwitch') : t(names[k]))
+  }
+  return out
+}
+
+async function loadSkills() {
+  try {
+    skills.value = await api.get('/sessions/' + props.id + '/skills')
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    skillsReady.value = true // settled either way: the popup falls back to its empty states
+  }
+}
+
+async function loadPaths() {
+  try {
+    paths.value = await api.get('/sessions/' + props.id + '/paths')
+  } catch (e) {
+    paths.value = null
+  }
+}
+
+async function loadProjectMcp() {
+  try {
+    projectMcp.value = await api.get('/sessions/' + props.id + '/project-mcp')
+  } catch (e) {
+    projectMcp.value = []
+  }
+}
+
+function resetSchedForm() {
+  schedForm.kind = 'cron'
+  schedForm.cron = ''
+  schedForm.at = ''
+  schedForm.interval_s = 60
+  schedForm.prompt = ''
+}
+
+async function createSchedule() {
+  schedError.value = ''
+  const body = { prompt: schedForm.prompt.trim(), kind: schedForm.kind }
+  if (schedForm.kind === 'cron') body.cron = schedForm.cron.trim()
+  else if (schedForm.kind === 'once') {
+    // Accept either a datetime-local value ("YYYY-MM-DDTHH:MM") or plain text
+    // ("YYYY-MM-DD HH:MM"); normalise to the space form the backend expects.
+    let v = schedForm.at.trim()
+    if (v.includes('T')) v = v.replace('T', ' ')
+    body.at = v
+  } else if (schedForm.kind === 'interval') body.interval_s = Number(schedForm.interval_s)
+  try {
+    await api.post('/sessions/' + props.id + '/schedules', body)
+    schedError.value = ''
+    resetSchedForm()
+    menu.value = '' // the new one shows up in the activity count by itself
+  } catch (e) {
+    schedError.value = e.message
+  }
+}
+
+// -- activity (ADR 0034) ---------------------------------------------------------
+// What hangs on this conversation: its scheduled tasks, its background shells
+// and the AgentTasks its turns started. One mixed list, newest first, each
+// row cancellable. Nothing polls: the service sends an unstored `activity`
+// event on the session's stream when the list changes, and the snapshot is
+// read again. Only what is alive is listed, but a row that ends while the
+// dialog is open stays until it is closed, with its state and button changed.
+const activityCount = ref(0)
+const activityOpen = ref(false)
+const activityRows = ref([])
+const activityError = ref('')
+const activityExpanded = ref('') // key of the row whose detail is shown
+const shellPeeks = reactive({}) // bg id -> { loading, error, output, truncated, path }
+let activitySeq = 0
+let activityFirst = false // the next snapshot fills a dialog that was just opened
+
+const actKey = (it) => it.type + ':' + it.id
+const listedOnOpen = (it) => it.alive || (it.type === 'schedule' && it.status === 'disabled')
+
+async function loadActivity() {
+  const sid = props.id
+  if (!sid) return
+  const seq = ++activitySeq
+  let r
+  try {
+    r = await api.get('/sessions/' + sid + '/activity')
+  } catch (e) {
+    if (activityOpen.value) activityError.value = e.message
+    return
+  }
+  if (seq !== activitySeq || sid !== props.id) return // a newer read, or another session by now
+  activityCount.value = r.count || 0
+  if (activityOpen.value) mergeActivity(r.items || [])
+}
+
+function mergeActivity(items) {
+  const fresh = new Map(items.map((it) => [actKey(it), it]))
+  if (activityFirst) {
+    activityFirst = false
+    activityRows.value = items.filter(listedOnOpen).map((it) => ({ ...it, key: actKey(it) }))
+    return
+  }
+  const rows = activityRows.value
+  for (const row of rows) {
+    const it = fresh.get(row.key)
+    if (it) {
+      Object.assign(row, it)
+    } else if (row.alive || row.status === 'disabled') {
+      // Gone from the service while on screen: keep the row, say how it ended.
+      row.alive = false
+      if (row.type === 'schedule') row.status = !row.byMe && row.kind === 'once' ? 'fired' : 'cancelled'
+      else if (row.type === 'shell') row.status = 'killed'
+      else settleTaskRow(row)
+    }
+  }
+  const known = new Set(rows.map((r) => r.key))
+  for (const it of items) {
+    if (!known.has(actKey(it)) && it.alive) rows.push({ ...it, key: actKey(it) })
+  }
+  rows.sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+}
+
+// An AgentTask that left the list has ended: ask how.
+async function settleTaskRow(row) {
+  row.status = 'cancelled'
+  try {
+    const task = await api.get('/tasks/' + row.id)
+    row.status = task.status
+    row.started_at = task.started_at
+    row.finished_at = task.finished_at
+  } catch (e) { /* deleted with its session: cancelled is as close as it gets */ }
+}
+
+function openActivity() {
+  activityOpen.value = true
+  activityError.value = ''
+  activityExpanded.value = ''
+  activityRows.value = []
+  activityFirst = true
+  for (const k of Object.keys(shellPeeks)) delete shellPeeks[k]
+  loadActivity()
+}
+
+function toggleActivityRow(row) {
+  activityExpanded.value = activityExpanded.value === row.key ? '' : row.key
+  if (activityExpanded.value && row.type === 'shell') peekShell(row)
+}
+
+// The tail of a shell's output: read when the row opens and on "refresh",
+// never pushed (ADR 0034). Reading does not move the model's own cursor.
+async function peekShell(row) {
+  const peek = shellPeeks[row.id] || (shellPeeks[row.id] = { loading: false, error: '', output: '', truncated: false, path: '' })
+  peek.loading = true
+  try {
+    const r = await api.get('/sessions/' + props.id + '/shells/' + row.id)
+    Object.assign(peek, { output: r.output || '', truncated: !!r.truncated, path: r.path || '', error: '' })
+  } catch (e) {
+    peek.error = e.message
+  } finally {
+    peek.loading = false
+  }
+}
+
+// Cancel a row: delete the scheduled task, kill the shell's process group, or
+// cancel the AgentTask. No confirmation, and nothing is said in the conversation.
+async function cancelActivity(row) {
+  activityError.value = ''
+  row.busy = true
+  row.byMe = true
+  try {
+    if (row.type === 'schedule') await api.del('/schedules/' + row.id)
+    else if (row.type === 'shell') await api.post('/sessions/' + props.id + '/shells/' + row.id + '/kill')
+    else await api.post('/tasks/' + row.id + '/cancel')
+  } catch (e) {
+    activityError.value = e.message
+    row.byMe = false
+  } finally {
+    row.busy = false
+  }
+  loadActivity() // the event says the same; this covers a stream that is reconnecting
+}
+
+const ACT_ICONS = { schedule: '⏰', shell: '🖥', task: '🤖' }
+function actStatusText(row) {
+  if (row.type === 'schedule') {
+    return { active: t('chat.actWaiting'), disabled: t('chat.actDisabled'), fired: t('chat.actFired') }[row.status] || t('status.cancelled')
+  }
+  if (row.type === 'shell') {
+    if (row.status === 'running') return t('status.running')
+    if (row.status === 'exited') return t('chat.actExited', { code: row.returncode ?? '?' })
+    return t('status.cancelled')
+  }
+  return t('status.' + row.status)
+}
+function actTone(row) {
+  if (row.type === 'schedule') return { active: 'queued', fired: 'succeeded' }[row.status] || 'cancelled'
+  if (row.type === 'shell') {
+    if (row.status === 'running') return 'running'
+    if (row.status === 'exited') return row.returncode === 0 ? 'succeeded' : 'failed'
+    return 'cancelled'
+  }
+  return row.status
+}
+function scheduleRule(row) {
+  if (row.kind === 'cron') return 'cron ' + row.cron
+  if (row.kind === 'once') return t('chat.scheduleOnceAt', { time: fmtClock(row.at) })
+  return t('chat.scheduleEvery', { n: row.interval_s })
+}
+function fmtClock(ts) { // an absolute time: "in 3 minutes" has no word in fmtTime
+  if (!ts) return '—'
+  const d = new Date(ts * 1000)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+function actMeta(row) {
+  if (row.type === 'schedule') {
+    return scheduleRule(row) + (row.alive ? ` · ${t('chat.scheduleNextRun')} ${fmtClock(row.next_run)}` : '')
+  }
+  if (row.type === 'shell') {
+    return t('chat.actRan', { time: fmtDuration((row.ended_at || now.value / 1000) - row.created_at) })
+  }
+  if (!row.started_at) return fmtTime(row.created_at)
+  return t('chat.actRan', { time: fmtDuration((row.finished_at || now.value / 1000) - row.started_at) })
+}
+
+function openTuning() {
+  tuning.value = true
+  titleDraft.value = session.value?.title || ''
+  // 0 steps stays 0: it means no limit
+  resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null)
+  loadDraft()
+  loadSkills()
+  loadPaths()
+  loadProjectMcp()
+  loadSystemMcp()
+  loadOcr()
+}
+
+// -- the "+" menu under the editor -------------------------------------------------
+// A popover anchored to the button: the things to do to this conversation that
+// are not a message. `menu` is '' (closed), 'main' (the list), 'skills' (the
+// skills of the working directory, switched on and off for this session) or
+// 'schedules' (the form for a new scheduled task of this conversation).
+const menu = ref('')
+const menuBox = ref(null)
+const editor = ref(null)
+
+function toggleMenu() {
+  menu.value = menu.value ? '' : 'main'
+  if (menu.value) loadSkills()
+}
+// Open the form for a new scheduled task.
+function openSchedulesPane() {
+  menu.value = 'schedules'
+  schedError.value = ''
+}
+function closeMenuOutside(e) {
+  if (menu.value && !menuBox.value?.contains(e.target)) menu.value = ''
+}
+// Use a skill for the message: "/name" goes to its start, replacing a slash
+// command that is already there. The service attaches that skill's
+// instructions to the message when it is sent.
+function mentionSkill(skill) {
+  menu.value = ''
+  insertSkill(skill.name)
+}
+// Skill completion (ADR 0090): typing "/" at the start of the message opens
+// the list over the editor, what follows filters it by name. The draft drives
+// it, so it follows typing and deleting with no state of its own; the session's
+// skill list is fetched once, the first time the popup can open.
+const skillsReady = ref(false) // the fetch has settled, success or failure
+const completion = computed(() => completionList(draft.value, skills.value))
+watch(completion, (c) => {
+  if (c && !skillsReady.value) loadSkills()
+})
+const active = ref(0) // the highlighted item, moved with the arrow keys
+const dismissedQuery = ref(null) // Esc closes the list until the name field changes again; null = not dismissed
+// Open from the mention shape alone, without waiting for the fetch: while the
+// list is loading the popup shows a placeholder and Enter is held all the same,
+// so a half-typed mention can never be sent.
+const completionOpen = computed(() => !!(completion.value && completion.value.query !== dismissedQuery.value))
+watch(() => completion.value?.query, () => { active.value = 0 })
+// Leaving the mention shape — clearing the draft, a space, a whole rewrite —
+// also lifts the dismissal, so retyping the same name gets the list back.
+watch(draft, (d) => {
+  if (skillQuery(d) === null) dismissedQuery.value = null
+})
+const skillMenu = ref(null)
+watch(active, () => nextTick(() => {
+  skillMenu.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
+}))
+// One insert for both the "+" menu and the popup: "/name " replaces whatever
+// mention is being typed, the caret lands after it.
+function insertSkill(name) {
+  const { text, caret } = applySkill(draft.value, name)
+  draft.value = text
+  nextTick(() => {
+    editor.value?.focus()
+    editor.value?.setSelectionRange(caret, caret)
+  })
+}
+// The keys an open list takes over (↑/↓ move, Enter/Tab confirm, Esc close);
+// false lets the key keep its native job. An open list with no match keeps
+// Enter from sending a dangling mention.
+function takeCompletionKey(e) {
+  const action = keyAction(e.key)
+  if (!action) return false
+  e.preventDefault()
+  if (action === 'up' || action === 'down') {
+    active.value = moveActive(completion.value.items.length, active.value, action === 'up' ? -1 : 1)
+  } else if (action === 'confirm') {
+    const skill = completion.value.items[active.value]
+    if (skill) insertSkill(skill.name)
+  } else if (action === 'close') {
+    dismissedQuery.value = completion.value.query
+  }
+  return true
+}
+function compactNow() {
+  menu.value = ''
+  send('/compact')
+}
+
+// Skills are toggled in the draft; Save commits them with the rest (ADR 0032).
+function toggleSkill(skill) {
+  const off = new Set(draft.value.skills_off)
+  if (off.has(skill.name)) off.delete(skill.name)
+  else off.add(skill.name)
+  tuneDraft.value.skills_off = [...off].sort()
+}
+
+const skillOn = (skill) => !tuneDraft.value.skills_off.includes(skill.name)
+// The two groups of the tuning dialog, in the style of the MCP switches:
+// the project's skills and the system's, each under its own switch.
+const projectSkills = computed(() => skills.value.filter((s) => !s.system))
+const systemSkills = computed(() => skills.value.filter((s) => s.system))
+
+async function refreshSession() {
+  try {
+    const r = await api.post('/sessions/' + props.id + '/refresh')
+    session.value.options = r.options
+    loadDraft() // the rescan may have changed the cached skills/servers the draft was built from
+    await loadSkills()
+    await loadPaths()
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+}
+
+// Save the draft (ADR 0032): the title and the step limit go first (they cannot
+// reset the prompt cache), then the switches — after a warning when any of them
+// would change the next turn's prompt. `force` skips that warning: it is what
+// the warning dialog's confirm button passes, because re-running the same check
+// would just warn again — the draft is unchanged since the warning was shown.
+async function saveTuning(force = false) {
+  const title = titleDraft.value.trim()
+  if (title !== (session.value.title || '')) await rename()
+  const patch = Object.fromEntries(CACHE_SWITCHES.filter((k) => k !== 'skills_off').map((k) => [k, tuneDraft.value[k]]))
+  patch.skills_off = [...tuneDraft.value.skills_off].sort()
+  // The step limit and compaction threshold are not cache switches (ADR 0032,
+  // 0059) but they are part of the draft: null follows the chat default, a
+  // number is the conversation's own (0 steps lifts the cap).
+  Object.assign(patch, limitsBody(tuneLimits))
+  const commit = async () => {
+    saving.value = true
+    try {
+      await api.put('/sessions/' + props.id, patch)
+      session.value.options = { ...session.value.options, ...patch }
+      error.value = ''
+      cacheWarn.value = false
+      tuning.value = false
+    } catch (e) {
+      error.value = e.message
+      cacheWarn.value = false
+      tuning.value = false // the error line is behind the dialog
+    } finally {
+      saving.value = false
+    }
+  }
+  if (!force && draftTouchesCache()) cacheWarn.value = true
+  else await commit()
+}
+
+// -- state that survives tab switches -------------------------------------------
+// The chat view unmounts when you leave the tab, so the last-open session and
+// each session's scroll position live in localStorage and are restored here.
+const REMEMBER_KEY = 'chat.lastSession'
+const scrollKey = (sid) => 'chat.scroll.' + sid
+const pendingRestore = ref('')
+const pendingBottom = ref('')
+let restoreNext = false // the tab-return redirect reopens the last session where you left it
+
+function lastRemembered() {
+  try { return localStorage.getItem(REMEMBER_KEY) || '' } catch { return '' }
+}
+function rememberSession(sid) {
+  try { localStorage.setItem(REMEMBER_KEY, sid) } catch {}
+}
+function forgetSession(sid) {
+  try {
+    if (!sid || localStorage.getItem(REMEMBER_KEY) === sid) localStorage.removeItem(REMEMBER_KEY)
+  } catch {}
+}
+function saveScroll(sid, top) {
+  if (!sid) return
+  try { localStorage.setItem(scrollKey(sid), String(Math.round(top || 0))) } catch {}
+}
+function savedScroll(sid) {
+  try {
+    const v = Number(localStorage.getItem(scrollKey(sid)))
+    return Number.isFinite(v) ? Math.max(0, v) : 0
+  } catch { return 0 }
+}
+function saveCurrentScroll() {
+  if (props.id && scroller.value) saveScroll(props.id, scroller.value.scrollTop)
+}
+
+// The editor's unsent text, per session: switching sessions or tabs must not
+// wipe what was typed. It lives in localStorage like the scroll position, and
+// a watch on `draft` keeps the stored copy in step with every edit. The images
+// already uploaded for it are kept along, by id and size (ADR 0053).
+const DRAFTS_KEY = 'chat.drafts'
+function loadDrafts() {
+  try { return JSON.parse(localStorage.getItem(DRAFTS_KEY) || '{}') } catch { return {} }
+}
+function saveDraft(sid, text, images = []) {
+  if (sid == null) return
+  const drafts = loadDrafts()
+  const value = packDraft(text, images)
+  if (value) drafts[sid] = value
+  else delete drafts[sid]
+  try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts)) } catch {}
+}
+function savedDraft(sid) { // { text, images }
+  return unpackDraft(loadDrafts()[sid || ''])
+}
+// An upload that finished after its session was left joins that session's stored draft.
+function addToSavedDraft(sid, image) {
+  const d = savedDraft(sid)
+  if (d.images.some((im) => im.id === image.id) || d.images.length >= MAX_IMAGES) return
+  saveDraft(sid, d.text, [...d.images, image])
+}
+
+// -- the images of the message being written (ADR 0053) ------------------------------
+// Each one is shrunk and uploaded the moment it is added; the strip above the
+// editor shows it with its progress, and × takes it out. The list belongs to
+// the session on screen; uploads still running when it is left finish into
+// that session's stored draft.
+const attached = ref([]) // [{ key, sid, id, width, height, url, status, progress, error }]
+let imageSeq = 0
+const composerNote = ref(null) // { text, enable }: a note above the editor
+let pendingAdd = null // what to add once images are switched on: files, or 'pick'
+const filePicker = ref(null)
+const dropping = ref(false)
+let dragDepth = 0
+const visionOn = computed(() => session.value?.options?.vision === true)
+const doneImages = () => attached.value.filter((a) => a.status === 'done' && a.id)
+  .map((a) => ({ id: a.id, width: a.width, height: a.height }))
+const doneKey = computed(() => JSON.stringify(doneImages()))
+
+// An image the composer already holds by id: one restored from a draft or put
+// back by "take back", shown from the service.
+function storedItem(im) {
+  return reactive({ key: ++imageSeq, sid: props.id || '', id: im.id, width: im.width || 0, height: im.height || 0,
+    url: '', status: 'done', progress: 1, error: '' })
+}
+function dropItem(a) {
+  a.removed = true
+  if (a.url) URL.revokeObjectURL(a.url)
+}
+// Replace the composer's images (switching sessions, restoring a draft).
+function setAttached(images) {
+  for (const a of attached.value) {
+    a.detached = true // still uploading: it finishes into its session's stored draft
+    if (a.url) URL.revokeObjectURL(a.url)
+  }
+  attached.value = images.map(storedItem)
+}
+function removeImage(a) {
+  dropItem(a)
+  attached.value = attached.value.filter((x) => x !== a)
+}
+// A restored image whose file has expired cannot be sent: it shows grey and
+// counts as failed until it is taken out.
+function imageGone(a) {
+  if (a.status !== 'done') return
+  a.status = 'error'
+  a.error = t('chat.imageGone')
+}
+
+function uploadError(e) {
+  if (e.status === 413) return t('chat.imageTooBig')
+  if (e.status === 415) return t('chat.imageBadType')
+  return e.message
+}
+
+// Shrink (images.js) and upload one image, updating its thumbnail as it goes.
+async function startImage(file) {
+  const item = reactive({ key: ++imageSeq, sid: props.id || '', id: '', width: 0, height: 0, url: '',
+    status: 'shrinking', progress: 0, error: '' })
+  attached.value.push(item)
+  let shrunk
+  try {
+    shrunk = await shrinkImage(file)
+  } catch {
+    item.status = 'error'
+    item.error = t('chat.imageUnreadable', { name: file.name || '' })
+    return
+  }
+  if (item.removed) return
+  item.width = shrunk.width
+  item.height = shrunk.height
+  if (!item.detached) item.url = URL.createObjectURL(shrunk.blob)
+  item.status = 'uploading'
+  try {
+    const ext = shrunk.blob.type === 'image/png' ? 'png' : 'jpg'
+    const r = await uploadImage(shrunk.blob, 'image.' + ext, (f) => (item.progress = f))
+    if (item.removed) return
+    const image = { id: r.id, width: r.width || shrunk.width, height: r.height || shrunk.height }
+    if (item.detached) { // its session was left meanwhile
+      if (item.sid === props.id) {
+        if (attached.value.length < MAX_IMAGES && !attached.value.some((a) => a.id === image.id)) attached.value.push(storedItem(image))
+      } else addToSavedDraft(item.sid, image)
+      return
+    }
+    // the same picture twice is one image: keep the first
+    if (attached.value.some((a) => a !== item && a.id === image.id)) {
+      removeImage(item)
+      return
+    }
+    Object.assign(item, image, { status: 'done', progress: 1 })
+  } catch (e) {
+    item.status = 'error'
+    item.error = uploadError(e)
+  }
+}
+
+// Images pasted, dropped or picked. Refused while the session's image switch
+// is off: the note offers to turn it on, and then adds them.
+function addFiles(files) {
+  if (!session.value || !files.length) return
+  if (!visionOn.value && files.some((f) => classifyFile(f) === 'image')) {
+    pendingAdd = [...files]
+    composerNote.value = { text: t('chat.imageOff'), enable: true }
+    return
+  }
+  const notes = []
+  let room = MAX_IMAGES - attached.value.length
+  for (const file of files) {
+    const kind = classifyFile(file)
+    if (kind === 'heic') notes.push(t('chat.imageHeic'))
+    else if (kind === 'svg') notes.push(t('chat.imageSvg'))
+    else if (kind !== 'image') notes.push(t('chat.imageNotImage', { name: file.name || '' }))
+    else if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
+    else {
+      room--
+      startImage(file)
+    }
+  }
+  composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
+}
+
+// "Add images" in the + menu opens the file chooser — or, with images off, the note.
+function pickImages() {
+  menu.value = ''
+  if (!visionOn.value) {
+    pendingAdd = 'pick'
+    composerNote.value = { text: t('chat.imageOff'), enable: true }
+    return
+  }
+  filePicker.value?.click()
+}
+function onPicked(e) {
+  const files = [...(e.target.files || [])]
+  e.target.value = '' // picking the same file again still fires
+  addFiles(files)
+}
+
+// A paste with text is a text paste: Word and Excel put a picture of the
+// copied cells on the clipboard too. Only a paste with no text adds images.
+function onPaste(e) {
+  const dt = e.clipboardData
+  if (!dt || (dt.getData('text/plain') || '').trim()) return
+  let files = [...(dt.files || [])]
+  if (!files.length) files = [...(dt.items || [])].filter((i) => i.kind === 'file').map((i) => i.getAsFile()).filter(Boolean)
+  if (!files.length) return
+  e.preventDefault()
+  addFiles(files)
+}
+
+// Files dragged onto the composer; text dragged within the page is left alone.
+const dragsFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files')
+function onDragEnter(e) {
+  if (!dragsFiles(e)) return
+  e.preventDefault()
+  dragDepth++
+  dropping.value = true
+}
+function onDragOver(e) {
+  if (!dragsFiles(e)) return
+  e.preventDefault()
+  e.dataTransfer.dropEffect = 'copy'
+}
+function onDragLeave(e) {
+  if (!dragsFiles(e)) return
+  if (--dragDepth <= 0) {
+    dragDepth = 0
+    dropping.value = false
+  }
+}
+function onDrop(e) {
+  if (!dragsFiles(e)) return
+  e.preventDefault()
+  dragDepth = 0
+  dropping.value = false
+  addFiles([...e.dataTransfer.files])
+}
+// A file dropped beside the composer must not make the page (or the desktop
+// window) navigate to it.
+function guardFileDrop(e) {
+  if (!dragsFiles(e) || e.defaultPrevented) return
+  e.preventDefault()
+  if (e.type === 'dragover') e.dataTransfer.dropEffect = 'none'
+}
+
+// "Turn on" in the note: the session's image switch. It changes the next
+// turn's prompt (the images section and view_image), so like any such switch
+// in the settings dialog it is saved only after the cache-reset warning
+// (ADR 0032); cancelling leaves the note and the refused images as they were.
+const visionWarn = ref(false)
+function enableVision() {
+  visionWarn.value = true
+}
+// The warning's confirm: save the switch, then add the images that were refused.
+async function confirmEnableVision() {
+  saving.value = true
+  try {
+    await api.put('/sessions/' + props.id, { vision: true })
+    session.value.options = { ...session.value.options, vision: true }
+    composerNote.value = null
+    error.value = ''
+  } catch (e) {
+    composerNote.value = { text: e.message }
+    return
+  } finally {
+    saving.value = false
+    visionWarn.value = false
+  }
+  const todo = pendingAdd
+  pendingAdd = null
+  if (todo === 'pick') filePicker.value?.click()
+  else if (todo?.length) addFiles(todo)
+}
+
+// -- 语音输入（ADR 0060） ---------------------------------------------------------
+// 在输入框里长按空格说话、松开结束，录音交给服务端识别，文字插回录音前的光标处；
+// 录音不发给模型，也不保存。没有停留的语音模式：语音框只在打开麦克风、录音和识别的
+// 这几秒盖在输入框上。
+const micBlocked = micUnavailable() // '' 能用；'insecure'（局域网 http）或 'unsupported'
+// 局域网 http 打开时，＋ 菜单「语音输入」弹出引导框，教人开启把这个地址设为可信的浏览器开关；
+// micGuide 为 null 表示这个浏览器没有可用的开关（Firefox、Safari），框里只请人改用 Chrome 或 Edge。
+const panelOrigin = location.origin // 要填进浏览器开关的面板地址，如 http://192.168.1.5:8731
+const micGuide = micBlocked === 'insecure' ? insecureOriginGuide(navigator.userAgent, panelOrigin) : null
+const voiceGuideOpen = ref(false)
+const guideCopied = ref('') // 刚复制的是哪个地址，按钮上显示「已复制」
+async function copyGuideText(text) {
+  if (await copyText(text)) {
+    guideCopied.value = text
+    setTimeout(() => { if (guideCopied.value === text) guideCopied.value = '' }, 2000)
+  }
+}
+const asrStatus = ref(null) // GET /meta 的 asr：识别模型的状态
+// phase：'' 没在录；'starting' 打开麦克风；'recording' 录音中；'recognizing' 识别中；
+// 'blocked' 录不了，message 写原因，松开空格后改成输入框上方的提示
+const voice = reactive({ phase: '', seconds: 0, level: 0, message: '' })
+let recorder = null
+let voiceTimer = null
+let voiceCaret = null // 录音前输入框的 { value, start, end }，识别出的文字插回这里
+let releasedEarly = false // 麦克风还没打开就松开了
+let asrPoll = null // 下载中时刷新输入框上方的状态说明
+const editorPlaceholder = computed(() => {
+  if (dropping.value) return t('chat.imageDrop')
+  const base = busy.value ? t('chat.placeholderBusy') : t('chat.placeholder')
+  return micBlocked || !props.id ? base : base + t('chat.voiceHint')
+})
+
+async function loadAsr() {
+  try {
+    asrStatus.value = (await api.get('/meta')).asr || null
+  } catch {}
+  return asrStatus.value
+}
+const asrPct = (s) => (s && s.total ? Math.floor((s.downloaded * 100) / s.total) : 0)
+// 识别模型现在的状态，一句话；就绪时为 voiceReady。
+function asrText(s) {
+  if (!s) return ''
+  if (!s.runtime) return t('chat.voiceNoRuntime', { cmd: s.install })
+  if (s.state === 'downloading') return t('chat.voiceDownloading', { pct: asrPct(s) })
+  if (s.state === 'failed') return t('chat.voiceFailed', { error: s.error })
+  if (s.state === 'missing') return t('chat.voiceMissing', { cmd: s.download })
+  return t('chat.voiceReady')
+}
+// 录不了的原因；'' 表示能录。
+function voiceBlockReason() {
+  if (micBlocked) return t('chat.voice_' + micBlocked)
+  const s = asrStatus.value
+  if (s && (!s.runtime || s.state !== 'ready')) return asrText(s)
+  return ''
+}
+
+const spaceHold = new SpaceHold({
+  enabled: () => !micBlocked && !!session.value && !voice.phase,
+  onHold: (before) => startVoice(before),
+  onRelease: () => finishVoice(),
+})
+function onEditorKeyUp(e) {
+  spaceHold.keyup(e)
+}
+// 松开空格时焦点可能已不在输入框上（比如点了别处），整个页面的 keyup 也交过去。
+function onDocKeyUp(e) {
+  if (spaceHold.holding) spaceHold.keyup(e)
+}
+function onWindowBlur() {
+  spaceHold.blur()
+}
+function focusEditor(caret) {
+  nextTick(() => {
+    const el = editor.value
+    if (!el) return
+    el.focus()
+    if (caret != null) el.setSelectionRange(caret, caret)
+  })
+}
+
+// 按满 500ms：撤掉按下时插入的那个空格，打开麦克风开始录。
+async function startVoice(before) {
+  draft.value = before.value
+  voiceCaret = before
+  nextTick(() => editor.value?.setSelectionRange(before.start, before.end))
+  Object.assign(voice, { phase: 'starting', seconds: 0, level: 0, message: '' })
+  releasedEarly = false
+  api.post('/asr/warm').catch(() => {}) // 把识别器的加载藏在说话的这几秒里
+  await loadAsr()
+  const reason = voiceBlockReason()
+  if (reason) {
+    if (releasedEarly) blockedNote(reason)
+    else Object.assign(voice, { phase: 'blocked', message: reason })
+    return
+  }
+  if (releasedEarly) {
+    voice.phase = ''
+    return
+  }
+  const rec = new Recorder({ onLevel: (v) => (voice.level = v) })
+  try {
+    await rec.start()
+  } catch (e) {
+    rec.close()
+    const name = e?.name || ''
+    const why = name === 'NotAllowedError' || name === 'SecurityError' ? t('chat.voiceDenied')
+      : name === 'NotFoundError' ? t('chat.voiceNoDevice') : t('chat.voiceMicError', { error: e?.message || String(e) })
+    if (releasedEarly) blockedNote(why)
+    else Object.assign(voice, { phase: 'blocked', message: why })
+    return
+  }
+  if (releasedEarly || voice.phase !== 'starting') { // 第一次用时浏览器弹权限框，人多半已经松开了
+    rec.close()
+    voice.phase = ''
+    focusEditor()
+    return
+  }
+  recorder = rec
+  voice.phase = 'recording'
+  voiceTimer = setInterval(() => {
+    voice.seconds = recorder ? recorder.seconds() : 0
+    if (voice.seconds >= MAX_SECONDS) spaceHold.forceRelease() // 到 30 秒自动停止，等同松开
+  }, 100)
+}
+function blockedNote(reason) {
+  voice.phase = ''
+  voice.message = ''
+  const s = asrStatus.value
+  composerNote.value = { text: reason, voiceRetry: !!s && s.runtime && (s.state === 'failed' || s.state === 'missing') }
+  focusEditor()
+}
+// 松开空格（或到点、窗口失焦）：结束录音，交给识别。
+async function finishVoice() {
+  if (voice.phase === 'blocked') {
+    blockedNote(voice.message)
+    return
+  }
+  if (voice.phase === 'starting') {
+    releasedEarly = true
+    return
+  }
+  if (voice.phase !== 'recording' || !recorder) return
+  clearInterval(voiceTimer)
+  voiceTimer = null
+  const rec = recorder
+  recorder = null
+  const { wav, seconds } = rec.stop()
+  if (seconds < MIN_SECONDS) { // 误触
+    voice.phase = ''
+    focusEditor()
+    return
+  }
+  voice.phase = 'recognizing'
+  let caret = null
+  try {
+    const r = await uploadFile('/api/asr', wav, 'voice.wav')
+    const text = (r.text || '').trim()
+    if (text) caret = placeRecognized(text)
+    else composerNote.value = { text: t('chat.voiceNothing') }
+  } catch (e) {
+    composerNote.value = { text: t('chat.voiceAsrError', { error: e.message }) }
+  } finally {
+    voice.phase = ''
+    focusEditor(caret)
+  }
+}
+// 识别出的文字插到录音前的光标处（有选中时替换选中）；输入框的文字已经变了（切过会话）就接在末尾。
+function placeRecognized(text) {
+  const cur = draft.value
+  const at = voiceCaret && voiceCaret.value === cur ? voiceCaret : { start: cur.length, end: cur.length }
+  const { value, caret } = insertAt(cur, at.start, at.end, text)
+  draft.value = value
+  voiceCaret = null
+  return caret
+}
+
+// ＋ 菜单「语音输入」：告诉人怎么用、识别模型的状态，并把焦点放回输入框。
+async function showVoiceHelp() {
+  menu.value = ''
+  if (micBlocked === 'insecure') {
+    voiceGuideOpen.value = true
+    return
+  }
+  focusEditor()
+  await loadAsr()
+  showVoiceNote()
+}
+function showVoiceNote() {
+  const s = asrStatus.value
+  const head = t('chat.voiceHelp', { max: MAX_SECONDS })
+  composerNote.value = { text: head + ' ' + asrText(s), voice: true,
+    voiceRetry: !!s && s.runtime && (s.state === 'failed' || s.state === 'missing') }
+  clearTimeout(asrPoll)
+  if (s?.state === 'downloading') {
+    asrPoll = setTimeout(async () => {
+      if (!composerNote.value?.voice) return
+      await loadAsr()
+      if (composerNote.value?.voice) showVoiceNote()
+    }, 2000)
+  }
+}
+async function retryAsrDownload() {
+  try {
+    const r = await api.post('/asr/download')
+    asrStatus.value = r.asr || asrStatus.value
+  } catch (e) {
+    composerNote.value = { text: e.message }
+    return
+  }
+  showVoiceNote()
+}
+
+watch([draft, doneKey], () => saveDraft(props.id || '', draft.value, doneImages())) // every keystroke lands in storage
+let activeSid = '' // the session the editor's text belongs to, for saving on switch
+
+async function loadSession() {
+  if (!props.id) return
+  const v = titleVersion // a load started before a rename is stale: drop it, or it would reset the title
+  try {
+    const fresh = await api.get('/sessions/' + props.id)
+    if (v === titleVersion) session.value = fresh
+  } catch (e) {
+    session.value = null
+    error.value = e.message
+    if (lastRemembered() === props.id) { // the remembered session is gone; stop pointing at it
+      forgetSession(props.id)
+      error.value = ''
+      location.replace('#/chat')
+    }
+  }
+}
+
+// Statuses and counters live on the task rows. While the trace is being replayed
+// they are not read at all (once at the end); live, at most one read is in
+// flight and a burst of events adds one more (ADR 0048).
+const reloadSession = singleFlight(loadSession)
+
+// Streamed text is gathered and written into `live` at most every 100 ms
+// (ADR 0048): every write re-parses the whole reply as Markdown, replaces its
+// HTML and lays the page out again, and tokens arrive dozens a second.
+const LIVE_FLUSH_MS = 100
+const pendingLive = new Map() // task id -> { content, reasoning } not on screen yet
+let liveTimer = null
+function flushLive() {
+  liveTimer = null
+  for (const [id, add] of pendingLive) {
+    const cur = live[id] || (live[id] = { content: '', reasoning: '' })
+    if (add.content) cur.content += add.content
+    if (add.reasoning) cur.reasoning += add.reasoning
+  }
+  pendingLive.clear()
+  if (!loadingHistory.value) stickToBottom()
+}
+function dropLive(taskId) {
+  pendingLive.delete(taskId)
+  delete live[taskId]
+}
+
+function onEvent(ev) {
+  if (ev.type === 'activity') { // what hangs on this conversation changed (ADR 0034)
+    loadActivity()
+    return
+  }
+  if (ev.type === 'delta') {
+    if (ev.data.kind === 'reset') dropLive(ev.task_id)
+    else {
+      const add = pendingLive.get(ev.task_id) || { content: '', reasoning: '' }
+      add[ev.data.kind] += ev.data.text
+      pendingLive.set(ev.task_id, add)
+      liveTimer ||= setTimeout(flushLive, LIVE_FLUSH_MS)
+    }
+    return // the flush keeps the view at the bottom
+  }
+  if (ev.type === 'llm_call') dropLive(ev.task_id) // the call's full text arrives with it
+  events.value.push(ev)
+  triggerRef(events)
+  if (ev.type !== 'tool_result' && !loadingHistory.value) reloadSession()
+  if (!loadingHistory.value) stickToBottom() // while loading, the content is hidden anyway
+}
+
+async function open() {
+  stopStream()
+  saveCurrentScroll() // the outgoing session's position, before it is dropped
+  saveDraft(activeSid, draft.value, doneImages()) // the outgoing session's unsent text and images
+  activeSid = props.id || ''
+  composerNote.value = null
+  pendingAdd = null
+  pendingRestore.value = ''
+  pendingBottom.value = ''
+  events.value = []
+  turnCache.clear()
+  for (const k of Object.keys(live)) delete live[k]
+  session.value = null
+  activityOpen.value = false
+  activityCount.value = 0
+  loadingHistory.value = !!props.id // hidden behind the loading note until the trace is replayed
+  pinned.value = null
+  dismissed.value = null
+  loadChoices() // cooling states and the global default may have changed
+  if (!props.id) {
+    const remembered = lastRemembered()
+    if (remembered) {
+      restoreNext = true
+      location.replace('#/chat/' + remembered) // back on the tab: reopen the last session
+    }
+    draft.value = savedDraft('').text // the empty state has a draft of its own
+    setAttached([])
+    return
+  }
+  const saved = savedDraft(props.id) // this session's unsent text and images, if any
+  draft.value = saved.text
+  setAttached(saved.images)
+  rememberSession(props.id)
+  if (unreadDone.value.has(props.id)) { // opened: it has been read now
+    unreadDone.value.delete(props.id)
+    unreadDoneAt.delete(props.id)
+    saveUnreadDone()
+  }
+  if (restoreNext) { // returning to the tab: back to the saved reading position
+    pendingRestore.value = props.id
+    restoreNext = false
+  } else { // clicked a session in the list: show the latest content
+    pendingBottom.value = props.id
+  }
+  await loadSession()
+  if (session.value && folded.value.has(session.value.cwd)) toggleFold(session.value.cwd) // keep the open session visible
+  if (tuneAfterOpen) { // "Settings" from the list's menu on a session that was not open (ADR 0056)
+    if (session.value && tuneAfterOpen === props.id) openTuning()
+    tuneAfterOpen = ''
+  }
+  if (session.value) {
+    startStream(props.id)
+    loadActivity()
+  } else loadingHistory.value = false // nothing to load: show the empty state
+}
+watch(() => props.id, open)
+
+function stickToBottom(force = false) {
+  const el = scroller.value
+  if (!el) return
+  if (force || el.scrollHeight - el.scrollTop - el.clientHeight < 160) nextTick(() => (el.scrollTop = el.scrollHeight))
+}
+
+// -- the pinned card ------------------------------------------------------------
+// A user message that has scrolled out of sight is docked as a card at the top;
+// clicking jumps back to it, and the card then offers the next one above. The
+// × on the right dismisses it for the pointed-at message only — scrolling to
+// another message re-opens the card with the same dock animation. The card
+// itself stays mounted while scrolling; only its text rolls
+// over (direction-aware) when the pointed-at message changes.
+const pinned = ref(null) // { id, text } of the latest hidden user message
+const dismissed = ref(null) // id of the message the card was closed for; only this one stays hidden
+const rollDir = ref('next') // 'next' = pointing at a later message, 'prev' = earlier
+const pinTextEl = ref(null)
+
+function updatePinned() {
+  const el = scroller.value
+  if (!el) {
+    pinned.value = null
+    return
+  }
+  // A user message counts as scrolled out once its START is above the top edge:
+  // the reader can no longer see where it begins, even if its tail is on screen.
+  const top = el.getBoundingClientRect().top + 4
+  let last = null
+  for (const b of el.querySelectorAll('.turn .bubble.user')) {
+    if (b.getBoundingClientRect().top < top) last = b
+    else break // messages whose start is out of sight are always a prefix of the list
+  }
+  const turn = last && turns.value.find((x) => x.task.id === last.closest('.turn')?.dataset.task)
+  const line = turn && (turnText(turn.task) || '').trim().split('\n')[0]
+  if (!turn || !line) {
+    pinned.value = null
+    return
+  }
+  const prev = pinned.value
+  if (prev?.id === turn.task.id) return // no churn while scrolling within one message
+  if (dismissed.value === turn.task.id) { pinned.value = null; return } // closed for this one: stay hidden
+  dismissed.value = null // the card re-opens once it points at a different message
+  if (prev) {
+    const idx = (id) => turns.value.findIndex((x) => x.task.id === id)
+    rollDir.value = idx(turn.task.id) > idx(prev.id) ? 'next' : 'prev'
+  }
+  pinned.value = { id: turn.task.id, text: line.slice(0, 120) }
+}
+
+// One line, never two: CSS can only ellipsize the END, but the reader wants
+// both ends of the message. After the new text mounts, binary-search the
+// longest head+tail pair that fits the measured width around a middle '…'.
+function fitPinnedText() {
+  const el = pinTextEl.value
+  const full = pinned.value?.text || ''
+  if (!el) return
+  el.textContent = full
+  if (el.scrollWidth <= el.clientWidth) return // fits as is
+  const total = full.length
+  let lo = 0, hi = total, best = ''
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const head = full.slice(0, Math.ceil(mid / 2)).trimEnd()
+    const tail = full.slice(total - Math.floor(mid / 2)).trimStart()
+    const candidate = head + '……' + tail
+    el.textContent = candidate
+    if (el.scrollWidth <= el.clientWidth) { best = candidate; lo = mid + 1 }
+    else hi = mid - 1
+  }
+  el.textContent = best || '……'
+}
+watch(() => pinned.value?.id, () => nextTick(fitPinnedText))
+
+function jumpToPinned() {
+  if (!pinned.value) return
+  const turn = scroller.value
+    ?.querySelector(`.turn[data-task="${CSS.escape(pinned.value.id)}"]`)
+  if (!turn) return
+  // land just below the pinned bar, whatever height it happens to be right now
+  const bar = scroller.value.querySelector('.pin-bar')
+  turn.style.scrollMarginTop = ((bar?.offsetHeight || 0) + 6) + 'px'
+  turn.scrollIntoView({ behavior: 'smooth', block: 'start' }) // the scroll event re-picks the bar
+}
+
+function closePinned() {
+  if (!pinned.value) return
+  dismissed.value = pinned.value.id // hide for this message only; another one re-opens the card
+  pinned.value = null
+}
+
+let scrollSaveTimer
+function onScroll() {
+  updatePinned()
+  if (!props.id) return
+  clearTimeout(scrollSaveTimer)
+  scrollSaveTimer = setTimeout(() => saveScroll(props.id, scroller.value?.scrollTop || 0), 200)
+}
+
+let stopAll, tick
+onMounted(() => {
+  document.addEventListener('pointerdown', closeMenuOutside)
+  document.addEventListener('pointerdown', closeCtxOutside)
+  document.addEventListener('keydown', onCtxKey)
+  window.addEventListener('resize', fitPinnedText) // a refit keeps head and tail visible
+  window.addEventListener('dragover', guardFileDrop)
+  window.addEventListener('drop', guardFileDrop)
+  document.addEventListener('keyup', onDocKeyUp)
+  window.addEventListener('blur', onWindowBlur)
+  loadList()
+  loadChoices()
+  loadGeneration()
+  open()
+  stopAll = listen('/stream', (ev) => {
+    if (ev.type === 'status') {
+      onGlobalStatus(ev)
+      loadListSoon()
+    }
+  })
+  tick = setInterval(() => (now.value = Date.now()), 1000)
+})
+onUnmounted(() => {
+  document.removeEventListener('pointerdown', closeMenuOutside)
+  document.removeEventListener('pointerdown', closeCtxOutside)
+  document.removeEventListener('keydown', onCtxKey)
+  window.removeEventListener('resize', fitPinnedText)
+  window.removeEventListener('dragover', guardFileDrop)
+  window.removeEventListener('drop', guardFileDrop)
+  document.removeEventListener('keyup', onDocKeyUp)
+  window.removeEventListener('blur', onWindowBlur)
+  spaceHold.cancel()
+  clearInterval(voiceTimer)
+  clearTimeout(asrPoll)
+  recorder?.close() // 录音中离开：关掉麦克风，录音丢弃
+  recorder = null
+  saveCurrentScroll()
+  saveDraft(props.id || '', draft.value, doneImages()) // leaving the tab: the text and images stay with the session
+  setAttached([])
+  stopStream()
+  stopAll?.()
+  clearInterval(tick)
+  clearTimeout(listTimer)
+  clearTimeout(cwdTimer)
+  clearTimeout(scrollSaveTimer)
+})
+
+// Fold each turn's flat events into rows: a model call carries its tool calls,
+// and each tool call is paired with the result that arrived for it.
+// A session runs one turn at a time. Of its unfinished tasks the oldest is the
+// turn in progress; the others are messages sent meanwhile, waiting their turn.
+// They are listed above the editor, not in the conversation, until they start.
+const waiting = computed(() => (session.value?.tasks || []).filter((task) => !FINAL.includes(task.status)).slice(1))
+// The cache metric is session-wide: task rows already carry the per-turn totals,
+// so summing them keeps it cumulative across turns without another endpoint.
+const cacheHit = computed(() => {
+  let prompt = 0
+  let cached = 0
+  for (const task of session.value?.tasks || []) {
+    prompt += Number(task.prompt_tokens) || 0
+    cached += Number(task.cached_tokens) || 0
+  }
+  return prompt > 0 ? { prompt, cached, rate: cached / prompt * 100 } : null
+})
+// A compaction in progress is not interrupted (ADR 0036): no cutting in meanwhile.
+const compacting = computed(() => (session.value?.tasks || []).find((task) => !FINAL.includes(task.status))?.mode === 'compact')
+// Each turn is rebuilt only when its events or its task row change; otherwise
+// the same object comes back, ChatTurn's props stay equal and Vue skips it, so
+// a long conversation costs little to re-render (ADR 0048).
+const turnCache = new Map() // task id -> { task, taskKey, evKey, turn }
+const turns = computed(() => {
+  if (!session.value) return []
+  const byTask = {}
+  for (const ev of events.value) (byTask[ev.task_id] ||= []).push(ev)
+  const held = new Set(waiting.value.map((task) => task.id))
+  const shown = session.value.tasks.filter((task) => !held.has(task.id))
+  const out = shown.map((task) => {
+    const evs = byTask[task.id] || []
+    const evKey = evs.length + ':' + (evs.length ? evs[evs.length - 1].id : '')
+    const hit = turnCache.get(task.id)
+    // A fresh session read brings new task objects with the same content:
+    // compare the content only when the object is a new one.
+    const taskKey = hit && hit.task === task ? hit.taskKey : JSON.stringify(task)
+    if (hit && hit.evKey === evKey && hit.taskKey === taskKey) {
+      hit.task = task
+      return hit.turn
+    }
+    const turn = { task, rows: buildRows(evs), running: !FINAL.includes(task.status) }
+    turnCache.set(task.id, { task, taskKey, evKey, turn })
+    return turn
+  })
+  if (turnCache.size > out.length) {
+    const ids = new Set(shown.map((task) => task.id))
+    for (const id of turnCache.keys()) if (!ids.has(id)) turnCache.delete(id)
+  }
+  return out
+})
+const busy = computed(() => turns.value.some((turn) => turn.running))
+// Re-evaluate the pinned pill whenever the rendered turns change, and settle
+// the scroll position once this session's rows are on screen (they may still
+// be streaming in, so keep trying across frames until the target is reached).
+// Settling waits for the stored trace to finish replaying: the content is
+// hidden while it loads, and a position saved on the full history must be
+// applied to the full history, not to the half-loaded scroll height.
+watch(() => (loadingHistory.value ? null : turns.value), () => nextTick(() => {
+  if (loadingHistory.value) return // content still hidden: nothing to settle yet
+  const sid = props.id
+  if (sid && turns.value.length && (pendingRestore.value === sid || pendingBottom.value === sid)) {
+    const el = scroller.value
+    if (pendingRestore.value === sid) { // back to the saved reading position
+      const target = savedScroll(sid)
+      let tries = 0
+      const attempt = () => {
+        if (props.id !== sid || pendingRestore.value !== sid || !el) return // moved on
+        el.scrollTop = target
+        if (el.scrollTop + 4 < target && ++tries < 60) requestAnimationFrame(attempt)
+        else {
+          pendingRestore.value = ''
+          updatePinned()
+        }
+      }
+      attempt()
+      return
+    }
+    // to the bottom: keep pushing down while rows stream in, until the height settles
+    let lastHeight = -1
+    let tries = 0
+    const toBottom = () => {
+      if (props.id !== sid || pendingBottom.value !== sid || !el) return // moved on
+      el.scrollTop = el.scrollHeight
+      if (el.scrollHeight === lastHeight || ++tries > 60) {
+        pendingBottom.value = ''
+        updatePinned()
+      } else {
+        lastHeight = el.scrollHeight
+        requestAnimationFrame(toBottom)
+      }
+    }
+    toBottom()
+    return
+  }
+  updatePinned()
+}))
+// How full the model's context is: taken from the latest turn that has made a model call.
+const context = computed(() => {
+  const task = [...(session.value?.tasks || [])].reverse().find((x) => x.context_window)
+  return task ? { tokens: task.context_tokens, window: task.context_window, pct: Math.min(100, (task.context_tokens / task.context_window) * 100) } : null
+})
+
+// "/compact [instructions]" typed as a message asks for a compaction instead of a turn of talk.
+const COMPACT = /^\/compact(\s+([\s\S]*))?$/
+
+// What keeps a message with images from being sent, as a note above the
+// editor, or '' (ADR 0053). The model checks come later, as a dialog.
+function imageNote(text, images) {
+  if (images.some((a) => a.status === 'shrinking' || a.status === 'uploading')) return t('chat.imageUploading')
+  if (images.some((a) => a.status === 'error')) return t('chat.imageFailed')
+  if (!text) return t('chat.imageNeedsText')
+  if (COMPACT.test(text)) return t('chat.imageCompact')
+  return ''
+}
+
+// A message sent while a turn is going is accepted and waits behind it (ADR 0013).
+// So is a compaction: it replaces the model-side history by a progress summary.
+// The images in the composer go with the message; when it fails, the text and
+// the images stay in the composer.
+async function send(text = draft.value.trim()) {
+  if (voice.phase) return // 录音、识别期间不发
+  const images = attached.value
+  if (!text && !images.length) return
+  if (images.length) {
+    const note = imageNote(text, images)
+    if (note) {
+      composerNote.value = { text: note }
+      return
+    }
+    if (!visionOn.value) {
+      pendingAdd = null
+      composerNote.value = { text: t('chat.imageOff'), enable: true }
+      return
+    }
+  }
+  await loadChoices()
+  const blocked = checkPinned() || (images.length ? checkVision() : '')
+  if (blocked) {
+    pinnedBlock.value = blocked
+    return
+  }
+  draft.value = ''
+  attached.value = []
+  try {
+    const command = COMPACT.exec(text)
+    let sent
+    if (command) sent = await api.post(`/sessions/${props.id}/compact`, { instructions: (command[2] || '').trim() })
+    else {
+      const body = { text }
+      if (images.length) body.attachments = images.map((a) => a.id)
+      sent = await api.post(`/sessions/${props.id}/messages`, body)
+    }
+    rememberClientTask(sent.task_id, props.id)
+    reconcileClientTask(sent.task_id, props.id)
+    for (const a of images) dropItem(a)
+    composerNote.value = null
+    await loadSession()
+    stickToBottom(true)
+    error.value = ''
+  } catch (e) {
+    draft.value = text
+    attached.value = [...images, ...attached.value]
+    error.value = e.message
+  }
+}
+function onKey(e) {
+  if (spaceHold.keydown(e, editor.value)) return // 长按空格录音（ADR 0060）
+  if (voice.phase) { // 录音、识别期间输入框不收键，Enter 也不发送
+    e.preventDefault()
+    return
+  }
+  if (completionOpen.value && !e.isComposing && takeCompletionKey(e)) return
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    send()
+  }
+}
+// Stops the turn in progress only; messages waiting behind it then go ahead.
+async function stop() {
+  for (const turn of turns.value) if (turn.running) await api.post(`/tasks/${turn.task.id}/cancel`)
+  loadSession()
+}
+// Let a waiting message cut in (ADR 0036): the turn in progress is stopped and
+// this message starts next; the other waiting messages stay in line.
+async function interject(task) {
+  try {
+    await api.post(`/tasks/${task.id}/interrupt`)
+    error.value = ''
+  } catch (e) {
+    error.value = e.message // a compaction started in the meantime
+  }
+  loadSession()
+}
+// Take a waiting message back: it is removed, and its text returns to an empty
+// editor. Its images come back into the composer too (ADR 0053), up to the
+// five a message may carry; one whose file is gone stays out.
+async function withdraw(task) {
+  try {
+    await api.del('/tasks/' + task.id)
+    if (!draft.value.trim()) draft.value = turnText(task)
+    const held = new Set(attached.value.map((a) => a.id))
+    for (const im of taskImages(task)) {
+      if (im.missing || held.has(im.id) || attached.value.length >= MAX_IMAGES) continue
+      held.add(im.id)
+      attached.value.push(storedItem(im))
+    }
+    error.value = ''
+  } catch (e) {
+    error.value = e.message // it started in the meantime
+  }
+  loadSession()
+}
+// The info dialog: facts about the open session, fetched when it is opened.
+const info = ref(null)
+// The prompt preview in the info dialog (ADR 0033): what the next turn of this
+// conversation gets, in sections that fold. Nothing is a variable here: the
+// working directory and the switches are the conversation's own.
+const infoSections = computed(() => {
+  const i = info.value
+  if (!i || !i.system_prompt) return []
+  return [
+    { key: 'system', title: t('tasks.previewSystem'), blocks: [{ text: i.system_prompt }] },
+    { key: 'tools', title: t('tasks.previewTools'), blocks: [{ text: i.tool_definitions || '' }] },
+  ]
+})
+const infoCopied = ref(false)
+async function copyInfoPrompt() {
+  if (await copyText(promptSectionsText(infoSections.value))) {
+    infoCopied.value = true
+    setTimeout(() => (infoCopied.value = false), 2000)
+  }
+}
+const toolBreakdown = computed(() =>
+  Object.entries(info.value?.tool_calls_by_name || {}).map(([name, n]) => `${name} × ${n}`).join(', '))
+async function showInfo() {
+  info.value = { loading: true }
+  try {
+    info.value = await api.get(`/sessions/${props.id}/info`)
+  } catch (e) {
+    info.value = null
+    error.value = e.message
+  }
+}
+async function rename() {
+  const title = titleDraft.value.trim()
+  if (title === (session.value.title || '')) return
+  try {
+    await api.put('/sessions/' + props.id, { title })
+    titleVersion++
+    session.value.title = title
+    loadList()
+  } catch (err) {
+    error.value = err.message
+    tuning.value = false // the error line is behind the dialog
+  }
+}
+async function remove() {
+  // The session only moves to the recycle bin, so this asks as a reminder
+  // (yellow), not as a warning (ADR 0089).
+  if (!(await askConfirm({ tone: 'warn', message: t('chat.confirmDelete', { name: session.value.title || session.value.id }) }))) return
+  forgetSession(props.id) // before navigating back, or the restore would reopen it
+  await api.del('/sessions/' + props.id)
+  location.hash = '#/chat'
+  loadList()
+}
+
+// -- the emoji marker -------------------------------------------------------------
+// An emoji the user picks for a session: shown in the list in front of the turn
+// count, chosen from a picker panel that opens from the session settings dialog
+// or from the list's right-click menu. The picker shares one panel: `ctx` holds
+// which session it is for and where it opens, and `mode` switches between the
+// menu (mark / delete) and the emoji grid.
+const MARKER_EMOJIS = [
+  '📌', '🔖', '⭐', '✅', '🔥', '🚀', '💡', '🎯',
+  '🧪', '🔬', '🐛', '⚠️', '⏳', '🧩', '🛠️', '📚',
+  '🎨', '🌱', '☀️', '🌙', '🍀', '🎁', '🧠', '❤️',
+  '📈', '📉', '🗂️', '🔒', '❓', '🚧', '🌊', '🏁',
+]
+const ctx = ref(null) // { sid, x, y, mode: 'menu' | 'marker' | 'flag' } while the panel is open
+
+function openCtxMenu(e, s) {
+  ctx.value = { sid: s.id, x: e.clientX, y: e.clientY, mode: 'menu' }
+}
+function openMarkerPicker(sid, e) {
+  // anchored above the triggering control when one is given, else at the pointer
+  const r = e?.currentTarget?.getBoundingClientRect()
+  const x = r ? r.left : ctx.value?.x || 0
+  const y = r ? r.top : ctx.value?.y || 0
+  if (ctx.value?.sid === sid) ctx.value.mode = 'marker'
+  else ctx.value = { sid, x, y, mode: 'marker' }
+}
+function closeCtx() {
+  ctx.value = null
+}
+function markerOf(sid) {
+  if (session.value?.id === sid) return session.value.marker || ''
+  return list.value.items.find((x) => x.id === sid)?.marker || ''
+}
+function closeCtxOutside(e) {
+  if (ctx.value && !e.target.closest('.ctx-panel')) closeCtx()
+}
+function onCtxKey(e) {
+  if (e.key === 'Escape' && ctx.value) closeCtx()
+}
+// The panel opens either from the pointer or above a button; both are clamped
+// so the grid never leaves the viewport.
+const ctxStyle = computed(() => {
+  if (!ctx.value) return {}
+  const w = 8 * 34 + 20, h = ctx.value.mode === 'marker' ? 220 : 160
+  return {
+    left: Math.max(8, Math.min(ctx.value.x, window.innerWidth - w - 8)) + 'px',
+    top: Math.max(8, Math.min(ctx.value.y - 8, window.innerHeight - h - 8)) + 'px',
+  }
+})
+
+// -- the mark status (ADR 0056) -------------------------------------------------
+// In progress, follow-up, done or cancelled, set by hand from the list's menu. The list shows one status:
+// the service puts the mark in `status` while it stands and says which mark
+// stands in `flag`; '' clears what is shown until the next turn moves.
+// cancelled looks like a cancelled turn; in_progress shows the running dots while a turn runs
+const FLAGS = ['in_progress', 'follow_up', 'done', 'cancelled']
+function flagOf(sid) {
+  return list.value.items.find((x) => x.id === sid)?.flag || ''
+}
+async function setFlag(sid, flag) {
+  const item = list.value.items.find((x) => x.id === sid)
+  try {
+    await api.put('/sessions/' + sid, { flag })
+    if (item) {
+      item.flag = flag
+      item.status = flag || null
+    }
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+  closeCtx()
+}
+// "Settings" from the list's menu: the dialog belongs to the open conversation,
+// so a session that is not open is opened first and the dialog follows.
+let tuneAfterOpen = ''
+function openSettingsOf(sid) {
+  closeCtx()
+  if (sid === props.id && session.value) {
+    openTuning()
+    return
+  }
+  tuneAfterOpen = sid
+  location.hash = '#/chat/' + sid
+}
+
+async function setMarker(sid, emoji) {
+  const item = list.value.items.find((x) => x.id === sid)
+  try {
+    await api.put('/sessions/' + sid, { marker: emoji })
+    if (item) item.marker = emoji
+    if (session.value?.id === sid) session.value.marker = emoji
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+  closeCtx()
+}
+
+// The vanish animation: the session item shrinks and slides into the trash
+// button at the bottom of the list, then the delete request goes out.
+const VANISH_MS = 380
+function vanishToTrash(sid) {
+  const el = document.querySelector(`[data-sid="${CSS.escape(sid)}"]`)
+  const bin = document.querySelector('.trash-btn')
+  if (!el || !bin) return Promise.resolve()
+  const from = el.getBoundingClientRect()
+  const to = bin.getBoundingClientRect()
+  const dx = to.left + to.width / 2 - (from.left + from.width / 2)
+  const dy = to.top + to.height / 2 - (from.top + from.height / 2)
+  el.style.position = 'relative'
+  el.style.zIndex = '5'
+  el.style.transformOrigin = 'center'
+  el.style.transition = `transform ${VANISH_MS}ms cubic-bezier(0.4, 0, 1, 1), opacity ${VANISH_MS}ms ease-in`
+  requestAnimationFrame(() => {
+    el.style.transform = `translate(${dx}px, ${dy}px) scale(0.05)`
+    el.style.opacity = '0'
+  })
+  return new Promise((r) => setTimeout(r, VANISH_MS))
+}
+
+async function removeById(sid) {
+  // no confirmation: the delete is soft, the session goes to the recycle bin
+  closeCtx() // close the menu first: the item animates away, the button must not linger
+  await vanishToTrash(sid)
+  try {
+    await api.del('/sessions/' + sid)
+    if (props.id === sid) { // the open session was deleted: back to the empty state
+      forgetSession(sid)
+      location.hash = '#/chat'
+    }
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+  loadList()
+}
+
+// -- the recycle bin -------------------------------------------------------------
+// A modal over the chat: the soft-deleted sessions, restorable, 10 to a page
+// (fixed). `trash` refetches on every open, page turn and restore.
+const TRASH_PAGE = 20
+const trashOpen = ref(false)
+const trash = ref([])
+const trashTotal = ref(0)
+const trashPage = ref(0) // 0-based
+// Said after an integration session is restored: it is back on the integration
+// page, not in this list (ADR 0058).
+const trashNote = ref('')
+
+async function openTrash() {
+  trashOpen.value = true
+  trashPage.value = 0
+  trashNote.value = ''
+  await loadTrash()
+}
+async function loadTrash() {
+  try {
+    const v = await api.get('/trash?' + new URLSearchParams({ limit: TRASH_PAGE, offset: trashPage.value * TRASH_PAGE }))
+    trash.value = v.items
+    trashTotal.value = v.total
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+}
+const trashPages = () => Math.max(1, Math.ceil(trashTotal.value / TRASH_PAGE))
+function trashGo(page) {
+  if (page < 0 || page >= trashPages()) return
+  trashPage.value = page
+  loadTrash()
+}
+// After a restore the session is back in the list: unfold its folder if
+// needed, scroll the list to it and flash it for a moment so it is found.
+const flashId = ref('')
+let flashTimer
+async function restoreSession(s) {
+  try {
+    await api.post(`/sessions/${s.id}/restore`)
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+  // restoring the only row of the last page lands on the new last page
+  trashPage.value = Math.min(trashPage.value, Math.max(0, Math.ceil((trashTotal.value - 1) / TRASH_PAGE) - 1))
+  if (s.ext_source) { // not in this list: it goes back to the integration page
+    trashNote.value = t('chat.trashRestoredIntegration', { title: s.title || t('chat.untitled') })
+    await loadTrash()
+    return
+  }
+  trashNote.value = ''
+  if (folded.value.has(s.cwd)) {
+    folded.value.delete(s.cwd)
+    try { localStorage.setItem('chat.folded', JSON.stringify([...folded.value])) } catch {}
+  }
+  await Promise.all([loadTrash(), loadList()])
+  flashId.value = s.id
+  clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => (flashId.value = ''), 2600)
+  nextTick(() => {
+    document.querySelector(`.session[data-sid="${CSS.escape(s.id)}"]`)
+      ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+}
+// Purging asks first: a red dialog, because what it deletes cannot come back.
+const purgeTarget = ref(null)
+const purging = ref(false)
+function askPurge(s) {
+  purgeTarget.value = s
+}
+async function confirmPurge() {
+  const s = purgeTarget.value
+  if (!s || purging.value) return
+  purging.value = true
+  try {
+    await api.del('/trash/' + s.id)
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+  purging.value = false
+  purgeTarget.value = null
+  // restoring the only row of the last page lands on the new last page
+  trashPage.value = Math.min(trashPage.value, Math.max(0, Math.ceil((trashTotal.value - 1) / TRASH_PAGE) - 1))
+  await loadTrash()
+}
+</script>
+
+<template>
+  <div class="chat" :class="{ 'drawer-folded': drawerFolded }">
+    <aside class="sessions">
+      <button style="width: 100%" @click="openCreate()">＋ {{ t('chat.new') }}</button>
+      <div class="sessions-scroll">
+        <p v-if="!list.items.length" class="muted small">{{ t('chat.empty') }}</p>
+        <div v-for="g in groups" :key="g.cwd" class="session-group">
+          <div class="group-name" :title="g.cwd">
+            <button type="button" class="group-fold" @click="toggleFold(g.cwd)">
+              <span class="chevron">{{ folded.has(g.cwd) ? '▸' : '▾' }}</span>
+              <span class="group-label" :title="g.cwd">{{ g.name }}</span>
+            </button>
+            <span class="group-count">{{ g.items.length }}</span>
+            <button type="button" class="group-add" :title="t('chat.newInFolder')" @click="openCreate(g.cwd)">＋</button>
+          </div>
+          <template v-if="!folded.has(g.cwd)">
+            <a v-for="s in g.items" :key="s.id" class="session" :class="{ active: s.id === props.id, flash: s.id === flashId, 'unread-done': unreadDone.has(s.id) }" :data-sid="s.id" :href="'#/chat/' + s.id"
+               @contextmenu.prevent="openCtxMenu($event, s)">
+              <div class="title">{{ s.title || t('chat.untitled') }}</div>
+              <div class="meta">
+                <span v-if="s.marker" class="sess-marker">{{ s.marker }}</span>
+                <span class="tok-pct">💬 {{ t('chat.turnsCount', { n: s.turns }) }}</span>
+                <span v-if="s.context_window" class="tok-pct" :class="{ hot: s.context_tokens / s.context_window >= (s.compaction_threshold ?? 0.85) }">
+                  🧮 {{ (s.context_tokens / s.context_window * 100).toFixed(1) }}%
+                </span>
+                <StatusBadge v-if="s.status && s.status !== 'succeeded'" :status="s.status" />
+                <span class="spacer"></span>
+                <span>{{ fmtTime(s.updated_at) }}</span>
+              </div>
+            </a>
+          </template>
+        </div>
+      </div>
+      <button type="button" class="ghost trash-btn" :title="t('chat.trashHint')" @click="openTrash">
+        🗑 {{ t('chat.trash') }}
+      </button>
+    </aside>
+    <button type="button" class="drawer-toggle" :title="drawerFolded ? t('chat.drawerOpen') : t('chat.drawerClose')" @click="toggleDrawer">
+      {{ drawerFolded ? '⟩' : '⟨' }}
+    </button>
+
+    <section class="conversation">
+      <p v-if="error" class="error-text" style="margin: 0 0 8px">{{ error }}</p>
+      <div v-if="!session" class="placeholder">
+        <p class="muted">{{ t('chat.intro') }}</p>
+        <button @click="openCreate()">＋ {{ t('chat.new') }}</button>
+      </div>
+      <template v-else>
+        <header class="conv-head">
+          <div style="min-width: 0; flex: 1">
+            <div class="row" style="flex-wrap: nowrap">
+              <strong class="ellipsis">{{ session.title || t('chat.untitled') }}</strong>
+              <span v-if="streamDown" class="conn-down">⚠ {{ t('common.reconnecting') }}</span>
+            </div>
+            <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
+          </div>
+          <a class="activity-link" :class="{ idle: !activityCount }" href="#" role="button" :title="t('chat.activityHint')" @click.prevent="openActivity">{{ t('chat.activity') }}<span v-if="activityCount" class="activity-count">{{ activityCount }}</span></a>
+          <button class="ghost" @click="openTuning">{{ t('chat.tuning') }}</button>
+          <button class="ghost" @click="showInfo">{{ t('chat.info') }}</button>
+          <button class="danger" @click="remove">{{ t('common.delete') }}</button>
+        </header>
+
+        <div ref="scroller" class="messages" @scroll="onScroll">
+          <div class="pin-slot">
+            <transition name="dock">
+              <button v-if="pinned" type="button" class="pin-bar" :title="t('chat.jumpToMessage')" @click="jumpToPinned">
+                <span class="pin-arrow">⬆</span>
+                <transition :name="'roll-' + rollDir" mode="out-in">
+                  <span class="pin-text" ref="pinTextEl" :key="pinned.id">{{ pinned.text }}</span>
+                </transition>
+                <span class="pin-close" role="button" :title="t('chat.dismissPinned')" @click.stop="closePinned">×</span>
+              </button>
+            </transition>
+          </div>
+          <div v-if="loadingHistory" class="history-loading muted">⏳ {{ t('common.loading') }}</div>
+          <p v-if="!loadingHistory && !turns.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
+          <template v-if="!loadingHistory">
+          <ChatTurn v-for="turn in turns" :key="turn.task.id" :turn="turn" :live="live" @diff="openDiff" />
+          </template>
+        </div>
+
+        <form class="composer" :class="{ dropping }" @submit.prevent="send()"
+              @dragenter="onDragEnter" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+          <div v-if="waiting.length" class="waiting">
+            <div class="small muted">{{ t('chat.waitingTitle', { n: waiting.length }) }}</div>
+            <div v-for="(task, i) in waiting" :key="task.id" class="waiting-item">
+              <span class="small muted">{{ i + 1 }}</span>
+              <span class="ellipsis" :title="turnText(task)">{{ turnText(task) }}<span v-if="task.attachments?.length" class="muted images-tag">{{ t('chat.imagesTag', { n: task.attachments.length }) }}</span></span>
+              <button v-if="task.mode === 'chat'" type="button" class="link" :disabled="compacting" :title="compacting ? t('chat.interjectCompacting') : t('chat.interjectHint')" @click="interject(task)">{{ t('chat.interject') }}</button>
+              <button type="button" class="link" @click="withdraw(task)">{{ t('chat.withdraw') }}</button>
+            </div>
+          </div>
+          <div v-if="composerNote" class="composer-note" role="status">
+            <span>{{ composerNote.text }}</span>
+            <button v-if="composerNote.enable" type="button" class="link" :title="t('chat.imageEnableHint')" @click="enableVision">{{ t('chat.imageEnable') }}</button>
+            <button v-if="composerNote.voiceRetry" type="button" class="link" @click="retryAsrDownload">{{ t('chat.voiceRetry') }}</button>
+            <span class="spacer"></span>
+            <button type="button" class="link note-x" :title="t('common.close')" @click="composerNote = null">×</button>
+          </div>
+          <div v-if="attached.length" class="attach-strip">
+            <div v-for="a in attached" :key="a.key" class="attach-item" :class="a.status" :title="a.error || ''">
+              <ImageThumb :id="a.id" :src="a.url" :width="a.width" :height="a.height" :size="56"
+                          @broken="imageGone(a)" />
+              <span v-if="a.status === 'shrinking' || a.status === 'uploading'" class="attach-bar"><span :style="{ width: Math.round(a.progress * 100) + '%' }"></span></span>
+              <span v-if="a.status === 'error'" class="attach-err">!</span>
+              <button type="button" class="attach-x" :title="t('chat.imageRemove')" @click="removeImage(a)">×</button>
+            </div>
+          </div>
+          <div class="editor-wrap">
+            <textarea ref="editor" v-model="draft" rows="3" :placeholder="editorPlaceholder" :readonly="!!voice.phase" @keydown="onKey" @keyup="onEditorKeyUp" @paste="onPaste"></textarea>
+            <div v-if="completionOpen" ref="skillMenu" class="skill-menu" role="listbox">
+              <template v-if="completion.items.length">
+                <button v-for="(s, i) in completion.items" :key="s.name" type="button" role="option" class="plus-item" :class="{ active: i === active }" :title="s.path" @mousedown.prevent="insertSkill(s.name)">
+                  <span class="plus-text"><strong class="mono">/{{ s.name }}</strong><span v-if="s.system" class="skill-tag">{{ t('chat.systemTag') }}</span><span class="hint">{{ s.description || s.path }}</span></span>
+                </button>
+              </template>
+              <p v-else class="muted small" style="margin: 6px">{{ skillsReady ? (skills.length ? t('chat.skillCompleteEmpty') : t('chat.noSkills')) : t('chat.skillCompleteLoading') }}</p>
+            </div>
+            <div v-if="voice.phase" class="voice-box" :class="voice.phase" role="status" aria-live="polite">
+              <span class="voice-mic">🎤</span>
+              <span v-if="voice.phase === 'blocked'" class="voice-msg">{{ voice.message }}</span>
+              <template v-else>
+                <span class="voice-state">{{ voice.phase === 'starting' ? t('chat.voiceStarting') : voice.phase === 'recording' ? t('chat.voiceRecording') : t('chat.voiceRecognizing') }}</span>
+                <span v-if="voice.phase === 'recording'" class="voice-level"><span :style="{ width: Math.round(voice.level * 100) + '%' }"></span></span>
+                <span class="mono small">{{ fmtVoiceClock(voice.seconds) }} / {{ fmtVoiceClock(MAX_SECONDS) }}</span>
+                <span class="spacer"></span>
+                <span v-if="voice.phase === 'recording'" class="small muted">{{ t('chat.voiceRelease') }}</span>
+              </template>
+            </div>
+          </div>
+          <input ref="filePicker" type="file" accept="image/*" multiple hidden @change="onPicked" />
+          <div class="composer-row">
+            <div ref="menuBox" class="plus" @keydown.esc.stop="menu = ''">
+              <button type="button" class="ghost plus-btn" :class="{ open: menu }" :title="t('chat.more')"
+                      aria-haspopup="menu" :aria-expanded="!!menu" @click="toggleMenu">＋</button>
+              <div v-if="menu === 'main'" class="plus-menu" role="menu">
+                <button type="button" role="menuitem" class="plus-item" :disabled="micBlocked === 'unsupported'" :title="micBlocked ? t('chat.voice_' + micBlocked) : ''" @click="showVoiceHelp">
+                  <span class="plus-icon">🎤</span>
+                  <span class="plus-text"><strong>{{ t('chat.menuVoice') }}</strong><span class="hint">{{ micBlocked === 'insecure' ? t('chat.voiceGuideHint') : micBlocked ? t('chat.voice_' + micBlocked) : t('chat.menuVoiceHint') }}</span></span>
+                </button>
+                <button type="button" role="menuitem" class="plus-item" @click="menu = 'skills'">
+                  <span class="plus-icon">🧩</span>
+                  <span class="plus-text"><strong>{{ t('chat.menuSkills') }}</strong><span class="hint">{{ t('chat.menuSkillsHint') }}</span></span>
+                  <span class="small muted">{{ skills.length }} ▸</span>
+                </button>
+                <button type="button" role="menuitem" class="plus-item" @click="openSchedulesPane">
+                  <span class="plus-icon">⏰</span>
+                  <span class="plus-text"><strong>{{ t('chat.scheduleAdd') }}</strong><span class="hint">{{ t('chat.menuSchedulesHint') }}</span></span>
+                  <span class="small muted">▸</span>
+                </button>
+                <button type="button" role="menuitem" class="plus-item" @click="pickImages">
+                  <span class="plus-icon">🖼</span>
+                  <span class="plus-text"><strong>{{ t('chat.menuImage') }}</strong><span class="hint">{{ t('chat.menuImageHint', { n: MAX_IMAGES }) }}</span></span>
+                </button>
+                <button type="button" role="menuitem" class="plus-item" :disabled="!turns.length" @click="compactNow">
+                  <span class="plus-icon">🗜</span>
+                  <span class="plus-text"><strong>{{ t('chat.menuCompact') }}</strong><span class="hint">{{ t('chat.compactHint') }}</span></span>
+                </button>
+              </div>
+              <div v-else-if="menu === 'skills'" class="plus-menu" role="menu">
+                <div class="plus-head">
+                  <button type="button" class="link" @click="menu = 'main'">◂ {{ t('chat.menuBack') }}</button>
+                  <span class="spacer"></span>
+                  <span class="small muted">{{ t('chat.menuSkillsNote') }}</span>
+                </div>
+                <div class="plus-list">
+                  <p v-if="!skills.length" class="muted small" style="margin: 6px">{{ t('chat.noSkills') }}</p>
+                  <button v-for="s in skills" :key="s.name" type="button" role="menuitem" class="plus-item" :title="s.path" @click="mentionSkill(s)">
+                    <span class="plus-text"><strong class="mono">/{{ s.name }}</strong><span v-if="s.system" class="skill-tag">{{ t('chat.systemTag') }}</span><span class="hint">{{ s.description || s.path }}</span></span>
+                  </button>
+                </div>
+              </div>
+              <div v-else-if="menu === 'schedules'" class="plus-menu" role="menu">
+                <div class="plus-head">
+                  <button type="button" class="link" @click="menu = 'main'">◂ {{ t('chat.menuBack') }}</button>
+                  <span class="spacer"></span>
+                  <span class="small muted">{{ t('chat.scheduleAdd') }}</span>
+                </div>
+                <div class="sched-form sched-form-only">
+                  <p v-if="schedError" class="error-text small" style="margin: 0 0 6px">{{ schedError }}</p>
+                  <label class="field">
+                    <span>{{ t('chat.schedulePrompt') }}</span>
+                    <textarea v-model="schedForm.prompt" rows="2" :placeholder="t('chat.schedulePromptPlaceholder')"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>{{ t('chat.scheduleKind') }}</span>
+                    <select v-model="schedForm.kind">
+                      <option value="cron">{{ t('chat.scheduleKindCron') }}</option>
+                      <option value="once">{{ t('chat.scheduleKindOnce') }}</option>
+                      <option value="interval">{{ t('chat.scheduleKindInterval') }}</option>
+                    </select>
+                  </label>
+                  <label v-if="schedForm.kind === 'cron'" class="field">
+                    <span>{{ t('chat.scheduleCron') }}</span>
+                    <input type="text" v-model="schedForm.cron" placeholder="0 9 * * *" />
+                  </label>
+                  <label v-if="schedForm.kind === 'once'" class="field">
+                    <span>{{ t('chat.scheduleAt') }}</span>
+                    <input type="datetime-local" v-model="schedForm.at" />
+                  </label>
+                  <label v-if="schedForm.kind === 'interval'" class="field">
+                    <span>{{ t('chat.scheduleIntervalS') }}</span>
+                    <input type="number" v-model.number="schedForm.interval_s" min="1" />
+                  </label>
+                  <div class="row" style="margin-top: 8px">
+                    <button type="button" @click="createSchedule" :disabled="!schedForm.prompt.trim()">{{ t('chat.scheduleCreate') }}</button>
+                    <button type="button" class="ghost" @click="menu = ''">{{ t('common.cancel') }}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div v-if="context" class="ctx" :title="t('detail.context')">
+              <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
+              <div class="meter"><div :class="{ hot: context.pct >= 85 }" :style="{ width: context.pct + '%' }"></div></div>
+            </div>
+            <label class="model-pick" :title="t('chat.sessionModel')">
+              <span class="small muted">{{ t('chat.modelLabel') }}</span>
+              <select
+                class="session-model"
+                :value="sessionChoice(session)"
+                @change="setModel"
+              >
+                <option v-for="o in pickerAuto" :key="o.value" :value="o.value">{{ o.label }}</option>
+                <option v-for="m in selectableModels" :key="m.id" :value="'m:' + m.id">
+                  {{ pickName(m) }}{{ m.vision ? ' · 🖼' : '' }}{{ modelState(m) ? ' · ' + modelState(m) : '' }}
+                </option>
+              </select>
+            </label>
+            <span class="cache-hit small muted" :title="cacheHit ? t('chat.cacheHitHint', { cached: cacheHit.cached.toLocaleString(), prompt: cacheHit.prompt.toLocaleString() }) : t('chat.cacheHitNoData')">
+              {{ t('chat.cacheHitLabel') }} {{ cacheHit ? cacheHit.rate.toFixed(1) + '%' : '—' }}
+            </span>
+            <span class="spacer"></span>
+            <button v-if="busy" type="button" class="danger" @click="stop">{{ t('chat.stop') }}</button>
+            <button type="submit" :disabled="!draft.trim() && !attached.length">{{ busy ? t('chat.queueSend') : t('chat.send') }}</button>
+          </div>
+        </form>
+      </template>
+    </section>
+  </div>
+  <!-- The new conversation's settings, asked for before it is created. A click
+       outside closes it without creating anything; nothing is lost but the form.
+       While the directory picker is open the dialog steps behind it. -->
+  <div v-if="creating && !browsing" class="modal-mask fit">
+    <form class="modal" style="max-width: 560px; max-height: 100%; overflow: auto" @submit.prevent="createSession">
+      <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
+        <h2 style="margin: 0">＋ {{ t('chat.newTitle') }}</h2>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" @click="creating = false">{{ t('common.cancel') }}</button>
+      </div>
+      <label class="field">
+        <span>{{ t('chat.newCwd') }}</span>
+        <div class="row" style="flex-wrap: nowrap">
+          <input v-model="form.cwd" class="mono" required spellcheck="false" :placeholder="t('chat.pathPlaceholder')" />
+          <button type="button" class="ghost" @click="browsing = true">{{ t('chat.browse') }}</button>
+        </div>
+      </label>
+      <label class="field">
+        <span>{{ t('chat.infoName') }}</span>
+        <input type="text" v-model="form.title" :placeholder="t('chat.untitled')" maxlength="200" />
+      </label>
+      <label class="field" :title="t('chat.sessionModel')">
+        <span>{{ t('chat.modelLabel') }}</span>
+        <select v-model="form.choice" :disabled="!form.choice">
+          <option value="last">{{ t('chat.lastUsed') }}{{ form.lastModel ? ' · ' + form.lastModel.label : '' }}</option>
+          <option value="random">{{ t('chat.randomModel') }}</option>
+          <option v-for="o in pickerAuto" :key="o.value" :value="o.value">{{ o.label }}</option>
+          <option v-for="m in selectableModels" :key="m.id" :value="'m:' + m.id">
+            {{ pickName(m) }}{{ m.vision ? ' · 🖼' : '' }}{{ modelState(m) ? ' · ' + modelState(m) : '' }}
+          </option>
+        </select>
+      </label>
+      <!-- The step limit and compaction threshold, 1:2, under one "follow default" (ADR 0059). -->
+      <div class="row limits-row">
+        <label class="field" :title="t('chat.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('chat.maxSteps') }}</span>
+          <input type="number" min="0" step="1" v-model.number="form.limits.steps" :disabled="!form.defaults" @input="form.limits.stepsFollow = false" />
+        </label>
+        <label class="field" :title="t('chat.thresholdHint')" style="flex: 2; min-width: 0; margin: 0">
+          <span>{{ t('chat.threshold') }}</span>
+          <div class="row" style="flex-wrap: nowrap; gap: 8px">
+            <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0" v-model.number="form.limits.pct" :disabled="!form.defaults"
+                   @input="form.limits.pctFollow = false" />
+            <output class="limits-pct">{{ form.limits.pct }}%</output>
+          </div>
+        </label>
+      </div>
+      <label class="row limits-follow" :title="t('chat.thresholdHint')">
+        <input type="checkbox" :checked="form.limits.stepsFollow && form.limits.pctFollow" :disabled="!form.defaults"
+               @change="followLimits(form.limits, $event.target.checked)" />{{ followLimitsLabel() }}
+      </label>
+      <p class="hint" style="margin: 0 0 6px" :title="t('chat.newSwitchHint')">
+        {{ form.defaults ? t('chat.newSwitchHint') : t('chat.newDefaultsLoading') }}
+      </p>
+      <div class="row preset-row" style="flex-wrap: wrap; gap: 6px; margin: 0 0 6px">
+        <button v-for="p in SWITCH_PRESETS" :key="p.key" type="button" class="ghost preset-btn"
+                :disabled="!form.defaults" @click="applyPreset(p)">{{ t('chat.newPreset_' + p.key) }}</button>
+      </div>
+      <div class="new-switch-grid">
+        <label v-for="s in visibleNewSwitches" :key="s.key" class="row switch-row" :class="{ wide: s.wide }" :title="t(s.hint)">
+          <input type="checkbox" v-model="form.switches[s.key]" :disabled="!form.defaults" />
+          <span class="ellipsis">{{ t(s.label) }}</span>
+        </label>
+      </div>
+      <div v-if="form.switches.vision" class="vision-notes">
+        <p v-if="!hasVisionModel" class="warn-line">⚠ {{ t('chat.visionNoModel') }}</p>
+        <p v-if="ocr" class="hint">{{ ocr.available ? t('chat.ocrOn') : t('chat.ocrOff') }}<code v-if="!ocr.available" class="mono">{{ ocr.install }}</code></p>
+      </div>
+      <p v-if="formError" class="error-text">{{ formError }}</p>
+      <div class="row">
+        <span class="spacer"></span>
+        <button type="button" class="ghost" @click="creating = false">{{ t('common.cancel') }}</button>
+        <button type="submit" :disabled="!form.cwd.trim()">{{ t('chat.newCreate') }}</button>
+      </div>
+    </form>
+  </div>
+  <div v-if="createBlock" class="modal-mask" @click.self="createBlock = ''">
+    <div class="modal" style="max-width: 480px" role="alertdialog">
+      <h2>{{ t('chat.createFailedTitle') }}</h2>
+      <p>{{ createBlock }}</p>
+      <div class="row">
+        <span class="spacer"></span>
+        <button type="button" @click="createBlock = ''">{{ t('common.close') }}</button>
+      </div>
+    </div>
+  </div>
+  <div v-if="pinnedBlock" class="modal-mask" @click.self="pinnedBlock = ''">
+    <div class="modal" style="max-width: 480px" role="alertdialog">
+      <h2>{{ t('chat.pinnedTitle') }}</h2>
+      <p>{{ pinnedBlock }}</p>
+      <div class="row">
+        <span class="spacer"></span>
+        <button type="button" @click="pinnedBlock = ''">{{ t('common.close') }}</button>
+      </div>
+    </div>
+  </div>
+  <DirPicker v-if="browsing" @pick="(p) => { form.cwd = p; browsing = false }" @close="browsing = false" />
+
+  <!-- right-click menu on a session row, and the emoji marker picker it opens;
+       the settings dialog opens the same picker, so it lives outside the modals -->
+  <div v-if="ctx" class="ctx-panel" :style="ctxStyle" role="menu">
+    <template v-if="ctx.mode === 'menu'">
+      <button type="button" role="menuitem" class="ctx-item" @click="openSettingsOf(ctx.sid)">
+        <span class="plus-icon">⚙️</span>
+        <span>{{ t('chat.tuning') }}</span>
+      </button>
+      <button type="button" role="menuitem" class="ctx-item" @click="openMarkerPicker(ctx.sid)">
+        <span class="plus-icon">🏷️</span>
+        <span>{{ t('chat.menuMark') }}</span>
+        <!-- no current value here, the row already shows it; the submenus mark it (ADR 0056) -->
+        <span class="small muted">▸</span>
+      </button>
+      <button type="button" role="menuitem" class="ctx-item" @click="ctx.mode = 'flag'">
+        <span class="plus-icon"><span class="flag-dot"></span></span>
+        <span>{{ t('chat.menuFlag') }}</span>
+        <span class="small muted">▸</span>
+      </button>
+      <button type="button" role="menuitem" class="ctx-item bad" @click="removeById(ctx.sid)">
+        <span class="plus-icon">🗑</span>
+        <span>{{ t('common.delete') }}</span>
+      </button>
+    </template>
+    <template v-else-if="ctx.mode === 'flag'">
+      <div class="plus-head">
+        <button type="button" class="link" @click="ctx.mode = 'menu'">◂ {{ t('chat.menuBack') }}</button>
+      </div>
+      <button v-for="f in FLAGS" :key="f" type="button" role="menuitemradio" :aria-checked="flagOf(ctx.sid) === f"
+              class="ctx-item" @click="setFlag(ctx.sid, f)">
+        <span class="plus-icon">{{ flagOf(ctx.sid) === f ? '✓' : '' }}</span>
+        <StatusBadge :status="f" still />
+      </button>
+      <button type="button" role="menuitem" class="ctx-item" @click="setFlag(ctx.sid, '')">
+        <span class="plus-icon">∅</span>
+        <span>{{ t('chat.flagClear') }}</span>
+      </button>
+    </template>
+    <template v-else>
+      <div class="plus-head">
+        <button type="button" class="link" @click="ctx.mode = 'menu'">◂ {{ t('chat.menuBack') }}</button>
+        <span class="spacer"></span>
+        <span class="small muted">{{ t('chat.markerHint') }}</span>
+      </div>
+      <div class="emoji-grid">
+        <button v-for="e in MARKER_EMOJIS" :key="e" type="button" class="emoji-cell"
+                :class="{ on: markerOf(ctx.sid) === e }" @click="setMarker(ctx.sid, e)">{{ e }}</button>
+      </div>
+      <button type="button" role="menuitem" class="ctx-item" @click="setMarker(ctx.sid, '')">
+        <span class="plus-icon">∅</span>
+        <span>{{ t('chat.markerClear') }}</span>
+      </button>
+    </template>
+  </div>
+
+  <CopyMenu />
+
+  <div v-if="trashOpen" class="modal-mask fit" @click.self="trashOpen = false">
+    <div class="modal trash-modal">
+      <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
+        <h2 style="margin: 0">🗑 {{ t('chat.trashTitle') }}</h2>
+        <span class="spacer"></span>
+        <button class="ghost" @click="trashOpen = false">{{ t('common.close') }}</button>
+      </div>
+      <p v-if="trashNote" class="hint ok-text" style="margin: 8px 0">{{ trashNote }}</p>
+      <p v-if="!trash.length" class="muted" style="margin: 12px 0">{{ t('chat.trashEmpty') }}</p>
+      <div v-else class="trash-list">
+        <div v-for="s in trash" :key="s.id" class="trash-item">
+          <div style="min-width: 0; flex: 1">
+            <div class="ellipsis">
+              <span v-if="s.ext_source" class="badge integration-badge" :title="t('chat.trashIntegrationHint')">{{ t('chat.trashIntegration', { source: s.ext_source_name || s.ext_source }) }}</span>
+              {{ s.title || t('chat.untitled') }}
+            </div>
+            <div class="mono small muted trash-path" :title="s.cwd">
+              <span class="trash-cwd">{{ midEllipsis(s.cwd) }}</span>
+              <span> · {{ t('chat.deletedAt', { time: fmtTime(s.deleted_at) }) }}</span>
+            </div>
+          </div>
+          <button class="ghost" @click="restoreSession(s)">{{ t('chat.trashRestore') }}</button>
+          <button class="ghost purge-btn" @click="askPurge(s)">{{ t('chat.trashPurge') }}</button>
+        </div>
+      </div>
+      <div v-if="trashTotal > TRASH_PAGE" class="row trash-pager">
+        <button class="ghost" :disabled="!trashPage" @click="trashGo(trashPage - 1)">{{ t('tasks.prev') }}</button>
+        <span class="small muted">{{ t('tasks.pageOf', { page: trashPage + 1, pages: trashPages() }) }}</span>
+        <button class="ghost" :disabled="trashPage + 1 >= trashPages()" @click="trashGo(trashPage + 1)">{{ t('tasks.next') }}</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="purgeTarget" class="modal-mask fit" @click.self="purgeTarget = null">
+    <div class="modal purge-modal">
+      <h2 style="margin: 0 0 10px; color: var(--err)">⚠ {{ t('chat.trashPurgeTitle') }}</h2>
+      <p style="margin: 0 0 16px">{{ t('chat.trashPurgeText', { title: purgeTarget.title || t('chat.untitled') }) }}</p>
+      <div class="row" style="justify-content: flex-end">
+        <button class="ghost" :disabled="purging" @click="purgeTarget = null">{{ t('common.cancel') }}</button>
+        <button class="danger" :disabled="purging" @click="confirmPurge">{{ t('chat.trashPurgeConfirm') }}</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Activity (ADR 0034): the scheduled tasks, background shells and AgentTasks
+       that hang on this conversation, in one list. -->
+  <div v-if="activityOpen && session" class="modal-mask fit" @click.self="activityOpen = false">
+    <div class="modal activity-modal">
+      <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
+        <h2 style="margin: 0; line-height: 1.2">{{ t('chat.activity') }}</h2>
+        <span class="small muted">{{ t('chat.activityAlive', { n: activityCount }) }}</span>
+        <span class="spacer"></span>
+        <button class="ghost" @click="activityOpen = false">{{ t('common.close') }}</button>
+      </div>
+      <p v-if="activityError" class="error-text small" style="margin: 0 0 8px">{{ activityError }}</p>
+      <div class="activity-list">
+        <p v-if="!activityRows.length" class="muted" style="margin: 24px 0; text-align: center">{{ t('chat.activityEmpty') }}</p>
+        <div v-for="row in activityRows" :key="row.key" class="activity-item" :class="{ ended: !row.alive }">
+          <div class="activity-row" @click="toggleActivityRow(row)">
+            <span class="activity-kind" :class="row.type">{{ ACT_ICONS[row.type] }} {{ t('chat.actKind_' + row.type) }}</span>
+            <div class="activity-main">
+              <div class="ellipsis" :class="{ mono: row.type === 'shell' }" :title="row.title">{{ row.title }}</div>
+              <div class="small muted ellipsis">{{ actMeta(row) }}</div>
+            </div>
+            <span class="badge" :class="actTone(row)">{{ actStatusText(row) }}</span>
+            <button v-if="row.alive || row.status === 'disabled'" type="button" class="link activity-cancel" :disabled="row.busy" @click.stop="cancelActivity(row)">{{ t('common.cancel') }}</button>
+            <span v-else class="activity-cancel"></span>
+          </div>
+          <div v-if="activityExpanded === row.key" class="activity-detail">
+            <template v-if="row.type === 'schedule'">
+              <pre>{{ row.title }}</pre>
+              <dl class="kv">
+                <dt>{{ t('chat.actRule') }}</dt><dd class="mono">{{ scheduleRule(row) }}</dd>
+                <dt>{{ t('chat.scheduleNextRun') }}</dt><dd>{{ fmtClock(row.alive ? row.next_run : 0) }}</dd>
+                <dt>{{ t('chat.actLastFired') }}</dt><dd>{{ fmtClock(row.last_fired_at) }}</dd>
+                <dt>ID</dt><dd class="mono">{{ row.id }}</dd>
+              </dl>
+            </template>
+            <template v-else-if="row.type === 'shell'">
+              <pre>{{ row.title }}</pre>
+              <dl class="kv">
+                <dt>ID</dt><dd class="mono">{{ row.id }} · {{ row.shell }}</dd>
+                <dt>{{ t('chat.actStarted') }}</dt><dd>{{ fmtClock(row.created_at) }} · {{ actMeta(row) }}</dd>
+              </dl>
+              <div class="row" style="margin: 8px 0 4px">
+                <strong class="small">{{ t('chat.actOutput') }}</strong>
+                <button type="button" class="link small" :disabled="shellPeeks[row.id]?.loading" @click="peekShell(row)">{{ t('common.refresh') }}</button>
+                <span v-if="shellPeeks[row.id]?.truncated" class="small muted">{{ t('chat.actTruncated') }}<template v-if="shellPeeks[row.id].path"> · <span class="mono">{{ shellPeeks[row.id].path }}</span></template></span>
+              </div>
+              <p v-if="shellPeeks[row.id]?.error" class="error-text small" style="margin: 0">{{ shellPeeks[row.id].error }}</p>
+              <pre v-else class="activity-output">{{ shellPeeks[row.id]?.output || (shellPeeks[row.id]?.loading ? t('common.loading') : t('chat.actNoOutput')) }}</pre>
+            </template>
+            <template v-else>
+              <pre>{{ row.instruction || row.title }}</pre>
+              <dl class="kv">
+                <dt>{{ t('chat.actReceipt') }}</dt><dd class="mono">{{ row.id }}</dd>
+                <dt>{{ t('chat.actModels') }}</dt><dd>{{ (row.models || []).join(' → ') || '—' }}</dd>
+                <dt>{{ t('chat.actStarted') }}</dt><dd>{{ fmtClock(row.started_at || row.created_at) }} · {{ actMeta(row) }}</dd>
+              </dl>
+              <a :href="'#/tasks/' + row.id" class="small">{{ t('chat.actTrace') }} ▸</a>
+            </template>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div v-if="tuning && session" class="modal-mask fit" @click.self="tuning = false">
+    <div class="modal tuning-modal">
+      <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
+        <h2 style="margin: 0; line-height: 1.2">{{ t('chat.tuningTitle') }}</h2>
+        <span class="spacer"></span>
+        <button type="button" class="ghost marker-btn" :title="t('chat.markerHint')" @click="openMarkerPicker(session.id, $event)">
+          {{ session.marker || t('chat.marker') }}
+        </button>
+        <button type="button" :disabled="saving" @click="saveTuning()">{{ t('common.save') }}</button>
+        <button class="ghost" @click="tuning = false">{{ t('common.close') }}</button>
+      </div>
+      <label class="field">
+        <span>{{ t('chat.infoName') }}</span>
+        <input type="text" v-model="titleDraft" :placeholder="t('chat.untitled')" maxlength="200" />
+      </label>
+      <!-- The step limit and compaction threshold, 1:2, under one "follow default" (ADR 0059). -->
+      <div class="row limits-row">
+        <label class="field" :title="t('chat.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('chat.maxSteps') }}</span>
+          <input type="number" min="0" step="1" v-model.number="tuneLimits.steps" @input="tuneLimits.stepsFollow = false" />
+        </label>
+        <label class="field" :title="t('chat.thresholdHint')" style="flex: 2; min-width: 0; margin: 0">
+          <span>{{ t('chat.threshold') }}</span>
+          <div class="row" style="flex-wrap: nowrap; gap: 8px">
+            <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0" v-model.number="tuneLimits.pct"
+                   @input="tuneLimits.pctFollow = false" />
+            <output class="limits-pct">{{ tuneLimits.pct }}%</output>
+          </div>
+        </label>
+      </div>
+      <label class="row limits-follow" :title="t('chat.thresholdHint')">
+        <input type="checkbox" :checked="tuneLimits.stepsFollow && tuneLimits.pctFollow"
+               @change="followLimits(tuneLimits, $event.target.checked)" />{{ followLimitsLabel() }}
+      </label>
+      <div class="tune-switch-grid">
+        <label v-for="s in TUNE_SWITCHES" :key="s.key" class="row switch-row" :title="t(s.hint)">
+          <input type="checkbox" v-model="tuneDraft[s.key]" />
+          <span class="ellipsis"><strong>{{ t(s.label) }}</strong></span>
+        </label>
+      </div>
+      <div v-if="tuneDraft.vision" class="vision-notes in-tuning">
+        <p v-if="!hasVisionModel" class="warn-line">⚠ {{ t('chat.visionNoModel') }}</p>
+        <p v-if="ocr" class="hint">{{ ocr.available ? t('chat.ocrOn') : t('chat.ocrOff') }}<code v-if="!ocr.available" class="mono">{{ ocr.install }}</code></p>
+      </div>
+      <label class="row switch-row" :title="t('chat.systemMcpSwitchHint')">
+        <input type="checkbox" v-model="tuneDraft.system_mcp" />
+        <span class="ellipsis"><strong>{{ t('chat.systemMcpSwitch') }}</strong></span>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" @click.prevent.stop="openSubDialog('sysmcp')">{{ t('chat.viewList') }} ({{ systemMcp ? systemMcp.servers.length : 0 }})</button>
+      </label>
+      <label class="row switch-row" :title="t('chat.projectMcpSwitchHint')">
+        <input type="checkbox" v-model="tuneDraft.project_mcp" />
+        <span class="ellipsis"><strong>{{ t('chat.projectMcpSwitch') }}</strong></span>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" @click.prevent.stop="openSubDialog('mcp')">{{ t('chat.viewList') }} ({{ projectMcp.length }})</button>
+      </label>
+      <label class="row switch-row" :title="t('chat.systemSwitchHint')">
+        <input type="checkbox" v-model="tuneDraft.system" />
+        <span class="ellipsis"><strong>{{ t('chat.systemSwitch') }}</strong></span>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" @click.prevent.stop="openSubDialog('system')">{{ t('chat.viewList') }} ({{ systemSkills.length }})</button>
+      </label>
+      <label class="row switch-row" :title="t('chat.skillsSwitchHint')">
+        <input type="checkbox" v-model="tuneDraft.skills" />
+        <span class="ellipsis"><strong>{{ t('chat.skillsSwitch') }}</strong></span>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" @click.prevent.stop="openSubDialog('skills')">{{ t('chat.viewList') }} ({{ projectSkills.length }})</button>
+      </label>
+      <div class="row" style="margin-top: 8px">
+        <button class="ghost" @click="refreshSession">{{ t('chat.refresh') }}</button>
+        <span class="hint">{{ t('chat.refreshHint') }}</span>
+      </div>
+      <dl v-if="paths" class="info-grid">
+        <dt>{{ t('chat.pathsProjectSkills') }}</dt>
+        <dd class="mono ellipsis" :title="(paths.project_skills_dirs || []).join('\n')">{{ (paths.project_skills_dirs || []).join(' , ') }}</dd>
+        <dt>{{ t('chat.pathsMcpJson') }}</dt>
+        <dd class="mono ellipsis" :title="paths.mcp_json">
+          {{ paths.mcp_json }}<span v-if="!paths.mcp_json_exists" class="hint"> · {{ t('chat.pathsMcpJsonMissing') }}</span>
+        </dd>
+      </dl>
+      <!-- sub-dialog: the list behind one of the switches, so the main dialog
+           stays short no matter how many entries the project declares -->
+      <div v-if="subDialog" class="modal-mask fit" @click.self="subDialog = ''">
+        <div class="modal" style="max-height: 72vh; overflow: auto; min-width: 460px">
+          <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
+            <h3 style="margin: 0">{{ subDialog === 'mcp' ? t('chat.projectMcpSwitch') : subDialog === 'sysmcp' ? t('chat.systemMcpSwitch') : subDialog === 'skills' ? t('chat.skillsSwitch') : t('chat.systemSwitch') }}</h3>
+            <span class="spacer"></span>
+            <button class="ghost" @click="subDialog = ''">{{ t('common.close') }}</button>
+          </div>
+          <template v-if="subDialog === 'mcp'">
+            <p v-if="!projectMcp.length" class="muted small">{{ t('chat.noProjectMcp') }}</p>
+            <div v-for="s in projectMcp" :key="s.name" class="row switch-row" :title="s.config.type === 'http' ? s.config.url : [s.config.command, ...(s.config.args || [])].join(' ')">
+              <span class="badge" :class="s.state">{{ t('downstream.states.' + s.state) }}</span>
+              <span><span class="mono">{{ s.name }}</span><span class="hint">{{ s.error || (s.tools.length ? s.tools.map((x) => 'mcp__' + s.name + '__' + x.name).join(', ') : '') }}</span></span>
+            </div>
+          </template>
+          <template v-else-if="subDialog === 'sysmcp'">
+            <p class="hint" style="margin: 0 0 4px">{{ t('chat.mcpServers') }}</p>
+            <p v-if="!systemMcp.servers.length" class="muted small">{{ t('common.none') }}</p>
+            <div v-for="s in systemMcp.servers" :key="s.id" class="row switch-row" :title="s.config.type === 'http' ? s.config.url : [s.config.command, ...(s.config.args || [])].join(' ')">
+              <span class="badge" :class="s.state">{{ t('downstream.states.' + s.state) }}</span>
+              <span><span class="mono">{{ s.name }}</span><span class="hint">{{ s.error || (s.tools.length ? s.tools.map((x) => 'mcp__' + s.name + '__' + x.name).join(', ') : '') }}</span></span>
+            </div>
+          </template>
+          <template v-else>
+            <p v-if="!(subDialog === 'skills' ? projectSkills : systemSkills).length" class="muted small">
+              {{ subDialog === 'skills' ? t('chat.noSkills') : t('chat.noSystemSkills') }}
+            </p>
+            <label v-for="s in (subDialog === 'skills' ? projectSkills : systemSkills)" :key="s.name" class="row switch-row" :title="s.path">
+              <input type="checkbox" :checked="skillOn(s)" :disabled="subDialog === 'skills' ? !draft.skills : !draft.system" @change="toggleSkill(s)" />
+              <span><span class="mono">{{ s.name }}</span><span class="hint">{{ s.description || s.path }}</span></span>
+            </label>
+          </template>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- the cache-reset warning (ADR 0032): shown when saving would change any
+       switch that reaches the next turn's prompt (tools or system prompt) -->
+  <div v-if="cacheWarn" class="modal-mask fit" @click.self="cacheWarn = false">
+    <div class="modal" style="max-width: 480px" role="alertdialog">
+      <h2 style="margin: 0 0 10px; color: var(--err)">⚠ {{ t('chat.cacheWarnTitle') }}</h2>
+      <p style="margin: 0 0 8px">{{ t('chat.cacheWarnText', { names: draftChangedNames().join('、') }) }}</p>
+      <p class="hint" style="margin: 0 0 16px">{{ t('chat.cacheWarnHint') }}</p>
+      <div class="row" style="justify-content: flex-end">
+        <button class="ghost" :disabled="saving" @click="cacheWarn = false">{{ t('common.cancel') }}</button>
+        <button class="danger" :disabled="saving" @click="saveTuning(true)">{{ t('chat.cacheWarnConfirm') }}</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 局域网 http 打开时开启浏览器开关的引导（ADR 0060） -->
+  <div v-if="voiceGuideOpen" class="modal-mask fit" @click.self="voiceGuideOpen = false">
+    <div class="modal voice-guide" style="max-width: 560px" role="dialog" aria-modal="true">
+      <h2 style="margin: 0 0 10px">🎤 {{ t('chat.voiceGuideTitle') }}</h2>
+      <p style="margin: 0 0 10px">{{ t('chat.voiceGuideWhy') }}</p>
+      <ol v-if="micGuide" class="voice-guide-steps">
+        <li>{{ t('chat.voiceGuideStep1') }}
+          <div class="voice-guide-copy"><code>{{ micGuide.flag }}</code>
+            <button type="button" class="ghost" @click="copyGuideText(micGuide.flag)">{{ guideCopied === micGuide.flag ? t('common.copied') : t('common.copy') }}</button></div>
+        </li>
+        <li>{{ t('chat.voiceGuideStep2') }}
+          <div class="voice-guide-copy"><code>{{ micGuide.origin }}</code>
+            <button type="button" class="ghost" @click="copyGuideText(micGuide.origin)">{{ guideCopied === micGuide.origin ? t('common.copied') : t('common.copy') }}</button></div>
+        </li>
+        <li>{{ t('chat.voiceGuideStep3') }}</li>
+        <li>{{ t('chat.voiceGuideStep4') }}</li>
+      </ol>
+      <p v-if="micGuide" class="hint" style="margin: 0 0 16px">{{ t('chat.voiceGuideIpNote') }}</p>
+      <template v-else>
+        <p style="margin: 0 0 8px">{{ t('chat.voiceGuideOtherBrowser') }}</p>
+        <div class="voice-guide-copy" style="margin-bottom: 16px"><code>{{ panelOrigin }}</code>
+          <button type="button" class="ghost" @click="copyGuideText(panelOrigin)">{{ guideCopied === panelOrigin ? t('common.copied') : t('common.copy') }}</button></div>
+      </template>
+      <div class="row" style="justify-content: flex-end">
+        <button type="button" @click="voiceGuideOpen = false">{{ t('common.close') }}</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- the same warning in front of the composer's "Turn on" for images (ADR 0032, 0053) -->
+  <div v-if="visionWarn" class="modal-mask fit" @click.self="visionWarn = false">
+    <div class="modal" style="max-width: 480px" role="alertdialog">
+      <h2 style="margin: 0 0 10px; color: var(--err)">⚠ {{ t('chat.cacheWarnTitle') }}</h2>
+      <p style="margin: 0 0 8px">{{ t('chat.cacheWarnText', { names: t('chat.visionSwitch') }) }}</p>
+      <p class="hint" style="margin: 0 0 16px">{{ t('chat.cacheWarnHint') }}</p>
+      <div class="row" style="justify-content: flex-end">
+        <button class="ghost" :disabled="saving" @click="visionWarn = false">{{ t('common.cancel') }}</button>
+        <button class="danger" :disabled="saving" @click="confirmEnableVision">{{ t('chat.cacheWarnConfirm') }}</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="info" class="modal-mask fit" @click.self="info = null">
+    <div class="modal info-modal">
+      <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
+        <h2 style="margin: 0">{{ t('chat.infoTitle') }}</h2>
+        <span class="spacer"></span>
+        <button class="ghost" @click="info = null">{{ t('common.close') }}</button>
+      </div>
+      <p v-if="info.loading" class="muted">{{ t('common.loading') }}</p>
+      <template v-else>
+        <dl class="info-grid">
+          <dt>{{ t('chat.infoName') }}</dt><dd class="ellipsis" :title="info.title">{{ info.title || t('chat.untitled') }}</dd>
+          <dt>{{ t('chat.infoId') }}</dt><dd class="mono ellipsis">{{ info.id }}</dd>
+          <dt>{{ t('chat.infoCreated') }}</dt><dd>{{ fmtTime(info.created_at) }}</dd>
+          <dt>{{ t('chat.infoUpdated') }}</dt><dd>{{ fmtTime(info.updated_at) }}</dd>
+          <dt>{{ t('chat.infoTurns') }}</dt><dd>{{ info.turns }}</dd>
+          <dt>{{ t('chat.infoRounds') }}</dt><dd>{{ info.rounds }}</dd>
+          <dt>{{ t('chat.infoToolCalls') }}</dt><dd>{{ info.tool_calls }}</dd>
+          <dt>{{ t('detail.tokens') }}</dt><dd>{{ info.prompt_tokens.toLocaleString() }} / {{ info.completion_tokens.toLocaleString() }}</dd>
+          <template v-if="toolBreakdown">
+            <dt>{{ t('chat.infoByTool') }}</dt><dd class="wide clamp mono small" :title="toolBreakdown">{{ toolBreakdown }}</dd>
+          </template>
+          <dt>{{ t('detail.cwd') }}</dt><dd class="wide mono ellipsis" :title="info.cwd">{{ info.cwd }}</dd>
+          <dt>{{ t('chat.infoModels') }}</dt><dd class="wide clamp" :title="info.models.join(', ')">{{ info.models.length ? info.models.join(', ') : '—' }}</dd>
+          <dt>{{ t('chat.infoTools') }}</dt><dd class="wide clamp mono small" :title="info.tools.join(', ')">{{ info.tools.join(', ') }}</dd>
+        </dl>
+        <div class="row" style="margin: 12px 0 6px; flex-wrap: nowrap; align-items: baseline">
+          <h3 style="margin: 0; white-space: nowrap">{{ t('tasks.promptPreview') }}<span v-if="info.preview_tokens" class="muted small" style="font-weight: 400"> · {{ t('tasks.previewTokens', { n: info.preview_tokens.toLocaleString() }) }}</span></h3>
+          <span class="hint ellipsis" style="margin: 0; flex: 1 1 0; min-width: 0" :title="t('chat.infoPromptHint')">{{ t('chat.infoPromptHint') }}</span>
+          <button class="ghost" style="flex: none" @click="copyInfoPrompt">{{ infoCopied ? t('common.copied') : t('common.copy') }}</button>
+        </div>
+        <PromptSections :sections="infoSections" />
+      </template>
+    </div>
+  </div>
+
+  <DiffModal :call="diffCall" @close="closeDiff" />
+</template>

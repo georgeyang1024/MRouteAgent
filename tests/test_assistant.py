@@ -1,0 +1,968 @@
+"""Assistant (ADR 0073): one resident sentinel with a preset prompt and its
+own long-lived session; webhook events, panel messages and the idle heartbeat
+all become ordinary TaskManager turns. The webhook is the trust boundary, the
+pending queue absorbs out-of-window events, and the only way out to a person
+is send_message over the outbound allowlist."""
+
+import json
+import random
+import time
+from datetime import datetime
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from conftest import FakeLLM, add_model, sse
+from mrouteagent import assistant
+from mrouteagent.app import State, create_app
+from mrouteagent.db import Database
+from mrouteagent.tasks import is_exchange
+from mrouteagent.tools.base import ToolContext, ToolError
+
+FINAL = ("succeeded", "failed", "over_limit", "cancelled")
+CONV = "group-cidAB+/c=="
+HEARTBEAT = assistant.HEARTBEAT_PREFIX
+
+
+@pytest.fixture
+def client(tmp_path):
+    state = State(tmp_path / "data.db")
+    # 值守时间段放开成全天：出厂的 10:00–18:00 会让结果随运行时刻变化；要测窗外的用例自己 monkeypatch window。
+    state.db.set_setting("assistant_active_start", "")
+    state.db.set_setting("assistant_active_end", "")
+    model_id = add_model(state.db, "m")
+    fake = FakeLLM({"m": [sse("hello from the sentinel")]})
+    state.agent.http = fake.client()
+    panel = {"Authorization": f"Bearer {state.db.new_default_token}"}
+    hook = state.db.create_token("pusher", webhook=True)["token"]
+    ext = state.db.create_token("bot", external=True)["token"]
+    with TestClient(create_app(state), headers=panel) as c:
+        c.state = state
+        c.fake = fake
+        c.model_id = model_id
+        c.hook = {"Authorization": f"Bearer {hook}"}
+        c.ext = {"Authorization": f"Bearer {ext}"}
+        yield c
+
+
+DEFAULT_ITEMS = [{"text": assistant.ASSISTANT_INSPECTION_CONTENT, "enabled": True}]
+
+
+def contents(items):
+    """The settings group the inspection contents are saved with (ADR 0084, 0104)."""
+    return {"assistant_idle_mode": assistant.ASSISTANT_IDLE_MODE, "assistant_input_mode": assistant.ASSISTANT_INPUT_MODE,
+            "assistant_inspection_items": items}
+
+
+def switch_on(client, **more):
+    r = client.put("/api/assistant", json={"assistant_enabled": True, **more})
+    assert r.status_code == 200
+    return r.json()
+
+
+def hook_event(client, text, message_id=None, **more):
+    """An instruction, to the webhook address (ADR 0104)."""
+    body = {"text": text, **more}
+    if message_id is not None:
+        body["message_id"] = message_id
+    return client.post("/api/assistants/webhook", json=body, headers=client.hook)
+
+
+def post_event(client, text, message_id=None, **more):
+    """An event, to the events address (ADR 0104)."""
+    body = {"text": text, **more}
+    if message_id is not None:
+        body["message_id"] = message_id
+    return client.post("/api/assistants/events", json=body, headers=client.hook)
+
+
+def notices(client):
+    return [e["data"]["text"] for e in client.state.integrations.events_after("dingtalk", 0) if e["type"] == "notice"]
+
+
+def with_alerts(client, **more):
+    """The sentinel on, with an integration conversation as its alert channel."""
+    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    wait_task(client, integration_message(client).json()["task_id"])
+    switch_on(client, assistant_outbound=[{"source": "dingtalk", "conversation": CONV, "alert": True}], **more)
+
+
+def integration_message(client, text="hi", message_id="m1", **more):
+    body = {"source": "dingtalk", "source_name": "钉钉", "conversation": CONV,
+            "conversation_name": "项目群", "kind": "group", "sender": {"id": "10001", "name": "张三"},
+            "message_id": message_id, "text": text,
+            "extra": {"reply_token": "rt-" + message_id}, **more}
+    return client.post("/api/integrations/messages", json=body, headers=client.ext)
+
+
+def wait_task(client, task_id, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        task = client.get(f"/api/tasks/{task_id}").json()
+        if task["status"] in FINAL:
+            return task
+        time.sleep(0.05)
+    raise AssertionError(f"task {task_id} did not finish")
+
+
+def wait_for(cond, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return
+        time.sleep(0.05)
+    raise AssertionError("condition not reached")
+
+
+def test_the_window_covers_the_day_and_spans_midnight(tmp_path):
+    d = Database(tmp_path / "w.db")
+    try:
+        ts = lambda h, m=0: datetime(2026, 11, 24, h, m).timestamp()
+        d.set_setting("assistant_active_start", "")
+        d.set_setting("assistant_active_end", "")
+        assert assistant.window(d, ts(10)) and assistant.window(d, ts(0))  # blank bounds: all day
+        d.set_setting("assistant_active_start", "09:00")
+        d.set_setting("assistant_active_end", "18:00")
+        assert assistant.window(d, ts(9)) and assistant.window(d, ts(18))
+        assert assistant.window(d, ts(10, 30))
+        assert not assistant.window(d, ts(20))
+        d.set_setting("assistant_active_start", "22:00")
+        d.set_setting("assistant_active_end", "06:00")
+        assert assistant.window(d, ts(23)) and assistant.window(d, ts(3))
+        assert not assistant.window(d, ts(12))
+        for bad in ("25:00", "aa:bb", "09:60", "9"):
+            d.set_setting("assistant_active_start", bad)
+            assert assistant.window(d, ts(12))  # malformed: treated as blank
+    finally:
+        d.close()
+
+
+def test_the_next_window_open_is_now_inside_and_the_next_start_outside(tmp_path):
+    d = Database(tmp_path / "w.db")
+    try:
+        ts = lambda h, m=0: datetime(2026, 11, 24, h, m).timestamp()
+        d.set_setting("assistant_active_start", "")
+        assert assistant.next_window_open(d, ts(12)) == ts(12)  # all day: any time
+        d.set_setting("assistant_active_start", "09:00")
+        d.set_setting("assistant_active_end", "18:00")
+        assert assistant.next_window_open(d, ts(10)) == ts(10)
+        assert assistant.next_window_open(d, ts(20)) == ts(9) + 86400  # tomorrow's start
+        d.set_setting("assistant_active_start", "22:00")
+        d.set_setting("assistant_active_end", "06:00")
+        assert assistant.next_window_open(d, ts(12)) == ts(22)  # a midnight-spanning window
+        assert assistant.next_window_open(d, ts(23)) == ts(23)
+    finally:
+        d.close()
+
+
+def test_the_window_follows_the_weekday_mask(tmp_path):
+    d = Database(tmp_path / "w.db")
+    try:
+        # 2026-11-21 is a Saturday, 2026-11-23 a Monday.
+        ts = lambda day, h, m=0: datetime(2026, 11, day, h, m).timestamp()
+        d.set_setting("assistant_active_start", "09:00")
+        d.set_setting("assistant_active_end", "18:00")
+        d.set_setting("assistant_active_days", [6, 7])  # the weekend only
+        assert assistant.window(d, ts(21, 10)) and assistant.window(d, ts(22, 10))
+        assert not assistant.window(d, ts(23, 10))  # Monday is not picked
+        d.set_setting("assistant_active_days", [1, 2, 3, 4, 5])
+        assert assistant.window(d, ts(23, 10)) and not assistant.window(d, ts(21, 10))
+        d.set_setting("assistant_active_start", "")
+        d.set_setting("assistant_active_end", "")  # no time range: all day of the picked days
+        assert assistant.window(d, ts(23, 3)) and not assistant.window(d, ts(21, 3))
+        d.set_setting("assistant_active_days", [])
+        assert assistant.window(d, ts(21, 3))  # no weekday picked: every day
+    finally:
+        d.close()
+
+
+def test_the_old_idle_inspection_switch_folds_into_the_contents(tmp_path):
+    """The idle-inspection switch is gone (ADR 0104): saved off, every content
+    is switched off at start; saved on, nothing changes; the key goes either way."""
+    d = Database(tmp_path / "w.db")
+    try:
+        d.set_setting("assistant_heartbeat", False)
+        d.set_setting("assistant_inspection_content", "旧内容")
+        assert not assistant.patrolling(d)  # read as off even before the fold
+        assistant.fold_heartbeat_switch(d)
+        assert not d.has_setting("assistant_heartbeat")
+        assert d.get_setting("assistant_inspection_items") == [{"text": "旧内容", "enabled": False}]
+        assert not assistant.patrolling(d)
+
+        d.set_setting("assistant_inspection_items", [{"text": "甲", "enabled": True}, {"text": "乙", "enabled": False}])
+        d.set_setting("assistant_heartbeat", False)
+        assistant.fold_heartbeat_switch(d)
+        assert assistant.inspection_items(d) == [{"text": "甲", "enabled": False}, {"text": "乙", "enabled": False}]
+
+        d.set_setting("assistant_inspection_items", [{"text": "甲", "enabled": True}])
+        d.set_setting("assistant_heartbeat", True)
+        assistant.fold_heartbeat_switch(d)
+        assert not d.has_setting("assistant_heartbeat")
+        assert assistant.inspection_items(d) == [{"text": "甲", "enabled": True}] and assistant.patrolling(d)
+        assistant.fold_heartbeat_switch(d)  # nothing left to fold
+        assert assistant.inspection_items(d) == [{"text": "甲", "enabled": True}]
+    finally:
+        d.close()
+
+
+def test_a_midnight_span_belongs_to_the_day_it_starts(tmp_path):
+    d = Database(tmp_path / "w.db")
+    try:
+        ts = lambda day, h, m=0: datetime(2026, 11, day, h, m).timestamp()
+        d.set_setting("assistant_active_start", "22:00")
+        d.set_setting("assistant_active_end", "06:00")
+        d.set_setting("assistant_active_days", [5])  # Friday night only
+        assert assistant.window(d, ts(20, 23))  # Friday 23:00
+        assert assistant.window(d, ts(21, 3))  # Saturday 03:00 is still Friday's shift
+        assert assistant.window(d, ts(21, 6))  # the end bound is inside
+        assert not assistant.window(d, ts(21, 22))  # Saturday night is not picked
+        assert not assistant.window(d, ts(21, 12))
+    finally:
+        d.close()
+
+
+def test_next_window_open_steps_over_the_closed_days(tmp_path):
+    d = Database(tmp_path / "w.db")
+    try:
+        ts = lambda day, h, m=0: datetime(2026, 11, day, h, m).timestamp()
+        d.set_setting("assistant_active_start", "09:00")
+        d.set_setting("assistant_active_end", "18:00")
+        d.set_setting("assistant_active_days", [1, 2, 3, 4, 5])
+        assert assistant.next_window_open(d, ts(20, 20)) == ts(23, 9)  # Friday evening: Monday
+        assert assistant.next_window_open(d, ts(21, 10)) == ts(23, 9)  # Saturday: Monday
+        d.set_setting("assistant_active_start", "22:00")
+        d.set_setting("assistant_active_end", "06:00")
+        d.set_setting("assistant_active_days", [5])
+        assert assistant.next_window_open(d, ts(21, 7)) == ts(27, 22)  # after Friday's shift: next Friday
+    finally:
+        d.close()
+
+
+def test_the_panel_shows_when_the_next_patrol_falls_due(client):
+    off = [{"text": "x", "enabled": False}]
+    assert switch_on(client, **contents(off))["next_patrol_at"] is None  # every content off: nothing patrols
+    switch_on(client, **contents(DEFAULT_ITEMS), assistant_patrol_s=1800,
+              assistant_active_start="", assistant_active_end="")
+    state = client.state
+    state.assistant._last_trigger = time.monotonic() - 600  # woken 10 minutes ago
+    due = client.get("/api/assistant").json()["next_patrol_at"]
+    assert 1190 <= due - time.time() <= 1210  # 1800s interval minus the 600s idle
+
+
+def test_the_settings_are_validated_and_clamped(client):
+    for body in ({"assistant_nonsense": 1}, {"assistant_active_start": "25:00"},
+                 {"assistant_active_days": "nope"}, {"assistant_active_days": [0]},
+                 {"assistant_active_days": [8]}, {"assistant_active_days": ["x"]},
+                 {"assistant_model_sort": "fastest"}, {"assistant_model_id": 999},
+                 {"assistant_model_id": -1}, {"assistant_outbound": [{"source": "dingtalk"}]},
+                 {"assistant_outbound": "nope"}, {"assistant_queue_max": 10}):
+        assert client.put("/api/assistant", json=body).status_code == 400
+    view = client.put("/api/assistant", json={"assistant_active_days": [5, 1, 5]}).json()
+    assert view["active_days"] == [1, 5]  # deduplicated and sorted
+    view = client.put("/api/assistant", json={
+        "assistant_patrol_s": 10, "assistant_debounce_s": -5,
+        "assistant_instruction_max": 0, "assistant_event_max": 9999, "assistant_model_id": client.model_id}).json()
+    assert (view["patrol_s"], view["debounce_s"], view["instruction_max"], view["event_max"]) == (60, 0, 1, 5000)
+    assert view["model_id"] == client.model_id and view["model_sort"] == "random"
+
+
+def test_off_by_default_nothing_answers(client):
+    assert client.get("/api/meta").json()["assistant_enabled"] is False
+    assert client.get("/api/assistant").json()["enabled"] is False  # readable while off
+    assert client.post("/api/assistant/message", json={"text": "hi"}).status_code == 404
+    assert client.post("/api/assistant/session").status_code == 404
+    assert hook_event(client, "hi").status_code == 404  # even with a webhook-ticked token
+    assert client.get("/api/assistants/webhook/tasks/rcpt_x", headers=client.hook).status_code == 404
+    switch_on(client)
+    assert client.post("/api/assistant/message", json={"text": "hi"}).json()["task_id"]
+    assert client.post("/api/assistants/webhook", json={"text": "hi"}).status_code == 403  # the panel's token is not ticked
+    assert client.post("/api/assistants/webhook", json={"text": "hi"},
+                       headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def test_webhook_payload_validation(client):
+    switch_on(client)
+    assert client.post("/api/assistants/webhook", json={}, headers=client.hook).status_code == 400
+    assert client.post("/api/assistants/webhook", json={"text": "  "}, headers=client.hook).status_code == 400
+    assert client.post("/api/assistants/webhook", json={"text": "hi", "extra": []}, headers=client.hook).status_code == 400
+    assert hook_event(client, "hi", extra={"build": 42}).status_code == 200
+    # a priority is an int (ADR 0104): not a bool, a float or a string, and within 32 bits
+    for bad in (True, 1.5, "1", 2 ** 31, -(2 ** 31) - 1):
+        assert hook_event(client, "hi", priority=bad).status_code == 400
+        assert post_event(client, "hi", priority=bad).status_code == 400
+    assert hook_event(client, "hi", priority=2 ** 31 - 1).status_code == 200
+    assert post_event(client, "hi", priority=-(2 ** 31)).status_code == 200
+    # an event is kept short: all the waiting ones go to the model as one turn
+    assert post_event(client, "hi", extra={"log": "x" * 3000}).status_code == 400
+    assert hook_event(client, "hi", extra={"log": "x" * 3000}).status_code == 200
+    assert post_event(client, "e" * 5000).json() == {"pending": True}
+    assert [len(e["text"]) for e in client.state.assistant.queue if e["kind"] == "event"][-1] == 2000
+
+
+def test_webhook_instructions_debounce_into_one_turn(client):
+    switch_on(client, assistant_debounce_s=2)
+    one = hook_event(client, "build failed", message_id="e1", source_name="CI").json()
+    assert set(one) == {"task_id", "waiting"} and one["waiting"] is True
+    two = hook_event(client, "tests red", message_id="e2").json()
+    assert two["task_id"] == one["task_id"]
+    dup = hook_event(client, "build failed", message_id="e1").json()
+    assert dup["duplicate"] is True and dup["task_id"] == one["task_id"]
+    assert client.get(f"/api/tasks/{one['task_id']}").json()["status"] == "queued"  # held, not started
+    three = hook_event(client, "deploy now", priority=5).json()
+    assert three["task_id"] == one["task_id"]
+    task = wait_task(client, one["task_id"])
+    assert task["status"] == "succeeded"
+    assert task["instruction"].count("<instruction ") == 3
+    assert task["instruction"].startswith("（输入任务来源：Webhook 指令）\n\n<webhook-instructions>\n"
+                                          '<instruction source_name="外部系统" priority="5">\ndeploy now\n</instruction>')
+    assert task["instruction"].rstrip().endswith("</webhook-instructions>")
+    # in the turn: the highest priority first, then as they came
+    assert task["instruction"].index("deploy now") < task["instruction"].index("build failed") < task["instruction"].index("tests red")
+
+
+def test_out_of_window_input_queues_and_drains_one_turn_at_a_time(client, monkeypatch):
+    """Outside the window everything waits (ADR 0073); when it opens, the queue
+    lets one turn out at a time (ADR 0104): the page message first, then the
+    instruction and the events, the earlier first among equal priorities."""
+    switch_on(client, assistant_debounce_s=0)
+    monkeypatch.setattr(assistant, "window", lambda db, now=None: False)
+    assert hook_event(client, "night build failed", message_id="e1", source_name="CI").json() == {"pending": True}
+    dup = hook_event(client, "night build failed", message_id="e1").json()
+    assert dup["duplicate"] is True and dup["task_id"] is None
+    # the two addresses keep their own message ids
+    assert post_event(client, "disk 91%", message_id="e1", source_name="监控").json() == {"pending": True}
+    assert client.post("/api/assistant/message", json={"text": "帮我看看"}).json() == {"queued": True}
+    assert len(client.state.assistant.queue) == 3
+    monkeypatch.undo()
+    sid = client.get("/api/assistant").json()["session_id"] or client.portal.call(client.state.assistant.ensure_session)
+    texts = lambda: [t["instruction"] for t in client.get(f"/api/sessions/{sid}").json()["tasks"]]
+    for n in (1, 2, 3):
+        client.portal.call(client.state.assistant.tick)
+        wait_for(lambda: len(texts()) >= n)  # the background tick may have let it out already
+        wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][-1]["id"])
+    assert not client.state.assistant.queue
+    panel, instruction, events = texts()
+    assert panel == "（输入任务来源：值守页面）\n\n帮我看看"
+    assert instruction == ("（输入任务来源：Webhook 指令）\n\n<webhook-instructions>\n"
+                           '<instruction source_name="CI" priority="0">\nnight build failed\n</instruction>\n</webhook-instructions>')
+    assert events == ("（输入任务来源：Webhook 事件）\n\n<webhook-events>\n"
+                      '<event source_name="监控" priority="0">\ndisk 91%\n</event>\n</webhook-events>')
+
+
+def test_a_full_queue_drops_the_lowest_priority_and_alerts_once_then_sums_up(client, monkeypatch):
+    """Each kind has its own limit (ADR 0104): over it, the lowest priority
+    goes, the earliest of equals, the newcomer too when it is the lowest. The
+    first drop alerts at once; the rest are told together when the queue next
+    lets a turn out. Page messages take no place and are never dropped."""
+    with_alerts(client, assistant_instruction_max=2, assistant_event_max=1, assistant_debounce_s=0)
+    monkeypatch.setattr(assistant, "window", lambda db, now=None: False)
+    queued = lambda kind: [(e["text"], e["priority"]) for e in client.state.assistant.queue if e["kind"] == kind]
+    assert hook_event(client, "a", priority=1).json() == {"pending": True}
+    assert hook_event(client, "b", priority=0).json() == {"pending": True}
+    assert hook_event(client, "c", priority=5).json() == {"pending": True}  # b, the lowest, goes
+    assert queued("instruction") == [("a", 1), ("c", 5)]
+    assert len(notices(client)) == 1 and "队列已满" in notices(client)[0] and "优先级 0 的值守指令：b" in notices(client)[0]
+    assert hook_event(client, "d", priority=0, message_id="m-d").json() == {"dropped": True}  # the newcomer is the lowest
+    assert hook_event(client, "d", priority=9, message_id="m-d").json() == {"pending": True}  # a dropped one is not remembered
+    assert queued("instruction") == [("c", 5), ("d", 9)]  # a went: of the lowest, the earliest
+    assert post_event(client, "x").json() == {"pending": True}
+    assert post_event(client, "y").json() == {"pending": True}  # equal priorities: the earlier one goes
+    assert queued("event") == [("y", 0)]
+    for i in range(3):
+        assert client.post("/api/assistant/message", json={"text": f"msg {i}"}).json() == {"queued": True}
+    assert len(notices(client)) == 1  # only the first drop alerted at once
+    monkeypatch.undo()
+    client.portal.call(client.state.assistant.tick)
+    assert len(notices(client)) == 2
+    assert notices(client)[1] == "值守的未处理队列积压期间又淘汰了值守指令 2 条、值守事件 1 条。"
+
+
+def test_the_queue_dialog_lists_turns_in_the_order_they_will_go(client, monkeypatch):
+    """ADR 0104: page messages first; then the instruction groups and the batch
+    of events by the highest priority inside; the items of one turn together,
+    instructions by priority, events as they came; the inspections last."""
+    switch_on(client, assistant_debounce_s=60)
+    monkeypatch.setattr(assistant, "window", lambda db, now=None: False)
+    hook_event(client, "inst a", priority=0)
+    post_event(client, "event x", priority=1)
+    hook_event(client, "inst b", priority=3)
+    post_event(client, "event y", priority=0)
+    client.post("/api/assistant/message", json={"text": "page"})
+    client.state.assistant._queue_append("inspection", "巡检", "巡检")
+    items = client.get("/api/assistant/queue").json()["items"]
+    assert [(e["kind"], e["text"], e["priority"]) for e in items] == [
+        ("panel", "page", None),
+        ("instruction", "inst b", 3), ("instruction", "inst a", 0),  # one group: within the debounce window
+        ("event", "event x", 1), ("event", "event y", 0),
+        ("inspection", "巡检", None)]
+    assert items[1]["turn"] == items[2]["turn"] and items[1]["turn_size"] == 2
+    assert items[3]["turn"] == items[4]["turn"] != items[1]["turn"]
+    assert client.get("/api/assistant").json()["queue_length"] == 6
+
+
+def test_instructions_group_by_the_debounce_window(client, monkeypatch):
+    """Instructions waiting in the queue form one turn per debounce window, and
+    a group waits until its window has passed (ADR 0104)."""
+    switch_on(client, assistant_debounce_s=1)
+    monkeypatch.setattr(assistant, "window", lambda db, now=None: False)
+    hook_event(client, "one")
+    hook_event(client, "two")
+    time.sleep(1.1)
+    hook_event(client, "three")
+    turns = [e["turn"] for e in client.get("/api/assistant/queue").json()["items"]]
+    assert turns[0] == turns[1] != turns[2]
+    monkeypatch.undo()
+    sid = client.portal.call(client.state.assistant.ensure_session)
+    texts = lambda: [t["instruction"] for t in client.get(f"/api/sessions/{sid}").json()["tasks"]]
+    client.portal.call(client.state.assistant.tick)
+    wait_for(lambda: len(texts()) == 1)
+    assert "one" in texts()[0] and "two" in texts()[0] and "three" not in texts()[0]
+
+
+def test_an_event_waits_its_debounce_and_holds_off_instructions(client):
+    """An event always waits in the queue, without a receipt, until the debounce
+    window from the first one has passed; while it waits, the sentinel is not
+    idle, so an instruction queues behind it by priority instead of starting a
+    held turn (ADR 0104)."""
+    switch_on(client, assistant_debounce_s=60)
+    assert post_event(client, "build red").json() == {"pending": True}
+    assert hook_event(client, "fix it").json() == {"pending": True}
+    client.portal.call(client.state.assistant.tick)
+    assert client.state.assistant._busy() is False  # nothing ripe yet: no turn
+    assert [e["kind"] for e in client.state.assistant.queue] == ["event", "instruction"]
+
+
+def test_the_old_queue_limit_is_dropped_without_carrying_it_over(tmp_path):
+    d = Database(tmp_path / "q.db")
+    try:
+        d.set_setting("assistant_queue_max", 7)
+        assistant.drop_queue_max(d)
+        assert not d.has_setting("assistant_queue_max")
+        assert (assistant.queue_cap(d, "instruction"), assistant.queue_cap(d, "event")) == (50, 100)
+    finally:
+        d.close()
+
+
+def test_the_queue_dialog_cancels_one_pending_event(client, monkeypatch):
+    switch_on(client, assistant_active_start="00:01", assistant_active_end="00:02")
+    assert client.post("/api/assistant/message", json={"text": "第一条"}).json() == {"queued": True}
+    assert client.post("/api/assistant/message", json={"text": "第二条"}).json() == {"queued": True}
+    items = client.get("/api/assistant/queue").json()["items"]
+    assert [e["text"] for e in items] == ["第一条", "第二条"]  # oldest first, each with an id
+    assert client.delete(f"/api/assistant/queue/{items[0]['id']}").json() == {"removed": True}
+    rest = client.get("/api/assistant/queue").json()["items"]
+    assert [e["text"] for e in rest] == ["第二条"]
+    # the queue moved on (or the dialog was stale): nothing to remove, no error
+    assert client.delete(f"/api/assistant/queue/{items[0]['id']}").json() == {"removed": False}
+
+
+def test_the_heartbeat_patrols_when_idle_and_carries_the_last_summary(client):
+    switch_on(client, assistant_patrol_s=60,
+              assistant_active_start="", assistant_active_end="")
+    state = client.state
+    state.assistant._last_trigger = time.monotonic() - 3600
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 1)
+    first = wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][0]["id"])
+    assert first["instruction"] == assistant.ASSISTANT_INSPECTION_CONTENT
+    assert first["status"] == "succeeded"
+    assert state.assistant._last_heartbeat_summary == "hello from the sentinel"
+    state.assistant._last_trigger = time.monotonic() - 3600
+    client.portal.call(state.assistant.tick)
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 2)
+    second = wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][1]["id"])
+    assert second["instruction"] == assistant.ASSISTANT_INSPECTION_CONTENT
+
+
+def test_no_heartbeat_while_sentinel_turn_running_or_queued(client, monkeypatch):
+    """Running or queued sentinel turns block the idle heartbeat (ADR 0092)."""
+    switch_on(client, assistant_patrol_s=60,
+              assistant_active_start="", assistant_active_end="")
+    state = client.state
+    # 用一次带工具调用的回复让这一轮真的停在运行中，否则默认脚本会立刻结束
+    client.fake.scripts["m"] = [sse(tool_calls=[{"name": "bash", "arguments": {"command": "sleep 20"}}]), sse("never")]
+    out = client.post("/api/assistant/message", json={"text": "long running task"}).json()
+    task_id = out["task_id"]
+    wait_for(lambda: client.get(f"/api/tasks/{task_id}").json()["status"] in ("running", "queued"))
+    state.assistant._last_trigger = time.monotonic() - 3600
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    tasks_before = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    time.sleep(0.2)
+    tasks_after = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    assert tasks_after == tasks_before, "heartbeat should not fire while a turn is running/queued"
+    client.portal.call(state.tasks.cancel, task_id)
+    wait_task(client, task_id)
+    # on_trace reset the idle since to the terminal state; backdate it again to
+    # let one interval pass before ticking.
+    client.fake.scripts["m"] = [sse("hello from the sentinel")]
+    state.assistant._last_trigger = time.monotonic() - 3600
+    client.portal.call(state.assistant.tick)
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) > tasks_after)
+    heartbeat_task = wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][-1]["id"])
+    assert heartbeat_task["instruction"] == assistant.ASSISTANT_INSPECTION_CONTENT
+
+
+def test_interval_restarts_after_terminal_status(client):
+    """The idle interval restarts after a sentinel turn reaches a terminal state (ADR 0092)."""
+    # a pinned model: the failing turn below retries it alone and fails fast (ADR 0102)
+    switch_on(client, assistant_patrol_s=60, assistant_model_id=client.model_id,
+              assistant_active_start="", assistant_active_end="")
+    state = client.state
+    out = client.post("/api/assistant/message", json={"text": "first task"}).json()
+    first_task = wait_task(client, out["task_id"])
+    sid = client.get("/api/assistant").json()["session_id"]
+    assert first_task["status"] == "succeeded"
+    client.portal.call(state.assistant.tick)
+    tasks_after_first = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    time.sleep(0.1)
+    tasks_after_tick = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    assert tasks_after_tick == tasks_after_first, "heartbeat should not fire immediately after success"
+    view = client.get("/api/assistant").json()
+    next_patrol = view["next_patrol_at"]
+    assert next_patrol > time.time() + 50
+    assert next_patrol < time.time() + 70
+    # the same-model retries are spent and the turn fails; a network error is
+    # retryable and does not cool the pinned model (ADR 0102 revision)
+    client.fake.scripts["m"] = [httpx.ConnectError("refused")]
+    out2 = client.post("/api/assistant/message", json={"text": "failing task"}).json()
+    failed_task = wait_task(client, out2["task_id"])
+    assert failed_task["status"] == "failed"
+    client.portal.call(state.assistant.tick)
+    tasks_after_fail = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    time.sleep(0.1)
+    tasks_after_tick2 = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    assert tasks_after_tick2 == tasks_after_fail, "heartbeat should not fire immediately after failure"
+    client.fake.scripts["m"] = [sse(tool_calls=[{"name": "bash", "arguments": {"command": "sleep 20"}}]), sse("never")]
+    out3 = client.post("/api/assistant/message", json={"text": "to be cancelled"}).json()
+    wait_for(lambda: client.get(f"/api/tasks/{out3['task_id']}").json()["status"] in ("running", "queued"))
+    client.portal.call(state.tasks.cancel, out3["task_id"])
+    cancelled_task = wait_task(client, out3["task_id"])
+    assert cancelled_task["status"] == "cancelled"
+    client.portal.call(state.assistant.tick)
+    tasks_after_cancel = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    time.sleep(0.1)
+    tasks_after_tick3 = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
+    assert tasks_after_tick3 == tasks_after_cancel, "heartbeat should not fire immediately after cancellation"
+
+
+def test_next_patrol_at_reflects_new_semantics(client):
+    """next_patrol_at uses the idle-since timestamp from terminal state or last wake (ADR 0092)."""
+    switch_on(client, assistant_patrol_s=60,
+              assistant_active_start="", assistant_active_end="")
+    state = client.state
+    view = client.get("/api/assistant").json()
+    next_patrol_start = view["next_patrol_at"]
+    assert next_patrol_start is not None
+    assert next_patrol_start > time.time() + 50
+    assert next_patrol_start < time.time() + 70
+    out = client.post("/api/assistant/message", json={"text": "test"}).json()
+    view = client.get("/api/assistant").json()
+    next_patrol_during = view["next_patrol_at"]
+    assert next_patrol_during is not None
+    wait_task(client, out["task_id"])
+    view = client.get("/api/assistant").json()
+    next_patrol_after = view["next_patrol_at"]
+    assert next_patrol_after is not None
+    assert next_patrol_after >= next_patrol_during - 5
+    state.assistant._last_trigger = time.monotonic() - 30
+    view = client.get("/api/assistant").json()
+    next_patrol_manual = view["next_patrol_at"]
+    assert next_patrol_manual > time.time() + 25
+    assert next_patrol_manual < time.time() + 35
+    state.db.set_setting("assistant_active_start", "23:00")
+    state.db.set_setting("assistant_active_end", "06:00")
+    import datetime
+    now_dt = datetime.datetime.fromtimestamp(time.time())
+    if not (now_dt.hour >= 23 or now_dt.hour < 6):
+        view = client.get("/api/assistant").json()
+        next_patrol_closed = view["next_patrol_at"]
+        assert next_patrol_closed >= next_patrol_manual
+    state.db.set_setting("assistant_active_start", "")
+    state.db.set_setting("assistant_active_end", "")
+
+
+def test_the_resident_session_is_created_once_and_hidden_from_the_chat_list(client, tmp_path):
+    info = switch_on(client)
+    assert info["session_id"] is None
+    first = client.post("/api/assistant/session").json()
+    assert first["cwd"] == str(tmp_path / "assistant")
+    assert client.post("/api/assistant/session").json()["session_id"] == first["session_id"]
+    session = client.get(f"/api/sessions/{first['session_id']}").json()
+    options = session["options"]  # the API hands it over already parsed
+    assert session["caller"] == "assistant"
+    assert options["schedules"] is False and options["compaction_threshold"] == 0.2
+    assert session["model_id"] is None and session["auto_order"] == "random"  # random draws afresh every turn
+    assert first["session_id"] not in [s["id"] for s in client.get("/api/sessions").json()["items"]]
+    assert client.get("/api/assistant").json()["session_id"] == first["session_id"]
+
+
+def test_the_model_pick_follows_the_settings(client):
+    switch_on(client, assistant_model_sort="low")
+    sid = client.post("/api/assistant/session").json()["session_id"]
+    session = client.get(f"/api/sessions/{sid}").json()
+    assert session["auto_order"] == "low" and session["model_id"] is None
+    client.state.db.set_setting("assistant_session_id", "")  # forget it: the next use recreates
+    switch_on(client, assistant_model_id=client.model_id)
+    pinned = client.get(f"/api/sessions/{client.post('/api/assistant/session').json()['session_id']}").json()
+    assert pinned["model_id"] == client.model_id and pinned["auto_order"] is None
+
+
+def test_changing_the_model_after_the_session_exists_applies_to_later_turns(client):
+    switch_on(client, assistant_model_sort="low", assistant_active_start="", assistant_active_end="")
+    sid = client.post("/api/assistant/session").json()["session_id"]
+    before = client.get(f"/api/sessions/{sid}").json()
+    assert before["auto_order"] == "low" and before["model_id"] is None
+
+    switch_on(client, assistant_model_id=client.model_id)
+    out = client.post("/api/assistant/message", json={"text": "巡检"}).json()
+    assert wait_task(client, out["task_id"])["status"] == "succeeded"
+    after = client.get(f"/api/sessions/{sid}").json()
+    assert after["model_id"] == client.model_id and after["auto_order"] is None
+    selected = client.state.db.all(
+        "SELECT data FROM events WHERE task_id = ? AND type = 'model_selected'", (out["task_id"],))
+    assert json.loads(selected[0]["data"]).get("pinned") is True
+
+    assert client.put("/api/assistant", json={"assistant_model_id": 0,
+                                                "assistant_model_sort": "high"}).status_code == 200
+    switched = client.get(f"/api/sessions/{sid}").json()
+    assert switched["model_id"] is None and switched["auto_order"] == "high"
+
+
+def test_a_drifted_session_pin_is_realigned_to_the_setting(client):
+    """The session dialog can pin the resident session to another model behind
+    the setting's back (PUT /sessions/{sid}); the next message follows the
+    assistant setting, not the stale pin (ADR 0080)."""
+    other = add_model(client.state.db, "other")
+    client.fake.scripts["other"] = [sse("hello from the other")]
+    switch_on(client, assistant_model_id=client.model_id,
+              assistant_active_start="", assistant_active_end="")
+    sid = client.post("/api/assistant/session").json()["session_id"]
+    assert client.get(f"/api/sessions/{sid}").json()["model_id"] == client.model_id
+
+    assert client.put(f"/api/sessions/{sid}", json={"model_id": other}).status_code == 200
+    assert client.get(f"/api/sessions/{sid}").json()["model_id"] == other
+
+    # no settings save in between: the message still speaks with the setting's model
+    out = client.post("/api/assistant/message", json={"text": "巡检"}).json()
+    assert wait_task(client, out["task_id"])["status"] == "succeeded"
+    assert client.get(f"/api/sessions/{sid}").json()["model_id"] == client.model_id
+    selected = client.state.db.all(
+        "SELECT data FROM events WHERE task_id = ? AND type = 'model_selected'", (out["task_id"],))
+    assert json.loads(selected[0]["data"]).get("pinned") is True
+    assert client.fake.requests[-1]["model"] == "m"
+
+
+def test_random_draws_afresh_every_turn(client):
+    """The sentinel's random is an order, not a one-time pin (ADR 0033, 0080):
+    the session keeps auto_order "random" and every turn draws again, never
+    staying on the model of the turn before. A model an older version drew
+    once and pinned is let go of at the next message."""
+    spare = add_model(client.state.db, "spare")
+    client.fake.scripts["spare"] = [sse("hello from the spare")]
+    client.state.scheduler.rng = random.Random(7)
+    switch_on(client, assistant_active_start="", assistant_active_end="")  # 自动：随机
+    sid = client.post("/api/assistant/session").json()["session_id"]
+    row = client.get(f"/api/sessions/{sid}").json()
+    assert row["model_id"] is None and row["auto_order"] == "random"
+    client.state.db.update_session(sid, model_id=spare, auto_order=None)  # the old once-drawn pin
+    used = []
+    for i in range(12):
+        out = client.post("/api/assistant/message", json={"text": f"第 {i} 条"}).json()
+        assert wait_task(client, out["task_id"])["status"] == "succeeded"
+        used.append(client.fake.requests[-1]["model"])
+    assert set(used) == {"m", "spare"}
+    row = client.get(f"/api/sessions/{sid}").json()
+    assert row["model_id"] is None and row["auto_order"] == "random"
+
+
+def test_the_preset_prompt_is_injected_into_the_system_prompt(client):
+    switch_on(client, assistant_input_mode="<mode>你是值守哨兵。发现异常先自查，再决定是否发消息。</mode>",
+              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE,
+              assistant_inspection_items=DEFAULT_ITEMS)
+    sid = client.post("/api/assistant/session").json()["session_id"]
+    assert "你是值守哨兵" in client.get(f"/api/sessions/{sid}/info").json()["system_prompt"]
+    out = client.post("/api/assistant/message", json={"text": "巡检"}).json()
+    assert wait_task(client, out["task_id"])["status"] == "succeeded"
+    system = client.fake.requests[-1]["messages"][0]
+    assert system["role"] == "system" and "你是值守哨兵" in system["content"]
+
+
+def test_the_pusher_reads_its_own_turns_only(client):
+    switch_on(client)
+    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    integration = integration_message(client).json()
+    wait_task(client, integration["task_id"])
+    out = client.post("/api/assistant/message", json={"text": "巡检"}).json()
+    assert wait_task(client, out["task_id"])["status"] == "succeeded"
+    body = client.get(f"/api/assistants/webhook/tasks/{out['task_id']}", headers=client.hook).json()
+    assert body["status"] == "succeeded" and body["result"] == "hello from the sentinel"
+    assert client.get(f"/api/assistants/webhook/tasks/{out['task_id']}").status_code == 403
+    assert client.get("/api/assistants/webhook/tasks/rcpt_missing", headers=client.hook).status_code == 404
+    # a turn of an integration session is nobody's to read here
+    assert client.get(f"/api/assistants/webhook/tasks/{integration['task_id']}",
+                      headers=client.hook).status_code == 404
+
+
+def test_send_message_reaches_every_allowlisted_target(client):
+    """send_message 只带正文，写给外发白名单里的每个目标（3ca21fd 起的设计，模型不再自选目标）。"""
+    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    out = integration_message(client).json()
+    wait_task(client, out["task_id"])
+    switch_on(client, assistant_outbound=[{"source": "dingtalk", "conversation": CONV}])
+    state = client.state
+    assert state.assistant.has_outbound() is True
+    client.fake.scripts["m"] = [
+        sse(tool_calls=[{"name": "send_message", "arguments": {"text": "巡检完成，一切正常"}}]),
+        sse("已上报"),
+    ]
+    typed = client.post("/api/assistant/message", json={"text": "巡检并把结果发到群里"}).json()
+    done = wait_task(client, typed["task_id"])
+    assert done["status"] == "succeeded", done["error"]
+    notices = [e for e in state.integrations.events_after("dingtalk", 0) if e["type"] == "notice"]
+    assert len(notices) == 1
+    assert notices[0]["data"]["text"] == "巡检完成，一切正常" and notices[0]["data"]["trigger"] == "assistant"
+    assert notices[0]["task_id"] == typed["task_id"]
+    assert notices[0]["data"]["extra"] == {"reply_token": "rt-m1"}  # the messenger's owns() check passes
+    switch_on(client, assistant_outbound=[])
+    assert state.assistant.has_outbound() is False  # the tool is not assembled any more
+
+
+def test_send_message_reports_a_refused_target_as_a_tool_error(client, tmp_path):
+    """白名单里的会话已不存在时，模型拿到的是可读的 ToolError，而不是 AttributeError。"""
+    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    switch_on(client)
+    client.state.db.set_setting("assistant_outbound", [{"source": "dingtalk", "conversation": "dm-gone"}])
+    tool = client.state.assistant.outbound_tool()
+    ctx = ToolContext(cwd=str(tmp_path), settings={}, task={"id": "rcpt_t"})
+    with pytest.raises(ToolError, match="no such integration conversation"):
+        client.portal.call(tool.handler, {"text": "巡检完成"}, ctx)
+
+
+def test_assistant_wakes_are_not_exchanges():
+    base = {"mode": "chat", "models": '["fake/m"]'}
+    assert is_exchange({**base, "caller": "panel"}, "succeeded")
+    assert not is_exchange({**base, "caller": "assistant"}, "succeeded")  # webhook and heartbeat wakes
+    assert not is_exchange({**base, "caller": "assistant"}, "failed")
+    assert not is_exchange({**base, "caller": "schedule"}, "succeeded")
+
+
+def test_the_prompt_preview_shows_the_trigger_paragraph(client, tmp_path):
+    """ADR 0083: the preview assembles a turn of the assistant session under
+    the saved settings; the trigger picks the mode paragraph, which lives in
+    the system prompt (ADR 0073). Readable while off: the settings page works
+    before the switch does."""
+    p = client.get("/api/assistant/prompt-preview?trigger=input").json()
+    assert "{cwd}" in p["system_prompt"] and p["cwd"] == str(tmp_path / "assistant")
+    assert p["user_blocks"][0]["text"].startswith("（输入任务来源：值守页面）\n\n{text}")
+    assert p["user_blocks"][1]["text"].startswith(
+        '（输入任务来源：Webhook 指令）\n\n<webhook-instructions>\n<instruction source_name="{source_name}" priority="{priority}">')
+    assert p["user_blocks"][2]["text"].startswith(
+        '（输入任务来源：Webhook 事件）\n\n<webhook-events>\n<event source_name="{source_name}" priority="{priority}">')
+    assert {"{cwd}", "{text}", "{source_name}", "{priority}"} <= set(p["variables"]) and p["tokens"] > 0
+    names = [tool["function"]["name"] if "function" in tool else tool["name"] for tool in json.loads(p["tools"])]
+    assert "send_message" in names and "schedule_create" not in names  # no session yet: no alarm clocks
+    assert "session_id" in p["system_prompt"]  # the memory section names it as a variable
+    # the trigger picks the paragraph, and the two never mix
+    switch_on(client, assistant_input_mode="<mode>输入段落XYZ</mode>",
+              assistant_idle_mode="<mode>巡检段落ABC</mode>",
+              assistant_inspection_items=DEFAULT_ITEMS)
+    got = client.get("/api/assistant/prompt-preview?trigger=input").json()
+    assert "输入段落XYZ" in got["system_prompt"] and "巡检段落ABC" not in got["system_prompt"]
+    heart = client.get("/api/assistant/prompt-preview?trigger=heartbeat").json()
+    assert "巡检段落ABC" in heart["system_prompt"] and "输入段落XYZ" not in heart["system_prompt"]
+    assert len(heart["user_blocks"]) == 1
+    assert heart["user_blocks"][0]["text"] == assistant.ASSISTANT_INSPECTION_CONTENT
+    assert "{text}" not in heart["variables"]  # the heartbeat note is fixed text
+    assert client.get("/api/assistant/prompt-preview?trigger=nope").status_code == 400
+
+
+def test_assistant_mode_settings_are_validated_together(client):
+    view = client.get("/api/assistant").json()
+    for key in ("idle_mode", "input_mode", "inspection_items",
+                "idle_mode_template", "input_mode_template", "inspection_template"):
+        assert key in view
+    assert view["idle_mode_template"] == assistant.ASSISTANT_IDLE_MODE
+    assert view["input_mode_template"] == assistant.ASSISTANT_INPUT_MODE
+    assert view["inspection_template"] == assistant.ASSISTANT_INSPECTION_CONTENT
+    assert view["inspection_items"] == DEFAULT_ITEMS  # nothing saved yet: the default is the one item
+
+    before = client.get("/api/assistant").json()
+    item = [{"text": "x", "enabled": True}]
+    for body in ({"assistant_idle_mode": "<mode>x</mode>"},
+                 {"assistant_input_mode": "<mode>x</mode>"},
+                 {"assistant_inspection_items": item}):
+        assert client.put("/api/assistant", json=body).status_code == 400
+    body = {"assistant_idle_mode": 1, "assistant_input_mode": "<mode>x</mode>",
+            "assistant_inspection_items": item}
+    assert client.put("/api/assistant", json=body).status_code == 400
+    for idle in ("<mode></mode>", "x<mode>y</mode>", "<mode>y</mode>z",
+                 "<mode><mode>y</mode>", "<mode>y</mode></mode>"):
+        body = {"assistant_idle_mode": idle, "assistant_input_mode": "<mode>x</mode>",
+                "assistant_inspection_items": item}
+        assert client.put("/api/assistant", json=body).status_code == 400
+    for items, said in (("x", "must be a list"), (None, "must be a list"),
+                        ([{"text": "x", "enabled": True}, {"text": "   ", "enabled": False}], "item 2 must not be empty"),
+                        ([{"text": 1, "enabled": True}], "item 1 must be"),
+                        ([{"text": "x", "enabled": "yes"}], "item 1 must be"),
+                        ([{"text": "x", "enabled": True}] * (assistant.INSPECTION_ITEMS_MAX + 1), "at most")):
+        body = {"assistant_idle_mode": "<mode>x</mode>", "assistant_input_mode": "<mode>x</mode>",
+                "assistant_inspection_items": items}
+        r = client.put("/api/assistant", json=body)
+        assert r.status_code == 400 and said in r.json()["detail"], (items, r.text)
+    body = {"assistant_idle_mode": "<mode>x</mode>", "assistant_input_mode": "<mode>x</mode>",
+            "assistant_inspection_items": item, "assistant_inspection_content": "y"}
+    assert client.put("/api/assistant", json=body).status_code == 400  # the single text is gone
+    after = client.get("/api/assistant").json()
+    assert after["idle_mode"] == before["idle_mode"]
+    assert after["input_mode"] == before["input_mode"]
+    assert after["inspection_items"] == before["inspection_items"]
+
+    body = {"assistant_idle_mode": "  <mode>\nnew idle\n</mode>\n ",
+            "assistant_input_mode": "\t<mode>new input</mode>\n",
+            "assistant_inspection_items": [{"text": "  hello  ", "enabled": True},
+                                           {"text": "\n第二条\n", "enabled": False}, {"text": "third"}]}
+    r = client.put("/api/assistant", json=body)
+    assert r.status_code == 200
+    view = r.json()
+    assert view["idle_mode"] == "<mode>\nnew idle\n</mode>"
+    assert view["input_mode"] == "<mode>new input</mode>"
+    assert view["inspection_items"] == [{"text": "hello", "enabled": True}, {"text": "第二条", "enabled": False},
+                                        {"text": "third", "enabled": True}]  # enabled defaults to on
+    # every content off is allowed: that is idle inspection off (ADR 0104)
+    body["assistant_inspection_items"] = [{"text": "hello", "enabled": False}]
+    assert client.put("/api/assistant", json=body).status_code == 200
+
+
+def test_no_inspection_content_at_all_still_takes_events(client):
+    """The inspection list may be saved empty (ADR 0108): the sentinel then
+    never patrols, and the webhook inputs come in and are handled as before."""
+    switch_on(client, assistant_patrol_s=60, assistant_active_start="", assistant_active_end="",
+              assistant_debounce_s=0, **contents([]))
+    view = client.get("/api/assistant").json()
+    assert view["inspection_items"] == [] and view["next_patrol_at"] is None
+    db, manager = client.state.db, client.state.assistant
+    assert assistant.inspection_items(db) == [] and not assistant.patrolling(db)
+    assert client.get("/api/assistant/prompt-preview?trigger=heartbeat").json()["user_blocks"] == []
+
+    manager._last_trigger -= 3600  # long past the patrol interval
+    client.portal.call(manager.tick)
+    assert manager.queue_items() == [] and manager.session_id() is None  # nothing patrolled
+
+    r = client.post("/api/assistants/events", headers=client.hook,
+                    json={"text": "张三 的私聊超过 30 分钟未回复", "source_name": "钉钉未回复", "priority": 5})
+    assert r.status_code == 200 and r.json() == {"pending": True}
+    assert [e["kind"] for e in manager.queue_items()] == ["event"]
+    client.portal.call(manager.tick)  # the queue lets the batch of events out as one turn
+    assert manager.queue_items() == []
+    sid = manager.session_id()
+    turns = db.all("SELECT instruction FROM tasks WHERE session_id = ?", (sid,))
+    assert len(turns) == 1 and "张三 的私聊超过 30 分钟未回复" in turns[0]["instruction"]
+    assert turns[0]["instruction"].startswith("（输入任务来源：Webhook 事件）")
+
+    # the default comes back only on request: an emptied list stays empty
+    assert client.get("/api/assistant").json()["inspection_items"] == []
+
+
+def test_a_saved_single_inspection_text_becomes_the_first_item(client):
+    """A database from before the list (ADR 0084) keeps its text as the one item (ADR 0104)."""
+    client.state.db.set_setting("assistant_inspection_content", "旧的巡检内容")
+    assert client.get("/api/assistant").json()["inspection_items"] == [{"text": "旧的巡检内容", "enabled": True}]
+    heart = client.get("/api/assistant/prompt-preview?trigger=heartbeat").json()
+    assert [b["text"] for b in heart["user_blocks"]] == ["旧的巡检内容"]
+    switch_on(client, assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE, assistant_input_mode=assistant.ASSISTANT_INPUT_MODE,
+              assistant_inspection_items=[{"text": "新的", "enabled": True}])
+    assert client.get("/api/assistant").json()["inspection_items"] == [{"text": "新的", "enabled": True}]
+
+
+# a reply that keeps its turn running until it is cancelled
+STAY_RUNNING = [sse(tool_calls=[{"name": "bash", "arguments": {"command": "sleep 20"}}]), sse("never")]
+
+
+def test_each_enabled_inspection_content_runs_as_its_own_turn(client):
+    """One patrol queues every enabled item in order and the pending queue lets
+    them into the session one turn at a time: the ones still waiting are in
+    the queue, not the turn list. A disabled item is skipped and kept; no
+    patrol starts until all have ended (ADR 0104)."""
+    items = [{"text": "巡检甲", "enabled": True}, {"text": "巡检乙", "enabled": False}, {"text": "巡检丙", "enabled": True}]
+    switch_on(client, assistant_patrol_s=60,
+              assistant_active_start="", assistant_active_end="",
+              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE, assistant_input_mode=assistant.ASSISTANT_INPUT_MODE,
+              assistant_inspection_items=items)
+    heart = client.get("/api/assistant/prompt-preview?trigger=heartbeat").json()
+    assert [b["text"] for b in heart["user_blocks"]] == ["巡检甲", "巡检丙"]
+    state = client.state
+    client.fake.scripts["m"] = list(STAY_RUNNING)
+    state.assistant._last_trigger = time.monotonic() - 3600
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    first = client.get(f"/api/sessions/{sid}").json()["tasks"]
+    assert [t["instruction"] for t in first] == ["巡检甲"]
+    wait_for(lambda: client.get(f"/api/tasks/{first[0]['id']}").json()["status"] == "running")
+    assert [(e["kind"], e["text"]) for e in client.get("/api/assistant/queue").json()["items"]] == [("inspection", "巡检丙")]
+    assert client.get("/api/assistant").json()["queue_length"] == 1
+    client.portal.call(state.assistant.tick)  # a turn is running: nothing more leaves the queue
+    assert len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 1
+    client.fake.scripts["m"] = [sse("hello from the sentinel")]
+    client.portal.call(state.tasks.cancel, first[0]["id"])
+    wait_task(client, first[0]["id"])
+    client.portal.call(state.assistant.tick)
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 2)
+    turns = [wait_task(client, t["id"]) for t in client.get(f"/api/sessions/{sid}").json()["tasks"]]
+    assert [t["instruction"] for t in turns] == ["巡检甲", "巡检丙"]
+    assert [t["status"] for t in turns] == ["cancelled", "succeeded"]
+    assert all(json.loads(state.db.get_task(t["id"])["meta"])["trigger"] == "idle_inspection" for t in turns)
+    assert not state.assistant.queue
+    # the interval restarted when the last of them ended: no patrol right away
+    client.portal.call(state.assistant.tick)
+    time.sleep(0.1)
+    assert len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 2
+    assert client.get("/api/assistant").json()["inspection_items"] == items
+
+
+def test_input_waiting_behind_a_patrol_goes_before_the_rest_of_it(client):
+    """A page message that arrives while an inspection runs waits in the pending
+    queue, and leaves it before the inspection contents still waiting (ADR 0104)."""
+    items = [{"text": "巡检甲", "enabled": True}, {"text": "巡检乙", "enabled": True}]
+    switch_on(client, assistant_patrol_s=60, assistant_active_start="", assistant_active_end="",
+              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE, assistant_input_mode=assistant.ASSISTANT_INPUT_MODE,
+              assistant_inspection_items=items)
+    state = client.state
+    client.fake.scripts["m"] = list(STAY_RUNNING)
+    state.assistant._last_trigger = time.monotonic() - 3600
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    first = client.get(f"/api/sessions/{sid}").json()["tasks"][0]
+    wait_for(lambda: client.get(f"/api/tasks/{first['id']}").json()["status"] == "running")
+    assert client.post("/api/assistant/message", json={"text": "帮我看看"}).json() == {"queued": True}
+    assert [e["kind"] for e in state.assistant.queue] == ["inspection", "panel"]
+    client.fake.scripts["m"] = [sse("hello from the sentinel")]
+    client.portal.call(state.tasks.cancel, first["id"])
+    wait_task(client, first["id"])
+    texts = lambda: [t["instruction"] for t in client.get(f"/api/sessions/{sid}").json()["tasks"]]
+    client.portal.call(state.assistant.tick)
+    wait_for(lambda: len(texts()) == 2)
+    assert texts()[1] == "（输入任务来源：值守页面）\n\n帮我看看"
+    wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][1]["id"])
+    client.portal.call(state.assistant.tick)
+    wait_for(lambda: len(texts()) == 3)
+    assert texts()[2] == "巡检乙"
+    assert not state.assistant.queue
+
+
+def test_assistant_mode_occupies_mode_slot_and_preserves_literal_cwd(client):
+    mode_text = "<mode>MODEMARKER {cwd}</mode>"
+    switch_on(client, assistant_input_mode=mode_text,
+              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE,
+              assistant_inspection_items=DEFAULT_ITEMS)
+    p = client.get("/api/assistant/prompt-preview?trigger=input").json()
+    assert "MODEMARKER {cwd}" in p["system_prompt"]
+    assert "A person is talking with you" not in p["system_prompt"]
+    out = client.post("/api/assistant/message", json={"text": "hi"}).json()
+    task = wait_task(client, out["task_id"])
+    assert task["status"] == "succeeded"
+    system = client.fake.requests[-1]["messages"][0]["content"]
+    assert "MODEMARKER {cwd}" in system
+    assert "A person is talking with you" not in system

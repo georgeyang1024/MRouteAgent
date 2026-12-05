@@ -1,0 +1,156 @@
+// Images in the panel (ADR 0053): what the composer accepts, how it shrinks an
+// image before uploading it, how a draft keeps its images, and the thumbnail
+// box. The rules are pure functions so node --test can check them; the canvas
+// work at the bottom runs in the browser only and touches no DOM at import.
+
+/** The longest side an uploaded image may have; larger ones are scaled down. */
+export const MAX_SIDE = 1200
+/** A shrunk image stays PNG up to this size; above it, it becomes a JPEG. */
+export const PNG_LIMIT = 1024 * 1024
+export const JPEG_QUALITY = 0.85
+/** Images one message may carry; the server refuses a sixth. */
+export const MAX_IMAGES = 5
+
+/** The size an image is drawn at: the longest side at most `max`, the aspect
+ *  ratio kept, never cropped or padded, never scaled up. */
+export function fitSize(width, height, max = MAX_SIDE) {
+  const w = Math.max(1, Math.round(Number(width) || 0))
+  const h = Math.max(1, Math.round(Number(height) || 0))
+  const longest = Math.max(w, h)
+  if (longest <= max) return { width: w, height: h }
+  const scale = max / longest
+  // the longest side lands exactly on `max`; the other is rounded, at least 1
+  return w >= h
+    ? { width: max, height: Math.max(1, Math.round(h * scale)) }
+    : { width: Math.max(1, Math.round(w * scale)), height: max }
+}
+
+/** The format a shrunk image is uploaded in, given the size of its PNG. */
+export function pickFormat(pngBytes) {
+  return pngBytes <= PNG_LIMIT ? 'image/png' : 'image/jpeg'
+}
+
+const HEIC = /\.(heic|heif|heics|heifs)$/i
+const SVG = /\.(svg|svgz)$/i
+// Files a browser hands over without a type (some drops on Windows) are
+// recognised by their extension.
+const RASTER = /\.(png|jpe?g|jfif|pjpeg|pjp|gif|webp|bmp|dib|ico|avif|apng|tiff?)$/i
+
+/** What the composer does with a pasted, dropped or picked file:
+ *  'image' (shrink and upload), 'heic' or 'svg' (refused, not supported),
+ *  'other' (not an image at all). */
+export function classifyFile(file) {
+  const type = String(file?.type || '').toLowerCase()
+  const name = String(file?.name || '')
+  if (/^image\/hei[cf]/.test(type) || HEIC.test(name)) return 'heic'
+  if (type.startsWith('image/svg') || SVG.test(name)) return 'svg'
+  if (type.startsWith('image/')) return 'image'
+  if (!type && RASTER.test(name)) return 'image'
+  return 'other'
+}
+
+/** One image as a draft keeps it: id and size only. */
+function draftImage(im) {
+  return { id: im.id, width: Math.max(0, Number(im.width) || 0), height: Math.max(0, Number(im.height) || 0) }
+}
+
+/** A session's unsent draft in the form localStorage keeps: the plain text when
+ *  there are no images (what older panels stored), else { text, images }.
+ *  '' means nothing to keep. */
+export function packDraft(text, images) {
+  const imgs = (images || []).filter((im) => im && typeof im.id === 'string' && im.id).map(draftImage)
+  if (!imgs.length) return text || ''
+  return { text: text || '', images: imgs }
+}
+
+/** The stored draft back as { text, images }, whichever form it was kept in. */
+export function unpackDraft(value) {
+  if (typeof value === 'string') return { text: value, images: [] }
+  if (value && typeof value === 'object') {
+    const images = Array.isArray(value.images)
+      ? value.images.filter((im) => im && typeof im.id === 'string' && im.id).map(draftImage)
+      : []
+    return { text: typeof value.text === 'string' ? value.text : '', images }
+  }
+  return { text: '', images: [] }
+}
+
+/** The images a task row carries, as [{ id, width, height, missing }]. A session
+ *  read lists them with their sizes; a bare task read may still hold the stored
+ *  JSON list of ids, whose sizes are then unknown. */
+export function taskImages(task) {
+  let raw = task?.attachments
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw) } catch { raw = [] }
+  }
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((im) => (typeof im === 'string' ? { id: im } : im))
+    .filter((im) => im && typeof im.id === 'string' && im.id)
+    .map((im) => ({ ...draftImage(im), missing: !!im.missing }))
+}
+
+/** The box a thumbnail is drawn in: `size` high, as wide as the aspect ratio
+ *  says within [size/2, size*2.5]; square when the size is unknown. A missing
+ *  image's grey placeholder takes the same box. */
+export function thumbBox(width, height, size = 72) {
+  const w = Number(width) || 0
+  const h = Number(height) || 0
+  if (w <= 0 || h <= 0) return { width: size, height: size }
+  const wide = Math.round((size * w) / h)
+  return { width: Math.min(Math.round(size * 2.5), Math.max(Math.round(size / 2), wide)), height: size }
+}
+
+// -- browser only ---------------------------------------------------------------
+
+/** Decode a file the browser can read. Throws when it cannot. */
+async function decode(file) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      // upright as the camera meant it (EXIF orientation), like <img> shows it
+      return await createImageBitmap(file, { imageOrientation: 'from-image' })
+    } catch {} // an older browser, or a format only <img> decodes
+  }
+  const url = URL.createObjectURL(file)
+  try {
+    const img = new Image()
+    img.src = url
+    await img.decode()
+    return img
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+function toBlob(canvas, type, quality) {
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('encode failed'))), type, quality))
+}
+
+/** Shrink an image for upload (ADR 0053): longest side at most 1200, aspect
+ *  kept; PNG when that stays within 1 MB, else JPEG at 0.85 on a white ground
+ *  (JPEG has no transparency). Every format the browser decodes — GIF and BMP
+ *  included — comes out as one of the two. Returns { blob, width, height }. */
+export async function shrinkImage(file) {
+  const src = await decode(file)
+  try {
+    const { width, height } = fitSize(src.width || src.naturalWidth, src.height || src.naturalHeight)
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(src, 0, 0, width, height)
+    let blob = await toBlob(canvas, 'image/png')
+    if (pickFormat(blob.size) === 'image/jpeg') {
+      ctx.globalCompositeOperation = 'destination-over' // the white goes under what is drawn
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, width, height)
+      blob = await toBlob(canvas, 'image/jpeg', JPEG_QUALITY)
+    }
+    return { blob, width, height }
+  } finally {
+    src.close?.()
+  }
+}

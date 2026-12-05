@@ -1,0 +1,160 @@
+"""Compile mrouteagent-desktop into a self-contained executable with PyInstaller.
+
+The result needs no Python on the machine it runs on; the service is still a
+separate program (see README.md). Run it with the python of the environment
+that has PyInstaller:
+
+    python build.py              # a directory under dist/, starts fast
+    python build.py --onefile    # one big file, unpacks itself on every start
+    python build.py --install    # after building, install for the current user:
+                                 # the binary into ~/.local/bin, the icon into
+                                 # the icon theme, the menu entry into
+                                 # ~/.local/share/applications. On Windows it
+                                 # only reports where the result is.
+
+Re-running is safe: PyInstaller overwrites, --install overwrites.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+NAME = "mrouteagent-desktop"
+HERE = Path(__file__).resolve().parent
+ENTRY = HERE / "app.py"
+ICON = HERE / "assets" / "mrouteagent.ico"  # embedded into the binary on Windows and macOS
+ICON_PNG = HERE / "assets" / "mrouteagent.png"  # the icon theme gets this one on Linux
+DIST = HERE / "dist"
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build the mrouteagent desktop window into a self-contained executable.")
+    parser.add_argument("--onefile", action="store_true",
+                        help="pack everything into one file instead of a directory; "
+                             "starts slower because it unpacks itself every time")
+    parser.add_argument("--install", action="store_true",
+                        help="after building, install the binary, the icon and the "
+                             "menu entry for the current user")
+    return parser.parse_args(argv)
+
+
+def pyinstaller_args(onefile: bool) -> list[str]:
+    args = [
+        "--name", NAME,
+        "--noconsole",  # no console window on Windows
+        "--noconfirm",  # overwrite an earlier build without asking
+        "--collect-all", "webview",  # pywebview picks its backend dynamically
+        # pywebview imports its web server lazily, PyInstaller does not see that
+        "--hidden-import", "bottle",
+        "--hidden-import", "waitress",
+        "--hidden-import", "proxy_tools",
+        "--distpath", str(DIST),
+        "--workpath", str(HERE / "build"),
+        "--specpath", str(HERE / "build" / "spec"),  # the spec is a byproduct of the arguments
+    ]
+    if ICON.exists():
+        args += ["--icon", str(ICON)]  # embedded on Windows and macOS, ignored elsewhere
+    if onefile:
+        args.append("--onefile")
+    args.append(str(ENTRY))
+    return args
+
+
+def product(onefile: bool) -> Path:
+    """Where the built binary ends up."""
+    exe = ".exe" if os.name == "nt" else ""
+    if onefile:
+        return DIST / f"{NAME}{exe}"
+    return DIST / NAME / f"{NAME}{exe}"
+
+
+def build(onefile: bool) -> int:
+    try:
+        import PyInstaller  # noqa: F401
+    except ImportError:
+        print("PyInstaller is not installed: pip install pyinstaller", file=sys.stderr)
+        return 1
+    done = subprocess.run([sys.executable, "-m", "PyInstaller"] + pyinstaller_args(onefile))
+    return done.returncode
+
+
+def desktop_entry(exec_path: Path) -> str:
+    """The menu entry pointing at the installed binary (Linux)."""
+    return f"""[Desktop Entry]
+Type=Application
+Name=mrouteagent Desktop
+Name[zh_CN]=mrouteagent 桌面版
+GenericName=Agent 面板
+Comment=Open the mrouteagent panel in a desktop window
+Comment[zh_CN]=在桌面窗口中打开 mrouteagent 面板
+Exec={exec_path}
+Icon=mrouteagent
+Terminal=false
+Categories=Network;
+StartupWMClass={NAME}
+"""
+
+
+def install(onefile: bool) -> int:
+    """Install for the current user. Linux: the build into
+    ~/.local/bin/mrouteagent-desktop (the whole directory: the onedir binary loads
+    its _internal/ next to itself), the icon into the icon theme, the menu
+    entry into ~/.local/share/applications. Windows: only report where the
+    exe is."""
+    source = product(onefile)
+    if not source.exists():
+        print(f"not built yet: {source}", file=sys.stderr)
+        return 1
+    if os.name == "nt":
+        print(f"built: {source}\nPut it anywhere and make a shortcut to it (see README.md).")
+        return 0
+    home = Path.home()
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if onefile:
+        binary = bin_dir / NAME
+        shutil.copy2(source, binary)
+    else:
+        # the onedir binary loads its _internal/ next to itself, so it is
+        # installed with everything around it: the whole directory
+        app_dir = bin_dir / NAME
+        if app_dir.exists():
+            shutil.rmtree(app_dir)
+        shutil.copytree(source.parent, app_dir)
+        binary = app_dir / NAME
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    icon_dir = home / ".local/share/icons/hicolor/256x256/apps"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ICON_PNG, icon_dir / "mrouteagent.png")
+
+    apps_dir = home / ".local/share/applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    entry = apps_dir / "mrouteagent-desktop.desktop"
+    entry.write_text(desktop_entry(binary), encoding="utf-8")
+    subprocess.run(["update-desktop-database", str(apps_dir)], capture_output=True)
+    subprocess.run(["gtk-update-icon-cache", "-f", "-t", str(home / ".local/share/icons/hicolor")],
+                   capture_output=True)
+    print(f"installed: {binary}\nmenu entry: {entry}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    code = build(args.onefile)
+    if code != 0:
+        return code
+    if args.install:
+        return install(args.onefile)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

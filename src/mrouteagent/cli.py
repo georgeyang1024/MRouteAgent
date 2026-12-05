@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+from . import DEFAULT_PORT, SERVER_NAME, __version__
+from .auth import write_token_file
+from .seed import marker_path, seed_once
+
+HOST = "127.0.0.1"  # local only by default: the service runs commands for whoever can reach it
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+ANY_ADDRESS = {"0.0.0.0", "::"}
+
+
+def serve_host(arg: str | None) -> str:
+    """The address to listen on: --host, else MROUTEAGENT_HOST, else this machine only (ADR 0044)."""
+    return (arg or os.environ.get("MROUTEAGENT_HOST") or HOST).strip()
+
+
+def print_seed(seeded: dict) -> None:
+    """What the home copy took: nothing at all when it ran before or when the
+    home had nothing, one block for the two parts it filled in."""
+    if seeded.get("skipped") or (not seeded["skills"] and not seeded["mcp"]):
+        return
+    print(
+        f"  copied from the home config: {len(seeded['skills'])} skills "
+        f"({', '.join(seeded['skills']) or 'none'}), "
+        f"{len(seeded['mcp'])} MCP servers ({', '.join(seeded['mcp']) or 'none'})",
+        flush=True,
+    )
+    print(f"  from: {', '.join(seeded['homes']) or 'nothing found'}  "
+          f"(both are managed in the panel from now on; delete {marker_path()} to copy again)", flush=True)
+
+
+def announce_new_token(data_dir: Path, value: str, lead: str, show_value: bool) -> None:
+    """把服务新建的 `default` 令牌写进令牌文件，再告诉人在哪（ADR 0065）。
+
+    show_value 为假时（服务的输出不是终端，比如桌面窗口拉起服务、输出写进
+    serve.log）只说文件在哪，令牌原文不进日志。文件写不成时只能打印原文，
+    否则这个令牌就没人拿得到了。"""
+    try:
+        path = write_token_file(data_dir, value)
+    except OSError as e:
+        print(f"{lead}: {value}", flush=True)
+        print(f"  could not write it into the token file: {e}", flush=True)
+        return
+    if show_value:
+        print(f"{lead}: {value}", flush=True)
+        print(f"  written to {path}, where the desktop window and the terminal chat read it", flush=True)
+    else:
+        print(f"{lead}: written to {path}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=SERVER_NAME, description="A local agent that runs natural-language tasks asynchronously, over MCP or chat.")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command")
+    serve = sub.add_parser("serve", help="run the MCP server and the panel")
+    serve.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to listen on (default {DEFAULT_PORT})")
+    serve.add_argument("--data-dir", help="where the database lives (default ~/.mrouteagent)")
+    serve.add_argument("--host", default=None,
+                       help=f"address to listen on (default {HOST}, or MROUTEAGENT_HOST); "
+                            "anything else lets other machines reach the service")
+    token = sub.add_parser("token", help="access tokens for MCP and the write methods of the panel API")
+    token.add_argument("--data-dir", help="where the database lives (default ~/.mrouteagent)")
+    token.add_argument("--reset", action="store_true",
+                       help="delete every token and print a new one, in case all of them are lost")
+    tui = sub.add_parser("tui", help="chat in the terminal (needs the service to be running)")
+    tui.add_argument("directory", nargs="?", default=None, help="the session's working directory (default: here)")
+    tui.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port the service listens on (default {DEFAULT_PORT})")
+    tui.add_argument("--url", default=None, help="service base URL (default http://127.0.0.1:PORT)")
+    tui.add_argument("--token", default=None, help="access token for writes (cached after the first use)")
+    tui.add_argument("--continue", dest="resume", action="store_true",
+                     help="continue the most recent chat session of this directory instead of starting one")
+    speech = sub.add_parser("asr", help="the speech model for voice input (ADR 0060)")
+    speech.add_argument("action", choices=["download", "status"],
+                        help="download: fetch and verify the model now; status: show where it stands")
+    speech.add_argument("--data-dir", help="where the database lives (default ~/.mrouteagent)")
+    # mrouteagent import model：从外部 agent 的配置导入供应商和模型（ADR 0072）；import 是命令组，以后可加别的子命令。
+    importing = sub.add_parser("import", help="copy config from elsewhere into this service (ADR 0072)")
+    what = importing.add_subparsers(dest="what")
+    model = what.add_parser(
+        "model", help="import providers and models from an external agent's config (pi, Codex, Claude Code, "
+                      "Qwen Code, opencode, dsh, magpie)")
+    model.add_argument("--list", action="store_true", help="only list what was found, write nothing")
+    model.add_argument("--agent", help="the agent to import from: pi, codex, claude-code, qwen-code, opencode, "
+                                       "dsh, magpie, or id@home when it is configured in more than one home")
+    model.add_argument("--model", action="append", metavar="ID",
+                       help="a model to import (repeatable); imported even when its provider failed the probe")
+    model.add_argument("--all", action="store_true", help="import every importable model of the agent")
+    model.add_argument("--include-failed", action="store_true",
+                       help="with --all, also import the models whose provider failed the probe")
+    model.add_argument("--yes", action="store_true", help="do not ask, do not confirm")
+    model.add_argument("--data-dir", help="where the database lives (default ~/.mrouteagent)")
+    args = parser.parse_args(argv)
+
+    if args.command == "import":
+        if args.what != "model":
+            importing.print_help()
+            raise SystemExit(2)
+        from .db import default_data_dir
+        from .modelimport.cli import run_import_model
+        raise SystemExit(run_import_model(args, Path(args.data_dir) if args.data_dir else default_data_dir()))
+
+    if args.command == "asr":
+        raise SystemExit(run_asr(args.action, Path(args.data_dir) if args.data_dir else None))
+    if args.command == "tui":
+        # The terminal chat is its own package (tui/); the server only aliases it.
+        try:
+            from mrouteagent_tui.main import run_tui
+        except ImportError:
+            print("The terminal chat is not installed: pip install mrouteagent-tui")
+            print("(from this repository: pip install -e ./tui)")
+            raise SystemExit(2)
+        base_url = args.url or f"http://127.0.0.1:{args.port}"
+        raise SystemExit(run_tui(args.directory, base_url, resume=args.resume, token=args.token))
+    if args.command == "token":
+        from .db import Database, default_data_dir
+
+        data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
+        db = Database(data_dir / "data.db")
+        if args.reset:
+            db.execute("DELETE FROM tokens")
+            created = db.create_token("default", admin=True)  # administrator, with the terminal (ADR 0061)
+            # 人在终端里执行的命令：照旧打印原文，同时写进令牌文件（ADR 0065）
+            announce_new_token(data_dir, created["token"], "new access token (the old ones no longer work)",
+                               show_value=True)
+        else:
+            if db.new_default_token:  # 对新数据目录执行列表：打开库时刚建了 default，交给人和令牌文件
+                announce_new_token(data_dir, db.new_default_token, "the first access token", show_value=True)
+            for t in db.list_tokens():
+                used = time.strftime("%Y-%m-%d %H:%M", time.localtime(t["last_used_at"])) if t["last_used_at"] else "never"
+                flags = ",".join(k for k in ("admin", "external", "terminal") if t.get(k)) or "-"
+                print(f"{t['id']}\t{t['name']}\t{t['prefix']}…\t{flags}\tlast used {used}")
+            print("token values are only shown when they are created; use --reset to start over")
+        db.close()
+        return
+    if args.command != "serve":
+        parser.print_help()
+        return
+
+    import uvicorn
+
+    from .app import State, create_app
+    from .db import default_data_dir
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
+    host = serve_host(args.host)
+    shown = "<this machine's IP>" if host in ANY_ADDRESS else host
+    print(f"{SERVER_NAME} {__version__}")
+    print(f"  panel: http://{shown}:{args.port}/")
+    print(f"  MCP:   http://{shown}:{args.port}/mcp")
+    print(f"  data:  {data_dir}", flush=True)
+    if host not in LOOPBACK:
+        print(f"  listening on {host}: whoever can reach it can read every session; writes and MCP "
+              "still need an access token. Open the panel by IP address, not by host name.", flush=True)
+    state = State(data_dir / "data.db")
+    if state.db.new_default_token:
+        # 写进令牌文件，桌面窗口和 TUI 接着就能自动登录；输出不是终端时原文不进日志（ADR 0065）
+        announce_new_token(data_dir, state.db.new_default_token,
+                           "  the first access token (use it for MCP and API writes, manage tokens in the panel)",
+                           show_value=sys.stdout.isatty())
+    if state.db.promoted_admin:
+        print(f"  access token \"{state.db.promoted_admin}\" is now the administrator: only administrator "
+              "tokens manage the tokens and who may use the terminal (ADR 0061)", flush=True)
+    # The first start of an install copies the skills and MCP servers the user's
+    # home already has into the system config (seed.py); it never runs twice, and
+    # a home full of someone else's files must not keep the service from starting.
+    # The server rows land now, so this start connects them; the slow part runs on
+    # a thread and reports itself when it is through.
+    try:
+        seeded = seed_once(state.db, on_done=print_seed)
+        if seeded.get("running"):
+            print("  copying the home's skills into the system config in the background …", flush=True)
+    except Exception as e:  # noqa: BLE001 - seeding is a convenience, not a step
+        print(f"  the home config was not copied: {type(e).__name__}: {e}", flush=True)
+    # 语音输入的识别模型（ADR 0060）：不在就后台下载，不挡服务启动。
+    if state.asr.start_download():
+        print(f"  downloading the speech model for voice input into {state.asr.dir} in the background …",
+              flush=True)
+    app = create_app(state, host=host)
+    uvicorn.run(app, host=host, port=args.port, log_level="warning")
+
+
+def run_asr(action: str, data_dir: Path | None) -> int:
+    """`mrouteagent asr download|status`：提前下载并校验识别模型，或查看它的状态（ADR 0060）。"""
+    from . import asr
+    from .db import default_data_dir
+
+    engine = asr.Engine(str((data_dir or default_data_dir()) / "data.db"))
+    if action == "status":
+        state = engine.status()
+        print(f"speech model: {state['state']} ({engine.dir})")
+        if not state["runtime"]:
+            print(f"  the runtime is missing: {asr.INSTALL_HINT}")
+        return 0 if state["state"] == "ready" and state["runtime"] else 1
+    if engine.model_ready():
+        print(f"the speech model is already in {engine.dir}")
+        return 0
+    shown = {"pct": -1}
+
+    def progress(source: str, done: int, total: int) -> None:
+        pct = done * 100 // total if total else 0
+        if pct != shown["pct"]:
+            shown["pct"] = pct
+            print(f"\r  {source}: {done // (1024 * 1024)} MB{f' / {total // (1024 * 1024)} MB' if total else ''}",
+                  end="", flush=True)
+
+    print(f"downloading the speech model into {engine.dir}")
+    try:
+        engine.download(on_progress=progress)
+    except asr.AsrError as e:
+        print(f"\n{e}")
+        return 1
+    print("\ndone: the model is verified and ready")
+    return 0
+
+
+if __name__ == "__main__":
+    main()

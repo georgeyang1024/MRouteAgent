@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>mrouteagent</title>
+    <!-- 与桌面版同一个图标（desktop/assets/mrouteagent.png），tests/icon.test.js 保证两边一致 -->
+    <link rel="icon" type="image/png" href="/src/assets/mrouteagent.png" />
+    <script>
+      // Apply the saved theme before the first paint (see src/theme.js).
+      try {
+        var theme = localStorage.getItem('mrouteagent-theme')
+        if (theme === 'light' || theme === 'dark') document.documentElement.setAttribute('data-theme', theme)
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mrouteagent-desktop"
+version = "0.1.0"
+description = "mrouteagent as a desktop program: the panel of a running service in its own window, signed in automatically."
+readme = "README.md"
+license = "SSPL-1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "pywebview>=5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+build = ["pyinstaller>=6"]
+
+[project.scripts]
+mrouteagent-desktop = "mrouteagent_desktop.main:main"
+
+[project.gui-scripts]
+mrouteagent-desktopw = "mrouteagent_desktop.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mrouteagent_desktop"]
+
+[tool.hatch.build.targets.sdist]
+include = ["mrouteagent_desktop", "tests", "README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
