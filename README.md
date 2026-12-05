@@ -53,6 +53,8 @@ The first start of an install copies what your home already holds for your own c
 
 By default the server listens on `127.0.0.1` only, and it has no login. It does not daemonize; use your system's service manager if you want it to start on boot.
 
+For a single Linux server, see the [Docker Compose deployment guide (Chinese)](docs/server-deployment.md).
+
 To reach it from other machines (say, the service runs in a container or on a shared box), listen on another address: `mrouteagent serve --host 0.0.0.0`. Then anyone who can reach that address can read every session; writes and MCP still need an access token, and the model can still run any command, so put such a service in a container or VM with only the directories it should touch. Open the panel by IP address (`http://<IP>:8730/`): pages from a host name are refused, because any web page can point a name of its own at the service. See [ADR 0044](docs/adr/0044-可选监听非本机地址.md).
 
 Then open the panel and:
