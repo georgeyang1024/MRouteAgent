@@ -1,0 +1,22 @@
+services:
+  mrouteagent:
+    build: .
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8730:8730"
+    volumes:
+      - data:/var/lib/mrouteagent
+      - workspace:/workspace
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8730/api/meta', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+
+volumes:
+  data:
+  workspace:
