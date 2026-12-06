@@ -38,7 +38,7 @@ pip install './desktop[build]'
 python desktop/build.py --install
 ```
 
-The default is a directory under `desktop/dist/` that starts fast; `--onefile` packs everything into one file, which unpacks itself on every start and so opens slower. On Linux, `--install` puts the build into `~/.local/bin/mrouteagent-desktop` (the whole directory: the binary loads its `_internal/` next to itself), the icon into the icon theme and the menu entry into `~/.local/share/applications` (mrouteagent / mrouteagent 面板), overwriting an earlier one; run it again to update. On Windows, `--install` reports where the exe is: put it anywhere and make a shortcut to it; it needs no arguments. The service is not part of the build.
+The default is a directory under `desktop/dist/` that starts fast; `--onefile` packs everything into one file, which unpacks itself on every start and so opens slower. On Linux, `--install` puts the build into `~/.local/bin/mrouteagent-desktop` (the whole directory: the binary loads its `_internal/` next to itself), the icon into the icon theme and the menu entry into `~/.local/share/applications` (MRouteAgent Desktop / MRouteAgent 桌面版), overwriting an earlier one; run it again to update. On Windows, `--install` reports where the exe is: put it anywhere and make a shortcut to it; it needs no arguments. The service is not part of the build.
 
 On Linux the icon is not embedded in the binary (PyInstaller does that only on Windows and macOS); the menu entry's icon carries it. The script wraps the PyInstaller call: `--collect-all webview` because pywebview picks its backend dynamically, plus the web server packages it imports lazily (bottle, waitress, proxy_tools).
 
