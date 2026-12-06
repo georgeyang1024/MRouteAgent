@@ -39,4 +39,4 @@ def test_desktop_entry_content():
     assert "Exec=/home/x/.local/bin/mrouteagent-desktop" in text
     assert "StartupWMClass=mrouteagent-desktop" in text
     assert "Icon=mrouteagent" in text
-    assert "Name[zh_CN]=mrouteagent 桌面版" in text
+    assert "Name[zh_CN]=MRouteAgent 桌面版" in text

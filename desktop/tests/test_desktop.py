@@ -117,7 +117,7 @@ def test_nothing_listening_is_not_up():
 
 
 def test_another_program_on_the_port_is_not_the_service(service, monkeypatch):
-    monkeypatch.setattr(desktop, "TITLE", "something-else")
+    monkeypatch.setattr(desktop, "SERVICE_NAME", "something-else")
     assert not desktop.is_up(service)
 
 

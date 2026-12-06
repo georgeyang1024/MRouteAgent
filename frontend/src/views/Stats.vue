@@ -238,7 +238,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 
 <template>
   <div class="card">
-    <div class="row" style="margin-bottom: 12px">
+    <div class="row stats-filters" style="margin-bottom: 12px">
       <label class="small muted">{{ t('stats.from') }} <input v-model="start" type="date" @change="load" /></label>
       <label class="small muted">{{ t('stats.to') }} <input v-model="end" type="date" @change="load" /></label>
       <select v-model="model" @change="load">
@@ -413,6 +413,14 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 </template>
 
 <style scoped>
+/* 日期筛选、全部模型下拉和刷新按钮保持在同一行：全局的 input/select
+   width: 100% 加上 .row 的 flex-wrap 会把它们挤到下一行。 */
+.stats-filters { flex-wrap: nowrap; }
+.stats-filters label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.stats-filters label input { flex: none; width: auto; }
+.stats-filters select { flex: 0 1 200px; width: auto; min-width: 90px; }
+.stats-filters button { flex: none; }
+
 .stats-totals { gap: 18px; }
 .total { display: flex; align-items: baseline; gap: 6px; }
 .total span { color: var(--muted); font-size: 12.5px; }

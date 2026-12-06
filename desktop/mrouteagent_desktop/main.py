@@ -62,7 +62,8 @@ SERVE_LOG = "serve.log"  # 拉起的服务的输出，在服务所在系统的�
 LOG_TAIL_LINES = 20  # 等不到应答时，失败页附上日志的这么多行
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 TOKEN_KEY = "mrouteagent-token"  # the localStorage key of the panel (frontend/src/api.js)
-TITLE = "mrouteagent"
+TITLE = "MRouteAgent"
+SERVICE_NAME = "mrouteagent"  # /api/meta name: the service's identity, not its display title
 
 
 def get_json(url: str, timeout: float = 3.0):
@@ -72,7 +73,7 @@ def get_json(url: str, timeout: float = 3.0):
 
 def is_up(base_url: str) -> bool:
     try:
-        return get_json(base_url + "/api/meta").get("name") == TITLE
+        return get_json(base_url + "/api/meta").get("name") == SERVICE_NAME
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -320,7 +321,7 @@ HOW = {
 
 def window_page(zh: str, en: str) -> str:
     """窗口自己的页面：中英文各一份（都是已转义的 HTML），按系统语言只显示一份。"""
-    return ("<!doctype html><meta charset='utf-8'><title>mrouteagent</title>"
+    return ("<!doctype html><meta charset='utf-8'><title>MRouteAgent</title>"
             f"<style>{PAGE_STYLE}</style><script>{LANG_SCRIPT}</script>"
             f"<body><div class='zh'>{zh}</div><div class='en'>{en}</div></body>")
 

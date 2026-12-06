@@ -89,8 +89,8 @@ def desktop_entry(exec_path: Path) -> str:
     """The menu entry pointing at the installed binary (Linux)."""
     return f"""[Desktop Entry]
 Type=Application
-Name=mrouteagent Desktop
-Name[zh_CN]=mrouteagent 桌面版
+Name=MRouteAgent Desktop
+Name[zh_CN]=MRouteAgent 桌面版
 GenericName=Agent 面板
 Comment=Open the mrouteagent panel in a desktop window
 Comment[zh_CN]=在桌面窗口中打开 mrouteagent 面板

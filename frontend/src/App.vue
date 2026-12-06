@@ -74,7 +74,7 @@ const route = computed(() => {
 <template>
   <div v-if="auth !== 'in'" class="login">
     <form v-if="auth === 'out'" class="card login-card" @submit.prevent="submitLogin">
-      <div class="brand">mrouteagent</div>
+      <div class="brand">MRouteAgent</div>
       <p class="hint">{{ t('login.prompt') }}</p>
       <input v-model="tokenInput" type="password" class="mono" placeholder="nat_…" autocomplete="current-password" autofocus />
       <p v-if="loginError" class="login-error">{{ loginError }}</p>
@@ -89,7 +89,7 @@ const route = computed(() => {
   </div>
   <template v-else>
     <header class="topbar">
-      <div class="brand">mrouteagent</div>
+      <div class="brand">MRouteAgent</div>
       <nav>
         <a v-for="tab in tabs" :key="tab" :href="'#/' + tab" :class="{ active: route.tab === tab }">{{ t('nav.' + tab) }}</a>
       </nav>
