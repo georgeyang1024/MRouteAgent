@@ -1,8 +1,8 @@
-# mrouteagent
+# MRouteAgent 0.1.1
 
 English | [简体中文](README.zh-CN.md)
 
-A local agent that runs natural-language tasks asynchronously, with three ways in: MCP for other agents, and a chat panel or a terminal chat for you.
+A local LLM router and agent platform, with three ways in: MCP for other agents, and a chat panel or a terminal chat for you.
 
 Over MCP, your coding agent calls `submit_tasks` with one or a batch of natural-language tasks and gets one task id per task back at once. Tasks that do not depend on each other start together, each carried out by a background agent that drives an LLM of your choice with file, shell, web and MCP tools; one `wait` call then collects every two-section result (Conclusion, Evidence). It is a replacement for spawning sub-agents: the many tool calls happen outside your agent's context, on models you choose.
 

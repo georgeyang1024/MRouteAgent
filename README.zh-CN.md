@@ -1,8 +1,8 @@
-# mrouteagent（自然语言异步任务）
+# MRouteAgent 0.1.1
 
 [English](README.md) | 简体中文
 
-一个在本机异步执行自然语言任务的 agent，有三个入口：给其它 agent 用的 MCP，给你自己用的对话面板，和终端对话界面。
+一个本机 LLM 路由与 agent 平台，有三个入口：给其它 agent 用的 MCP，给你自己用的对话面板，和终端对话界面。
 
 通过 MCP，你的编程 agent 调用 `submit_tasks`，一次交出一批自然语言任务，立刻拿到每个任务的 id。互不依赖的任务同时开跑，各由一个后台 agent 用你选的 LLM，配合文件、命令行、网页和 MCP 工具做完；agent 再用一次 `wait` 把全部两段结果（`Conclusion`、`Evidence`）取回。它用来代替派生子 agent：大量的工具调用发生在你的 agent 上下文之外，用的是你指定的模型。
 

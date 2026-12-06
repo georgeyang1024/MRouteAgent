@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mrouteagent-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "mrouteagent as a desktop program: the panel of a running service in its own window, signed in automatically."
 readme = "README.md"
 license = "SSPL-1.0"
