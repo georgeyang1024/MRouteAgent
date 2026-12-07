@@ -53,6 +53,19 @@ export function classifyFile(file) {
   return 'other'
 }
 
+/** Where one adopted file goes, given whether the image switch is on (spec 0103):
+ *  'image' (an /attachments upload), 'file' (a file reference), 'refused' (HEIC/SVG,
+ *  unsupported in either position), or 'dir' (a folder, noted once per drop). With
+ *  the switch off an image becomes a plain file reference — `asFile` marks the batch
+ *  so the composer can show its pure note; nothing is held back. With it on, an
+ *  image is an attachment exactly as before. */
+export function routeFile(kind, visionOn) {
+  if (kind === 'dir') return { route: 'dir', asFile: false }
+  if (kind === 'heic' || kind === 'svg') return { route: 'refused', asFile: false }
+  if (kind === 'image' && visionOn) return { route: 'image', asFile: false }
+  return { route: 'file', asFile: kind === 'image' }
+}
+
 /** One image as a draft keeps it: id and size only. */
 function draftImage(im) {
   return { id: im.id, width: Math.max(0, Number(im.width) || 0), height: Math.max(0, Number(im.height) || 0) }

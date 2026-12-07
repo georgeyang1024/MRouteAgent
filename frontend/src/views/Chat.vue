@@ -5,7 +5,7 @@ import { t } from '../i18n'
 import { FINAL, fmtContext, fmtDuration, fmtTime, midEllipsis, promptSectionsText, turnText } from '../util'
 import { buildRows, findCall } from '../turnRows'
 import { followTrace, singleFlight } from '../traceStream'
-import { MAX_IMAGES, classifyFile, packDraft, shrinkImage, taskImages, unpackDraft } from '../images'
+import { MAX_IMAGES, classifyFile, packDraft, routeFile, shrinkImage, taskImages, unpackDraft } from '../images'
 import { MAX_FILE_REFS, insertFileRef, parseFileRefs, refLabel, removeFileRef } from '../fileRefs'
 import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceClock, insecureOriginGuide, insertAt, micUnavailable } from '../voice'
 import ChatTurn from '../components/ChatTurn.vue'
@@ -1132,7 +1132,6 @@ function addToSavedDraft(sid, image) {
 const attached = ref([]) // [{ key, sid, id, width, height, url, status, progress, error }]
 let imageSeq = 0
 const composerNote = ref(null) // { text, enable }: a note above the editor
-let pendingAdd = null // what to add once images are switched on: files, or 'pick'
 const filePicker = ref(null)
 const dropping = ref(false)
 let dragDepth = 0
@@ -1218,10 +1217,11 @@ async function startImage(file) {
   }
 }
 
-// Pasted, dropped or picked items. Images go through the image branch (refused
-// while the session's image switch is off: the note offers to turn it on, and then
-// adds them); every other file becomes a file reference uploaded right away
-// (spec 0103); folders get a clear "not supported" note instead of failing silently.
+// Pasted, dropped or picked items. With the image switch on an image goes through
+// the image branch; every other file becomes a file reference uploaded right away
+// (spec 0103). With the switch off an image becomes a file reference too: nothing
+// is held back for a later switch-on, and the note just says so. Folders get a
+// clear "not supported" note instead of failing silently.
 function addFiles(files, dirs = []) {
   if (!session.value) return
   const notes = []
@@ -1234,25 +1234,24 @@ function addFiles(files, dirs = []) {
     composerNote.value = notes.length ? { text: notes.join(' ') } : null
     return
   }
-  if (!visionOn.value && files.some((f) => classifyFile(f) === 'image')) {
-    pendingAdd = [...files]
-    const off = t('chat.imageOff')
-    composerNote.value = notes.length ? { text: notes.join(' ') + ' ' + off, enable: true } : { text: off, enable: true }
-    return
-  }
+  const vision = visionOn.value
+  let asFile = false
   let room = MAX_IMAGES - attached.value.length
   for (const file of files) {
     const kind = classifyFile(file)
-    if (kind === 'heic') notes.push(t('chat.imageHeic'))
-    else if (kind === 'svg') notes.push(t('chat.imageSvg'))
-    else if (kind === 'dir') {} // folders were noted above, once for the whole drop
-    else if (kind !== 'image' && !startFileRef(file)) notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
-    else if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
+    const { route, asFile: off } = routeFile(kind, vision)
+    if (route === 'refused') notes.push(t(kind === 'heic' ? 'chat.imageHeic' : 'chat.imageSvg'))
+    else if (route === 'dir') {} // folders were noted above, once for the whole drop
+    else if (route === 'file') {
+      if (startFileRef(file)) { if (off) asFile = true }
+      else notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
+    } else if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
     else {
       room--
       startImage(file)
     }
   }
+  if (asFile) notes.push(t('chat.imageAsFile'))
   composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
 }
 
@@ -1302,14 +1301,10 @@ function removeRefChip(i) {
   draft.value = removeFileRef(draft.value, i) // the watch on `draft` saves the new text
 }
 
-// "Add images" in the + menu opens the file chooser — or, with images off, the note.
+// "Add images" in the + menu opens the file chooser; with the switch off the
+// picked images are added as file references like any dropped one (spec 0103).
 function pickImages() {
   menu.value = ''
-  if (!visionOn.value) {
-    pendingAdd = 'pick'
-    composerNote.value = { text: t('chat.imageOff'), enable: true }
-    return
-  }
   filePicker.value?.click()
 }
 function onPicked(e) {
@@ -1379,12 +1374,13 @@ function guardFileDrop(e) {
 // "Turn on" in the note: the session's image switch. It changes the next
 // turn's prompt (the images section and view_image), so like any such switch
 // in the settings dialog it is saved only after the cache-reset warning
-// (ADR 0032); cancelling leaves the note and the refused images as they were.
+// (ADR 0032); cancelling leaves the note as it was. Shown when a message
+// carrying images is sent with the switch off (below).
 const visionWarn = ref(false)
 function enableVision() {
   visionWarn.value = true
 }
-// The warning's confirm: save the switch, then add the images that were refused.
+// The warning's confirm: save the switch.
 async function confirmEnableVision() {
   saving.value = true
   try {
@@ -1399,10 +1395,6 @@ async function confirmEnableVision() {
     saving.value = false
     visionWarn.value = false
   }
-  const todo = pendingAdd
-  pendingAdd = null
-  if (todo === 'pick') filePicker.value?.click()
-  else if (todo?.length) addFiles(todo)
 }
 
 // -- 语音输入（ADR 0060） ---------------------------------------------------------
@@ -1691,7 +1683,6 @@ async function open() {
   saveDraft(activeSid, draft.value, doneImages()) // the outgoing session's unsent text and images
   activeSid = props.id || ''
   composerNote.value = null
-  pendingAdd = null
   pendingRestore.value = ''
   pendingBottom.value = ''
   events.value = []
@@ -2017,7 +2008,6 @@ async function send(text = draft.value.trim()) {
       return
     }
     if (!visionOn.value) {
-      pendingAdd = null
       composerNote.value = { text: t('chat.imageOff'), enable: true }
       return
     }

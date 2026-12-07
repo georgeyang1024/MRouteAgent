@@ -1,7 +1,7 @@
 // node --test: the image rules of the composer (ADR 0053), without a browser.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MAX_SIDE, PNG_LIMIT, classifyFile, fitSize, packDraft, pickFormat, taskImages, thumbBox, unpackDraft } from '../src/images.js'
+import { MAX_SIDE, PNG_LIMIT, classifyFile, fitSize, packDraft, pickFormat, routeFile, taskImages, thumbBox, unpackDraft } from '../src/images.js'
 
 test('an image within the limit keeps its size: never scaled up', () => {
   assert.deepEqual(fitSize(800, 600), { width: 800, height: 600 })
@@ -41,6 +41,23 @@ test('HEIC and SVG are refused, other images accepted, anything else is not an i
   assert.equal(classifyFile({ type: '', name: 'shot.jpeg' }), 'image') // no type from the drop: the extension decides
   assert.equal(classifyFile({ type: 'application/pdf', name: 'a.pdf' }), 'other')
   assert.equal(classifyFile({ type: '', name: 'notes.txt' }), 'other')
+})
+
+test('with the image switch on every kind routes as it did (spec 0103)', () => {
+  assert.deepEqual(routeFile('image', true), { route: 'image', asFile: false })
+  assert.deepEqual(routeFile('other', true), { route: 'file', asFile: false })
+  assert.deepEqual(routeFile('heic', true), { route: 'refused', asFile: false })
+  assert.deepEqual(routeFile('svg', true), { route: 'refused', asFile: false })
+  assert.deepEqual(routeFile('dir', true), { route: 'dir', asFile: false })
+})
+
+test('with the switch off an image becomes a file reference, and is marked (spec 0103)', () => {
+  assert.deepEqual(routeFile('image', false), { route: 'file', asFile: true })
+  assert.deepEqual(routeFile('other', false), { route: 'file', asFile: false })
+  // HEIC/SVG stay refused in either position: they are images, not references
+  assert.deepEqual(routeFile('heic', false), { route: 'refused', asFile: false })
+  assert.deepEqual(routeFile('svg', false), { route: 'refused', asFile: false })
+  assert.deepEqual(routeFile('dir', false), { route: 'dir', asFile: false })
 })
 
 test('a draft without images is stored as plain text, as before', () => {

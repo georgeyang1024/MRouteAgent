@@ -1,7 +1,7 @@
 // node --test: the file-reference rules of the composer (spec 0103), without a browser.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { classifyFile, packDraft, unpackDraft } from '../src/images.js'
+import { classifyFile, packDraft, routeFile, unpackDraft } from '../src/images.js'
 import { MAX_FILE_REFS, countFileRefs, insertFileRef, makeFileRefToken, parseFileRefs, refLabel, removeFileRef } from '../src/fileRefs.js'
 
 test('a dropped folder is told apart from images and ordinary files', () => {
@@ -91,4 +91,49 @@ test('a chip shows the last segment of its path', () => {
   assert.equal(refLabel('C:\\Users\\me\\report.docx'), 'report.docx')
   assert.equal(refLabel('/srv/data/'), 'data') // a trailing separator is not the name
   assert.equal(refLabel('plain.py'), 'plain.py')
+})
+
+// The addFiles loop of Chat.vue against classifyFile + routeFile, with the two
+// uploads stubbed out: which bucket each dropped file lands in, and whether the
+// pure "image as file path" note fires (spec 0103, ticket 03). addFiles itself is
+// .vue setup code and, like the rest of the panel, has no DOM harness to run in.
+function adopt(files, visionOn) {
+  const out = { images: [], refs: [], refused: [], asFile: false }
+  for (const file of files) {
+    const { route, asFile } = routeFile(classifyFile(file), visionOn)
+    if (route === 'image') out.images.push(file.name)
+    else if (route === 'refused') out.refused.push(file.name)
+    else if (route === 'file') {
+      out.refs.push(file.name)
+      if (asFile) out.asFile = true
+    }
+  }
+  return out
+}
+
+const png = { type: 'image/png', name: 'shot.png' }
+const pdf = { type: 'application/pdf', name: 'paper.pdf' }
+const heic = { type: 'image/heic', name: 'IMG_1.HEIC' }
+const svg = { type: '', name: 'logo.svg' }
+
+test('switch off: a dropped image becomes a file reference and the note is marked', () => {
+  assert.deepEqual(adopt([png], false), { images: [], refs: ['shot.png'], refused: [], asFile: true })
+})
+
+test('switch off: a mixed batch is not held back — image and file both become references', () => {
+  assert.deepEqual(adopt([png, pdf], false), { images: [], refs: ['shot.png', 'paper.pdf'], refused: [], asFile: true })
+  assert.deepEqual(adopt([pdf, png], false), { images: [], refs: ['paper.pdf', 'shot.png'], refused: [], asFile: true })
+})
+
+test('switch on: behaviour is unchanged — images are attachments, files references', () => {
+  assert.deepEqual(adopt([png, pdf], true), { images: ['shot.png'], refs: ['paper.pdf'], refused: [], asFile: false })
+})
+
+test('HEIC and SVG stay refused whatever the switch, and fire no file note', () => {
+  for (const visionOn of [true, false]) {
+    const got = adopt([heic, svg, png], visionOn)
+    assert.deepEqual(got.refused, ['IMG_1.HEIC', 'logo.svg'])
+    assert.equal(got.asFile, !visionOn) // only the raster image turned file, never the refused pair
+    assert.deepEqual(got.images, visionOn ? ['shot.png'] : [])
+  }
 })
