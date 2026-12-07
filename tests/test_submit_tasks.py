@@ -364,15 +364,16 @@ async def test_only_top_level_turns_get_the_task_tools(db, tmp_path):
 class DelegatingAgent(ScriptAgent):
     """A chat turn that starts children and then either waits for them or ends."""
 
-    def __init__(self, wait: bool):
+    def __init__(self, wait: bool, prompts=("slow child", "hang child")):
         super().__init__()
         self.wait = wait
+        self.prompts = prompts
 
     async def run(self, task, emit, **_kw):
         if (task.get("mode") or "task") != "chat":
             return await super().run(task, emit)
         text, _ = await self.manager.tools.call(
-            "submit_tasks", {"tasks": [{"prompt": "slow child"}, {"prompt": "hang child"}]},
+            "submit_tasks", {"tasks": [{"prompt": p} for p in self.prompts]},
             cwd=task["cwd"], parent=task)
         ids = ids_of(text)
         if self.wait:
@@ -392,13 +393,48 @@ async def test_waiting_turn_gives_up_its_slot(db, tmp_path):
     await tm.stop()
 
 
-async def test_ending_turn_cancels_its_unfinished_tasks(db, tmp_path):
-    agent = DelegatingAgent(wait=False)
+async def test_ending_turn_leaves_its_unfinished_tasks_for_later(db, tmp_path):
+    """A turn that answers before its children finish must not take them down:
+    their results are still collectable by id from a later turn."""
+    agent = DelegatingAgent(wait=False, prompts=("slow child", "slow child 2"))
     tm = TaskManager(db, agent)
     await tm.start()
     parent = tm.send(tm.create_session(str(tmp_path), source="chat"), "go")
     assert (await tm.wait(parent, 5))["result"] == "left without waiting"
-    children = lambda: db.all("SELECT t.status FROM tasks t JOIN sessions s ON t.session_id = s.id WHERE s.source = 'subtask'")
+    children = lambda: db.all("SELECT t.* FROM tasks t JOIN sessions s ON t.session_id = s.id WHERE s.source = 'subtask' ORDER BY t.created_at")
+    await until(lambda: len(children()) == 2)
+    ids = [c["id"] for c in children()]
+    assert [db.get_task(i)["status"] for i in ids] == ["running", "running"]
+    # The parent's turn is over, but the ids from its history still work.
+    out, is_error = await tm.tools.call("status", {"ids": ids}, parent=db.get_task(parent))
+    assert not is_error and "2 of 2 tasks finished." not in out
+    await until(lambda: all(db.get_task(i)["status"] == "succeeded" for i in ids))
+    out, is_error = await tm.tools.call("status", {"ids": ids}, parent=db.get_task(parent))
+    assert not is_error and "2 of 2 tasks finished." in out
+    assert "done: slow child" in out and "done: slow child 2" in out
+    await tm.stop()
+
+
+async def test_cancelling_a_turn_still_cancels_its_children(db, tmp_path):
+    """An explicit stop is different from finishing: it takes the children down."""
+
+    class HangingDelegator(DelegatingAgent):
+        async def run(self, task, emit, **_kw):
+            if (task.get("mode") or "task") != "chat":
+                return await ScriptAgent.run(self, task, emit)
+            text, _ = await self.manager.tools.call(
+                "submit_tasks", {"tasks": [{"prompt": "hang child"}, {"prompt": "hang child 2"}]},
+                cwd=task["cwd"], parent=task)
+            assert ids_of(text)
+            await asyncio.Event().wait()
+
+    tm = TaskManager(db, HangingDelegator(wait=False))
+    await tm.start()
+    parent = tm.send(tm.create_session(str(tmp_path), source="chat"), "go")
+    await until(lambda: len(tm.running) == 3)  # parent plus both children
+    tm.cancel(parent)
+    assert (await tm.wait(parent, 5))["status"] == "cancelled"
+    children = lambda: db.all("SELECT status FROM tasks t JOIN sessions s ON t.session_id = s.id WHERE s.source = 'subtask'")
     await until(lambda: [c["status"] for c in children()] == ["cancelled", "cancelled"])
     await tm.stop()
 

@@ -9,16 +9,16 @@ import math
 import os
 import platform
 import time
-from typing import Any
+from typing import Any, Iterable
 from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import SERVER_NAME, __version__, asr, attachments, assistant, integrations, llm, ocr, skills
+from . import SERVER_NAME, __version__, asr, attachments, assistant, files, integrations, llm, ocr, skills
 from . import modelimport
 from . import project_mcp
 from . import schedules as sched
@@ -51,14 +51,47 @@ SECRET_SETTINGS = ("tavily_api_key", "firecrawl_api_key")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
-def allowed_origin(origin: str, host: str) -> bool:
+def normalize_origin(value: str) -> str:
+    """A browser origin in canonical `scheme://host[:port]` form, or "" when
+    the value is not one (e.g. `null` or a URL with a path)."""
+    try:
+        parsed = urlparse(value.strip())
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username
+            or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        return ""
+    netloc = parsed.netloc.lower()
+    if port == (443 if parsed.scheme == "https" else 80):  # browsers omit default ports
+        name = (parsed.hostname or "").lower()
+        netloc = f"[{name}]" if ":" in name else name
+    return f"{parsed.scheme}://{netloc}"
+
+
+def parse_allowed_origins(value: str | None) -> tuple[str, ...]:
+    """Exact browser origins trusted through a named reverse proxy, from
+    `MROUTEAGENT_ALLOWED_ORIGINS` (comma/semicolon separated). Empty by default:
+    trusting a name is an explicit act, not something a caller can arrange by
+    pointing its own DNS at this service (ADR 0044)."""
+    items = (value or "").replace(";", ",").split(",")
+    return tuple(sorted({o for o in (normalize_origin(i) for i in items) if o}))
+
+
+def allowed_origin(origin: str, host: str, extra: Iterable[str] = ()) -> bool:
     """Whether a browser page from `origin` may use the API.
 
-    A page on this machine always may. Beyond it only the panel itself: a page
-    whose origin is the very address the request went to (`host`, the Host
-    header), and only when that address is a literal IP. Any web page can point
-    a DNS name of its own at this service and then look same-origin; it cannot
-    do that with an IP (ADR 0044)."""
+    A page on this machine always may, as does an origin explicitly trusted by
+    the operator. Beyond that only the panel itself: a page whose origin is the
+    very address the request went to (`host`, the Host header), and only when
+    that address is a literal IP. Any web page can point a DNS name of its own
+    at this service and then look same-origin; it cannot do that with an IP
+    (ADR 0044)."""
+    key = normalize_origin(origin)
+    if not key:
+        return False
+    if key in extra:
+        return True
     parsed = urlparse(origin)
     name = parsed.hostname or ""
     if name in LOCAL_HOSTS:
@@ -407,16 +440,17 @@ class GuidanceIn(BaseModel):
     text: str
 
 
-def build_api(state: Any) -> FastAPI:
+def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     api = FastAPI(title=SERVER_NAME, version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
     db = state.db
+    trusted_origins = frozenset(allowed_origins)
 
     @api.middleware("http")
     async def local_origin_only(request: Request, call_next):
         # The panel can configure tools that run commands, so a web page opened
         # in the same browser must not be able to drive this API.
         origin = request.headers.get("origin")
-        if origin and not allowed_origin(origin, request.headers.get("host", "")):
+        if origin and not allowed_origin(origin, request.headers.get("host", ""), trusted_origins):
             return JSONResponse({"detail": "cross-origin requests are not allowed"}, status_code=403)
         # Writes need an access token; reads stay open so the panel can browse.
         # The MCP endpoint is checked separately, in McpSwitch.
@@ -956,6 +990,26 @@ def build_api(state: Any) -> FastAPI:
             raise HTTPException(404, "image not found")
         return FileResponse(state.agent.store.path(image_id), media_type=row["mime"],
                             headers={"Cache-Control": "private, max-age=86400, immutable"})
+
+    # -- 上传的文件（spec 0103）：与图片附件同一节，写操作都要令牌 ------------------
+    @api.post("/files")
+    async def upload_file(file: UploadFile = File(...), form_session: str = Form("", alias="session_id"),
+                          query_session: str = Query("", alias="session_id")):
+        """浏览器拿不到本地路径时的兜底：收任意单文件，按内容只存一份，
+        记下原名、字节数和它挂在哪个会话名下；没有下载或预览接口。"""
+        session_id = form_session or query_session
+        session = db.get_session(session_id)
+        # 回收站里和没这个会话都不能挂文件：否则保留期清理看不到它。
+        if not session or session["deleted_at"]:
+            raise HTTPException(404, "session not found")
+        data = await file.read(files.MAX_BYTES + 1)
+        store = files.Store(db)
+        try:
+            row = await asyncio.to_thread(store.save, data, file.filename or "", session_id)
+        except files.FileError as e:
+            raise HTTPException(e.status, str(e)) from None
+        return {"id": row["id"], "path": str(store.path(row["id"])), "name": row["name"],
+                "bytes": row["bytes"], "session_id": session_id}
 
     # -- 语音输入的本机识别（ADR 0060） -------------------------------------------
     @api.post("/asr")
@@ -1959,7 +2013,7 @@ def build_api(state: Any) -> FastAPI:
         # Browsers do not hold WebSockets to the same-origin rule, and the HTTP
         # middleware above does not see them: check the page's origin here.
         origin = ws.headers.get("origin")
-        if origin and not allowed_origin(origin, ws.headers.get("host", "")):
+        if origin and not allowed_origin(origin, ws.headers.get("host", ""), trusted_origins):
             await ws.close(code=terminal.CLOSE_FORBIDDEN)
             return
         await ws.accept()

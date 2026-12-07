@@ -63,9 +63,9 @@ def _shell_item(info: dict) -> dict:
 
 
 def _task_items(db, manager, session_id: str) -> list[dict]:
-    """The unfinished AgentTasks this session's turns started. Which turn
-    started which task is only known while they run, which is all the list
-    needs: a turn that ends takes its unfinished tasks with it."""
+    """The unfinished AgentTasks this session's turns started. The link
+    outlives the turn that started them while they run, so a task left running
+    after its turn answered still shows here until it ends."""
     items: list[dict] = []
     if manager is None:
         return items

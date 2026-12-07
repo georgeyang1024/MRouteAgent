@@ -193,6 +193,56 @@ async def test_with_the_switch_off_nothing_is_attached(tmp_path, monkeypatch):
         assert svc.vision is False and "图片 关" in str(app.query_one("#statusbar").content)
 
 
+async def test_a_non_image_drag_is_introduced_as_a_file_path(tmp_path):
+    """Spec 0103: a dragged file or folder that is no image stays path text,
+    with an information notice when the whole paste names existing paths."""
+    doc = tmp_path / "notes.txt"
+    doc.write_text("x")
+    image = tmp_path / "a.png"
+    image.write_bytes(png())
+    folder = tmp_path / "a folder"
+    folder.mkdir()
+    app = ChatApp("http://x", str(tmp_path), service=FakeService(vision=True))
+    async with app.run_test() as pilot:
+        editor, notes = await started(app, pilot)
+
+        app.post_message(events.Paste(f"{doc} '{folder}'"))  # a file and a folder dropped together
+        await settle(app, pilot)
+        assert editor.text == f"{doc} '{folder}'"  # the paths are inserted as text, unstructured
+        assert notes == ["已按文件路径引入"]
+
+        notes.clear()
+        app.post_message(events.Paste("hello world"))  # ordinary text: no notice
+        await settle(app, pilot)
+        assert editor.text == f"{doc} '{folder}'hello world"
+        app.post_message(events.Paste(f"{doc} {tmp_path / 'missing.txt'}"))  # a missing path: no notice
+        await settle(app, pilot)
+        assert notes == []
+        assert "missing.txt" in editor.text
+
+        # an image drag with the switch on still goes out as an attachment, with no such notice
+        notes.clear()
+        editor.load_text("")
+        app.post_message(events.Paste(str(image)))
+        await settle(app, pilot)
+        assert editor.text == "[图片 #1] "  # the image branch is untouched
+        assert not any("已按文件路径引入" in n for n in notes)
+
+
+async def test_an_image_drag_with_the_switch_off_says_it_is_a_file_path(tmp_path):
+    image = tmp_path / "a.png"
+    image.write_bytes(png())
+    svc = FakeService(vision=False)
+    app = ChatApp("http://x", str(tmp_path), service=svc)
+    async with app.run_test() as pilot:
+        editor, notes = await started(app, pilot)
+        app.post_message(events.Paste(str(image)))
+        await settle(app, pilot)
+        assert editor.text == str(image)  # the path stays text
+        assert svc.uploads == []
+        assert any("已按文件路径引入" in n and "/image on" in n for n in notes)
+
+
 async def test_a_refusal_keeps_the_draft(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "read_clipboard_image", lambda: png())
     svc = FakeService(vision=True, refuse="the pinned model p/m does not take images")

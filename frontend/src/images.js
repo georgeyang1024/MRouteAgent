@@ -37,9 +37,13 @@ const SVG = /\.(svg|svgz)$/i
 const RASTER = /\.(png|jpe?g|jfif|pjpeg|pjp|gif|webp|bmp|dib|ico|avif|apng|tiff?)$/i
 
 /** What the composer does with a pasted, dropped or picked file:
- *  'image' (shrink and upload), 'heic' or 'svg' (refused, not supported),
- *  'other' (not an image at all). */
+ *  'dir' (a folder — not supported in the panel, spec 0103), 'image' (shrink and
+ *  upload), 'heic' or 'svg' (refused, not supported), 'other' (not an image at all —
+ *  it becomes a file reference uploaded to POST /api/files). */
 export function classifyFile(file) {
+  // A dropped folder arrives as a directory entry (webkitGetAsEntry), which has no
+  // type; the browser tab has no path for it, so it is refused up front.
+  if (file?.isDirectory === true) return 'dir'
   const type = String(file?.type || '').toLowerCase()
   const name = String(file?.name || '')
   if (/^image\/hei[cf]/.test(type) || HEIC.test(name)) return 'heic'
@@ -47,6 +51,29 @@ export function classifyFile(file) {
   if (type.startsWith('image/')) return 'image'
   if (!type && RASTER.test(name)) return 'image'
   return 'other'
+}
+
+/** The same classes for a path instead of a File: the desktop window hands
+ *  over full local paths (spec 0103), and there only the extension can tell. */
+export function classifyPath(path) {
+  const name = String(path ?? '')
+  if (HEIC.test(name)) return 'heic'
+  if (SVG.test(name)) return 'svg'
+  if (RASTER.test(name)) return 'image'
+  return 'other'
+}
+
+/** Where one adopted file goes, given whether the image switch is on (spec 0103):
+ *  'image' (an /attachments upload), 'file' (a file reference), 'refused' (HEIC/SVG,
+ *  unsupported in either position), or 'dir' (a folder, noted once per drop). With
+ *  the switch off an image becomes a plain file reference — `asFile` marks the batch
+ *  so the composer can show its pure note; nothing is held back. With it on, an
+ *  image is an attachment exactly as before. */
+export function routeFile(kind, visionOn) {
+  if (kind === 'dir') return { route: 'dir', asFile: false }
+  if (kind === 'heic' || kind === 'svg') return { route: 'refused', asFile: false }
+  if (kind === 'image' && visionOn) return { route: 'image', asFile: false }
+  return { route: 'file', asFile: kind === 'image' }
 }
 
 /** One image as a draft keeps it: id and size only. */

@@ -1,4 +1,4 @@
-# MRouteAgent 0.1.1
+# MRouteAgent 0.2.0
 
 English | [简体中文](README.zh-CN.md)
 
@@ -56,6 +56,8 @@ By default the server listens on `127.0.0.1` only, and it has no login. It does 
 For a single Linux server, see the [Docker Compose deployment guide (Chinese)](docs/server-deployment.md).
 
 To reach it from other machines (say, the service runs in a container or on a shared box), listen on another address: `mrouteagent serve --host 0.0.0.0`. Then anyone who can reach that address can read every session; writes and MCP still need an access token, and the model can still run any command, so put such a service in a container or VM with only the directories it should touch. Open the panel by IP address (`http://<IP>:8730/`): pages from a host name are refused, because any web page can point a name of its own at the service. See [ADR 0044](docs/adr/0044-可选监听非本机地址.md).
+
+If the panel is served through a reverse proxy under a public name, set `MROUTEAGENT_ALLOWED_ORIGINS` to that page's **exact** browser origin (comma/semicolon separated, e.g. `https://ping-px.gd.ddnsto.com`); without it the browser's POSTs get a 403 from the origin check. Only that exact origin is trusted — every other page is still refused, and writes still need an access token. The reverse proxy must forward the browser's `Origin` header and pass the panel path to the service (for a sub-path mount, rewrite `/api` and `/assets/` in the served HTML/JS to that sub-path). Restart the service after changing the variable.
 
 Then open the panel and:
 
@@ -173,6 +175,8 @@ mrouteagent-messenger init             # writes <data dir>/messenger/config.toml
 mrouteagent-messenger check            # config, the mrouteagent token, the DingTalk credentials
 mrouteagent-messenger                  # runs in the foreground
 ```
+
+`scripts/dingtalk_delegate.py` is a standalone extension script for a different job: with an already logged-in `dws` command line, it turns messages left unanswered for a while into sentinel instructions and posts them to `/api/assistants/webhook`. It needs only the Python standard library; setup and usage are in `scripts/dingtalk_delegate.md`. It watches the signed-in account's own messages rather than a bot's Stream, so it does not compete with messenger for a bot connection.
 
 ## MCP tools
 

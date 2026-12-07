@@ -5,7 +5,8 @@ import { t } from '../i18n'
 import { FINAL, fmtContext, fmtDuration, fmtTime, midEllipsis, promptSectionsText, turnText } from '../util'
 import { buildRows, findCall } from '../turnRows'
 import { followTrace, singleFlight } from '../traceStream'
-import { MAX_IMAGES, classifyFile, packDraft, shrinkImage, taskImages, unpackDraft } from '../images'
+import { MAX_IMAGES, classifyFile, classifyPath, packDraft, routeFile, shrinkImage, taskImages, unpackDraft } from '../images'
+import { MAX_FILE_REFS, insertFileRef, parseFileRefs, refLabel, removeFileRef } from '../fileRefs'
 import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceClock, insecureOriginGuide, insertAt, micUnavailable } from '../voice'
 import ChatTurn from '../components/ChatTurn.vue'
 import CopyMenu from '../components/CopyMenu.vue'
@@ -1131,7 +1132,6 @@ function addToSavedDraft(sid, image) {
 const attached = ref([]) // [{ key, sid, id, width, height, url, status, progress, error }]
 let imageSeq = 0
 const composerNote = ref(null) // { text, enable }: a note above the editor
-let pendingAdd = null // what to add once images are switched on: files, or 'pick'
 const filePicker = ref(null)
 const dropping = ref(false)
 let dragDepth = 0
@@ -1217,39 +1217,94 @@ async function startImage(file) {
   }
 }
 
-// Images pasted, dropped or picked. Refused while the session's image switch
-// is off: the note offers to turn it on, and then adds them.
-function addFiles(files) {
-  if (!session.value || !files.length) return
-  if (!visionOn.value && files.some((f) => classifyFile(f) === 'image')) {
-    pendingAdd = [...files]
-    composerNote.value = { text: t('chat.imageOff'), enable: true }
+// Pasted, dropped or picked items. With the image switch on an image goes through
+// the image branch; every other file becomes a file reference uploaded right away
+// (spec 0103). With the switch off an image becomes a file reference too: nothing
+// is held back for a later switch-on, and the note just says so. Folders get a
+// clear "not supported" note instead of failing silently.
+function addFiles(files, dirs = []) {
+  if (!session.value) return
+  const notes = []
+  // A folder cannot become a reference in the browser tab: no local path for it ever
+  // reaches the page and POST /api/files takes single files (spec 0103).
+  let dirCount = dirs.length
+  for (const f of files) if (classifyFile(f) === 'dir') dirCount++
+  if (dirCount > 0) notes.push(t('chat.folderDrop'))
+  if (!files.length) {
+    composerNote.value = notes.length ? { text: notes.join(' ') } : null
     return
   }
-  const notes = []
+  const vision = visionOn.value
+  let asFile = false
   let room = MAX_IMAGES - attached.value.length
   for (const file of files) {
     const kind = classifyFile(file)
-    if (kind === 'heic') notes.push(t('chat.imageHeic'))
-    else if (kind === 'svg') notes.push(t('chat.imageSvg'))
-    else if (kind !== 'image') notes.push(t('chat.imageNotImage', { name: file.name || '' }))
-    else if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
+    const { route, asFile: off } = routeFile(kind, vision)
+    if (route === 'refused') notes.push(t(kind === 'heic' ? 'chat.imageHeic' : 'chat.imageSvg'))
+    else if (route === 'dir') {} // folders were noted above, once for the whole drop
+    else if (route === 'file') {
+      if (startFileRef(file)) { if (off) asFile = true }
+      else notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
+    } else if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
     else {
       room--
       startImage(file)
     }
   }
+  if (asFile) notes.push(t('chat.imageAsFile'))
   composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
 }
 
-// "Add images" in the + menu opens the file chooser — or, with images off, the note.
+// -- file references (spec 0103) -------------------------------------------------------
+// The upload of a dropped or pasted non-image file starts at once; when it succeeds,
+// its `[文件 path]` token joins the draft text — the chips above the editor are parsed
+// from that text, so drafts and restore keep them with no new stored form. An upload
+// still running holds one slot of the cap meanwhile.
+const fileRefs = computed(() => parseFileRefs(draft.value)) // what the chip strip shows
+let refUploads = 0 // uploads in flight; they count against the cap while they run
+
+function startFileRef(file) {
+  if (parseFileRefs(draft.value).length + refUploads >= MAX_FILE_REFS) return false
+  const sid = props.id || ''
+  refUploads++
+  uploadFileRef(file, sid).finally(() => { refUploads-- })
+  return true
+}
+
+/** The draft text with one more reference at the end — unless it already carries that
+ *  path: content-addressed storage makes the same file twice one reference. */
+function withRef(text, path) {
+  const s = String(text || '')
+  if (parseFileRefs(s).some((r) => r.path === path)) return s
+  return insertFileRef(s, path)
+}
+
+async function uploadFileRef(file, sid) {
+  try {
+    // The endpoint takes the session as a query parameter too (ticket 01), so the
+    // shared multipart uploader works unchanged; it resolves to { id, path, name, bytes }.
+    const r = await uploadFile('/api/files?session_id=' + encodeURIComponent(sid), file, String(file?.name || ''))
+    if (!r?.path) throw new Error('upload failed')
+    if (props.id === sid) draft.value = withRef(draft.value, r.path) // still on that session
+    else {
+      // the session was left while the upload ran: the reference joins its stored draft
+      const d = savedDraft(sid)
+      if (parseFileRefs(d.text).length < MAX_FILE_REFS) saveDraft(sid, withRef(d.text, r.path))
+    }
+  } catch (e) {
+    // 413 is the endpoint's own size limit; anything else carries the server's detail.
+    composerNote.value = { text: e.status === 413 ? t('chat.fileTooBig') : String(e.message || e) }
+  }
+}
+
+function removeRefChip(i) {
+  draft.value = removeFileRef(draft.value, i) // the watch on `draft` saves the new text
+}
+
+// "Add images" in the + menu opens the file chooser; with the switch off the
+// picked images are added as file references like any dropped one (spec 0103).
 function pickImages() {
   menu.value = ''
-  if (!visionOn.value) {
-    pendingAdd = 'pick'
-    composerNote.value = { text: t('chat.imageOff'), enable: true }
-    return
-  }
   filePicker.value?.click()
 }
 function onPicked(e) {
@@ -1295,7 +1350,77 @@ function onDrop(e) {
   e.preventDefault()
   dragDepth = 0
   dropping.value = false
-  addFiles([...e.dataTransfer.files])
+  // A folder arrives as a directory entry rather than a File (spec 0103): note which
+  // items are folders so addFiles can refuse them. Without entries to inspect the drop
+  // degrades gracefully to the plain file list, as before.
+  const dirs = []
+  try {
+    for (const item of [...(e.dataTransfer.items || [])]) {
+      if (item.kind !== 'file') continue
+      const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null
+      if (entry?.isDirectory) dirs.push(String(entry.name || ''))
+    }
+  } catch {} // entries unreadable here: fall back to dataTransfer.files alone
+  const files = [...e.dataTransfer.files]
+  // The desktop window hands over full local paths a moment later (spec 0103):
+  // wait for them and reference the originals; a browser tab has none and uploads.
+  if (document.documentElement.hasAttribute('data-desktop')) awaitDesktopDrop(files, dirs)
+  else addFiles(files, dirs)
+}
+
+// -- desktop drop paths (spec 0103) ---------------------------------------------------
+// The desktop window re-dispatches a drop as `pywebviewDrop` with the files' full
+// local paths. While the round trip runs (fast, but not the same tick) the drop waits;
+// if no paths come — an older window program, or an engine without the bridge — the
+// drop falls back to the browser's own behaviour: upload like a browser tab does.
+let desktopDrop = null
+const DESKTOP_DROP_WAIT = 500 // ms: the Python round trip is local; generous without feeling laggy
+
+function awaitDesktopDrop(files, dirs) {
+  if (desktopDrop) clearTimeout(desktopDrop.timer) // a new drop supersedes the one still waiting
+  desktopDrop = { files, dirs }
+  desktopDrop.timer = setTimeout(finishDesktopDrop, DESKTOP_DROP_WAIT)
+}
+
+function onDesktopPaths(e) {
+  if (!desktopDrop) return
+  const paths = [...(e.detail?.paths || [])].map((p) => String(p || '')).filter(Boolean)
+  finishDesktopDrop(paths)
+}
+
+function finishDesktopDrop(paths) {
+  const wait = desktopDrop
+  if (!wait) return
+  clearTimeout(wait.timer)
+  desktopDrop = null
+  if (!paths || !paths.length) { addFiles(wait.files, wait.dirs); return }
+  addRefPaths(paths, wait.files)
+}
+
+/** References for the paths the desktop window handed over: the originals, never
+ *  uploaded. An image goes on as an attachment only when the switch is on — then
+ *  the matching File of the drop is shrunk and uploaded as in a browser tab; with
+ *  the switch off it becomes a reference too, like any other file. */
+function addRefPaths(paths, files) {
+  if (!session.value) return
+  const notes = []
+  let asFile = false
+  for (const path of paths) {
+    const kind = classifyPath(path)
+    if (kind === 'heic') notes.push(t('chat.imageHeic'))
+    else if (kind === 'svg') notes.push(t('chat.imageSvg'))
+    else if (kind === 'image' && visionOn.value) {
+      const file = files.find((f) => f && f.name === path.split(/[\\/]/).pop())
+      if (file) startImage(file) // the picture as pixels: an upload, a path tells the model nothing it can look at
+      else draft.value = withRef(draft.value, path) // no matching file: the path still tells the model where it is
+    } else if (parseFileRefs(draft.value).length >= MAX_FILE_REFS) notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
+    else {
+      draft.value = withRef(draft.value, path)
+      if (kind === 'image') asFile = true // the switch is off: say the image went in as a path
+    }
+  }
+  if (asFile) notes.push(t('chat.imageAsFile'))
+  composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
 }
 // A file dropped beside the composer must not make the page (or the desktop
 // window) navigate to it.
@@ -1308,12 +1433,13 @@ function guardFileDrop(e) {
 // "Turn on" in the note: the session's image switch. It changes the next
 // turn's prompt (the images section and view_image), so like any such switch
 // in the settings dialog it is saved only after the cache-reset warning
-// (ADR 0032); cancelling leaves the note and the refused images as they were.
+// (ADR 0032); cancelling leaves the note as it was. Shown when a message
+// carrying images is sent with the switch off (below).
 const visionWarn = ref(false)
 function enableVision() {
   visionWarn.value = true
 }
-// The warning's confirm: save the switch, then add the images that were refused.
+// The warning's confirm: save the switch.
 async function confirmEnableVision() {
   saving.value = true
   try {
@@ -1328,10 +1454,6 @@ async function confirmEnableVision() {
     saving.value = false
     visionWarn.value = false
   }
-  const todo = pendingAdd
-  pendingAdd = null
-  if (todo === 'pick') filePicker.value?.click()
-  else if (todo?.length) addFiles(todo)
 }
 
 // -- 语音输入（ADR 0060） ---------------------------------------------------------
@@ -1620,7 +1742,6 @@ async function open() {
   saveDraft(activeSid, draft.value, doneImages()) // the outgoing session's unsent text and images
   activeSid = props.id || ''
   composerNote.value = null
-  pendingAdd = null
   pendingRestore.value = ''
   pendingBottom.value = ''
   events.value = []
@@ -1777,6 +1898,7 @@ onMounted(() => {
   window.addEventListener('resize', fitPinnedText) // a refit keeps head and tail visible
   window.addEventListener('dragover', guardFileDrop)
   window.addEventListener('drop', guardFileDrop)
+  window.addEventListener('pywebviewDrop', onDesktopPaths)
   document.addEventListener('keyup', onDocKeyUp)
   window.addEventListener('blur', onWindowBlur)
   loadList()
@@ -1798,6 +1920,7 @@ onUnmounted(() => {
   window.removeEventListener('resize', fitPinnedText)
   window.removeEventListener('dragover', guardFileDrop)
   window.removeEventListener('drop', guardFileDrop)
+  window.removeEventListener('pywebviewDrop', onDesktopPaths)
   document.removeEventListener('keyup', onDocKeyUp)
   window.removeEventListener('blur', onWindowBlur)
   spaceHold.cancel()
@@ -1946,7 +2069,6 @@ async function send(text = draft.value.trim()) {
       return
     }
     if (!visionOn.value) {
-      pendingAdd = null
       composerNote.value = { text: t('chat.imageOff'), enable: true }
       return
     }
@@ -2416,6 +2538,14 @@ async function confirmPurge() {
               <span v-if="a.status === 'error'" class="attach-err">!</span>
               <button type="button" class="attach-x" :title="t('chat.imageRemove')" @click="removeImage(a)">×</button>
             </div>
+          </div>
+          <!-- File references (spec 0103): parsed from the [文件 path] tokens in the draft text -->
+          <div v-if="fileRefs.length" class="ref-strip">
+            <span v-for="(r, i) in fileRefs" :key="'ref' + i" class="ref-chip" :title="r.path">
+              <span class="ref-ico">📄</span>
+              <span class="ref-name">{{ refLabel(r.path) }}</span>
+              <button type="button" class="ref-x" :title="t('chat.imageRemove')" @click="removeRefChip(i)">×</button>
+            </span>
           </div>
           <div class="editor-wrap">
             <textarea ref="editor" v-model="draft" rows="3" :placeholder="editorPlaceholder" :readonly="!!voice.phase" @keydown="onKey" @keyup="onEditorKeyUp" @paste="onPaste"></textarea>

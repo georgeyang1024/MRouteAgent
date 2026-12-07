@@ -6,8 +6,9 @@ from starlette.testclient import TestClient
 
 from conftest import FakeLLM, add_model
 from mrouteagent import cli
-from mrouteagent.api import allowed_origin
+from mrouteagent.api import allowed_origin, normalize_origin, parse_allowed_origins
 from mrouteagent.app import State, create_app
+from mrouteagent.cli import serve_allowed_origins
 
 INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
     "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
@@ -72,3 +73,29 @@ def test_mcp_answers_a_lan_address_only_when_listening_there(tmp_path):
     bare = State(tmp_path / "c" / "data.db")
     with TestClient(create_app(bare, host="0.0.0.0")) as c:
         assert c.post("/mcp", json=INIT, headers=headers).status_code == 401  # still needs the token
+
+
+def test_named_origins_must_be_trusted_explicitly(monkeypatch):
+    name = "https://ping-px.gd.ddnsto.com"
+    assert parse_allowed_origins(f" {name}, {name}/ , {name}:443 ; ") == (name,)
+    assert not parse_allowed_origins("null, javascript:alert(1), https://user@host.example, /relative")
+    assert normalize_origin(f"{name}/some/path") == ""
+    assert not allowed_origin(name, "ping-px.gd.ddnsto.com")  # refused without an explicit trust entry
+    assert allowed_origin(name, "ping-px.gd.ddnsto.com", (name,))
+    assert not allowed_origin("http://ping-px.gd.ddnsto.com", "ping-px.gd.ddnsto.com", (name,))
+    assert not allowed_origin("https://ping-px.gd.ddnsto.com.evil.example",
+                              "ping-px.gd.ddnsto.com.evil.example", (name,))
+    monkeypatch.setenv("MROUTEAGENT_ALLOWED_ORIGINS", "https://b.example, https://a.example:443")
+    assert serve_allowed_origins() == ("https://a.example", "https://b.example")
+    monkeypatch.delenv("MROUTEAGENT_ALLOWED_ORIGINS")
+    assert serve_allowed_origins() == ()
+
+
+def test_panel_works_through_a_named_reverse_proxy(state):
+    name = "https://ping-px.gd.ddnsto.com"
+    token = {"Authorization": f"Bearer {state.db.new_default_token}"}
+    c = TestClient(create_app(state, host="0.0.0.0", allowed_origins=[name]), base_url=name)
+    assert c.post("/api/auth/check", headers={"Origin": name, **token}).status_code == 200
+    # The name being trusted does not open the API to other web pages.
+    other = c.post("/api/auth/check", headers={"Origin": "https://evil.example", **token})
+    assert other.status_code == 403 and "cross-origin" in other.json()["detail"]

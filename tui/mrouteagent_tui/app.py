@@ -23,9 +23,9 @@ from textual.widgets.option_list import Option
 from .client import (FINAL_STATUSES, Busy, Service, _err, _hm, fmt_tokens,
                      model_label, pick_resume_session)
 from .clipboard import can_read_image, in_wsl, native_copy, read_clipboard_image
-from .images import (MAX_PER_MESSAGE, ImageRefused, draft_message, next_number, pasted_image_paths,
-                     placeholder, prepare_image, present_numbers, read_image_file, token_after,
-                     token_before)
+from .images import (MAX_PER_MESSAGE, ImageRefused, draft_message, next_number, pasted_file_paths,
+                     pasted_image_paths, placeholder, prepare_image, present_numbers, read_image_file,
+                     token_after, token_before)
 from .skill_complete import apply_skill, filter_skills, move_active, skill_query
 from .view import (SessionView, activity_detail, activity_listed, activity_overview,
                    attachment_list, mcp_overview, tool_image_lines, tool_images_text, tool_title,
@@ -568,7 +568,9 @@ class ChatApp(App):
         """Whether a paste is taken as images rather than inserted as text: one
         with no text (the clipboard may hold an image, which a terminal cannot
         paste), or the path of image files (a terminal pastes a dragged file
-        as its path). Taking it starts reading and uploading the images."""
+        as its path). Taking it starts reading and uploading the images; a
+        paste that is only existing local paths gets an "imported as file
+        references" notice even while staying text (spec 0103)."""
         if not text.strip():
             if not self.view.vision:
                 if not text:
@@ -576,11 +578,16 @@ class ChatApp(App):
                 return False
             self._attach_later(clipboard=True, fallback=text)
             return True
-        paths = pasted_image_paths(text, wsl=in_wsl())
+        wsl = in_wsl()
+        paths = pasted_image_paths(text, wsl=wsl)
         if not paths:
+            # A dragged non-image file or folder arrives as its path and stays
+            # text; say so when the whole paste is existing local paths.
+            if pasted_file_paths(text, wsl=wsl):
+                self.notify("已按文件路径引入", severity="information")
             return False
         if not self.view.vision:
-            self.notify(f"粘贴的是图片文件路径，已按文字插入。{VISION_OFF}后才能作为图片发送", severity="warning")
+            self.notify(f"粘贴的是图片文件路径，已按文件路径引入。{VISION_OFF}后才能作为图片发送", severity="warning")
             return False
         self._attach_later(paths=paths)
         return True
