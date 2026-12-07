@@ -229,9 +229,9 @@ const badPrice = (key) => Number.isNaN(priceValue(modelForm.value?.[key]))
 
 function editModel(m) {
   modelForm.value = m
-    ? { ...m }
+    ? { cache_strategy: 'auto', ...m }
     // A new model lands in the least preferred tier, wherever that is now.
-    : { id: null, provider_id: providers.value[0]?.id, model: '', label: '', tier: 99, context_window: 128000, max_output_tokens: null, concurrency: 0, effort_param: '', effort_value: '', vision: false, enabled: true, price_input: null, price_output: null, price_cache: null }
+    : { id: null, provider_id: providers.value[0]?.id, model: '', label: '', tier: 99, context_window: 128000, max_output_tokens: null, concurrency: 0, effort_param: '', effort_value: '', vision: false, cache_strategy: 'auto', enabled: true, price_input: null, price_output: null, price_cache: null }
   // Each dialog opens with a clean list; the list loads only when asked for.
   avail.open = false; avail.items = []; avail.error = ''; avail.filter = ''; avail.loadedFor = 0
   price.touched = !!m && m.price_input != null
@@ -254,6 +254,7 @@ async function saveModel() {
     concurrency: Math.max(0, Number(f.concurrency) || 0),
     effort_param: f.effort_param || '', effort_value: f.effort_param ? (f.effort_value || '') : '',
     vision: !!f.vision, // ticked by hand only: the test button does not probe it (ADR 0053)
+    cache_strategy: f.cache_strategy || 'auto',
     enabled: f.enabled,
     price_input: priceValue(f.price_input), price_output: priceValue(f.price_output), price_cache: priceValue(f.price_cache),
   }
@@ -508,6 +509,16 @@ async function test(m) {
           </select>
         </label>
       </div>
+      <label class="field">
+        <span>{{ t('models.cacheStrategy') }}</span>
+        <select v-model="modelForm.cache_strategy">
+          <option value="auto">{{ t('models.cacheStrategyAuto') }}</option>
+          <option value="openai_key">{{ t('models.cacheStrategyOpenaiKey') }}</option>
+          <option value="anthropic">{{ t('models.cacheStrategyAnthropic') }}</option>
+          <option value="off">{{ t('models.cacheStrategyOff') }}</option>
+        </select>
+        <p class="hint">{{ t('models.cacheStrategyHint') }}</p>
+      </label>
       <span class="field-label" style="display: block; font-weight: 600; margin-bottom: 4px">{{ t('models.price', { unit }) }}</span>
       <p v-if="formMagpie" class="hint" style="margin: 0 0 12px">{{ t('models.priceMagpieHint') }}</p>
       <template v-else>

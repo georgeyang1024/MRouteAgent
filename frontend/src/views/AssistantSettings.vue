@@ -49,7 +49,9 @@ const creating = ref(false)
 // as its own turn, in this order. `key` only keeps the v-for rows stable while
 // items are moved; it never reaches the server.
 let inspectionKey = 0
-const inspectionItem = (text, enabled = true) => ({ key: ++inspectionKey, text, enabled })
+const inspectionItem = (text, enabled = true, precheck_cmd = '', precheck_timeout_s = 15) => ({
+  key: ++inspectionKey, text, enabled, precheck_cmd, precheck_timeout_s,
+})
 function addInspection() {
   form.value.inspection_items.push(inspectionItem(''))
   clearError('inspection')
@@ -126,7 +128,11 @@ async function load() {
       input_mode: String(s.input_mode || ''),
       input_mode_template: String(s.input_mode_template || ''),
       inspection_items: (Array.isArray(s.inspection_items) ? s.inspection_items : [])
-        .map((e) => inspectionItem(String(e.text || ''), e.enabled !== false)),
+        .map((e) => inspectionItem(
+          String(e.text || ''), e.enabled !== false,
+          String(e.precheck_cmd || ''), Number(e.precheck_timeout_s || 15),
+        )),
+      precheck_skipped: Number(s.precheck_skipped || 0),
       inspection_template: String(s.inspection_template || ''),
       patrol_s: Number(s.patrol_s),
       active_start: String(s.active_start || ''),
@@ -264,7 +270,15 @@ async function save() { // the prompt preview lives on the assistant page now (A
       assistant_enabled: f.enabled,
       assistant_idle_mode: f.idle_mode,
       assistant_input_mode: f.input_mode,
-      assistant_inspection_items: f.inspection_items.map((e) => ({ text: e.text, enabled: e.enabled })),
+      assistant_inspection_items: f.inspection_items.map((e) => {
+        const item = { text: e.text, enabled: e.enabled }
+        const cmd = String(e.precheck_cmd || '').trim()
+        if (cmd) {
+          item.precheck_cmd = cmd
+          item.precheck_timeout_s = Number(e.precheck_timeout_s || 15)
+        }
+        return item
+      }),
       assistant_patrol_s: Number(f.patrol_s),
       assistant_active_start: f.active_start,
       assistant_active_end: f.active_end,
@@ -321,7 +335,12 @@ onMounted(load)
     <p v-else-if="!form.session_id" class="hint">{{ t('assistants.limitsNeedSession') }}</p>
 
     <div class="field" style="max-width: 640px">
-      <div class="row" style="margin-bottom: 2px"><strong>{{ t('assistants.inspectionTitle') }}</strong><span class="spacer"></span>
+      <div class="row" style="margin-bottom: 2px">
+        <strong>{{ t('assistants.inspectionTitle') }}</strong>
+        <span v-if="form.precheck_skipped > 0" class="small muted" style="margin-left: 8px">
+          · {{ t('assistants.precheckSkipped', { n: form.precheck_skipped }) }}
+        </span>
+        <span class="spacer"></span>
         <button type="button" class="link" :disabled="form.inspection_items.length >= INSPECTION_MAX" @click="addInspection">{{ t('assistants.inspectionAdd') }}</button>
         <button type="button" class="link" style="margin-left: 12px" @click="restoreInspection">{{ t('common.restore') }}</button></div>
       <div v-for="(item, i) in form.inspection_items" :key="item.key" style="margin-top: 8px">
@@ -339,6 +358,19 @@ onMounted(load)
         </div>
         <textarea v-model="item.text" rows="9" spellcheck="false" :disabled="!item.enabled"
                   :aria-invalid="badInspection === i" @input="clearError('inspection')"></textarea>
+        <div class="row" style="margin-top: 6px; gap: 8px; align-items: flex-end">
+          <label class="field" style="flex: 1; margin: 0">
+            <span class="small muted">{{ t('assistants.precheckCmd') }}</span>
+            <input v-model="item.precheck_cmd" class="mono small" spellcheck="false" :disabled="!item.enabled"
+                   :placeholder="t('assistants.precheckCmdPlaceholder')" @input="clearError('inspection')" />
+          </label>
+          <label class="field" style="width: 110px; margin: 0">
+            <span class="small muted">{{ t('assistants.precheckTimeout') }}</span>
+            <input v-model.number="item.precheck_timeout_s" type="number" min="1" max="120" step="1"
+                   :disabled="!item.enabled || !String(item.precheck_cmd || '').trim()"
+                   @input="clearError('inspection')" />
+          </label>
+        </div>
       </div>
       <!-- no content kept at all (ADR 0108): the patrol is off, the webhook inputs still come in -->
       <p v-if="!form.inspection_items.length" class="small muted" style="margin-top: 8px">{{ t('assistants.inspectionNone') }}</p>

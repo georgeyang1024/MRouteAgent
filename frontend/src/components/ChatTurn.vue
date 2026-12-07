@@ -85,8 +85,12 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
         <div v-else-if="ev.type === 'skills_attached'" class="note" :title="ev.data.skills.map((x) => x.path).join('\n')">
           🧩 {{ t('detail.skillsAttached', { names: ev.data.skills.map((x) => '/' + x.name).join(' ') }) }}
         </div>
+        <div v-else-if="ev.type === 'soft_trim'" class="note">
+          ✂️ {{ t('detail.softTrim', { count: ev.data.trimmed_count, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}
+        </div>
         <div v-else-if="ev.type === 'compaction'" class="note warn compaction">
           {{ t('detail.compaction', { model: ev.data.model, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}
+          <span v-if="ev.data.cache_reused" class="badge available" style="margin-left: 6px">{{ t('detail.compactionCacheReused') }}</span>
           <details class="fold">
             <summary>{{ t('detail.summary') }}</summary>
             <pre>{{ ev.data.summary }}</pre>

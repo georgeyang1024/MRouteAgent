@@ -233,9 +233,15 @@ async function cancel() {
             <span class="when">{{ fmtTime(ev.ts) }}</span>{{ t(ev.data.kind === 'steps' ? 'detail.overLimitSteps' : 'detail.overLimitTime', ev.data) }}
           </div>
 
+          <div v-else-if="ev.type === 'soft_trim'" class="ev">
+            <span class="when">{{ fmtTime(ev.ts) }}</span>
+            ✂️ {{ t('detail.softTrim', { count: ev.data.trimmed_count, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}
+          </div>
+
           <div v-else-if="ev.type === 'compaction'" class="ev warn">
             <span class="when">{{ fmtTime(ev.ts) }}</span>
             {{ t('detail.compaction', { model: ev.data.model, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}
+            <span v-if="ev.data.cache_reused" class="badge available" style="margin-left: 6px">{{ t('detail.compactionCacheReused') }}</span>
             <details class="fold">
               <summary>{{ t('detail.summary') }}</summary>
               <pre>{{ ev.data.summary }}</pre>

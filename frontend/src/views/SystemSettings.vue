@@ -10,6 +10,7 @@ import { askConfirm } from '../confirm'
 
 const form = ref(null)
 const meta = ref(null)
+const models = ref([])
 const error = ref('')
 const saved = ref(false)
 const mcpUrl = window.location.origin + '/mcp'
@@ -102,15 +103,24 @@ async function copyToken(value, id) {
   }
 }
 
+const softTrimPct = (value) => Math.min(90, Math.max(20, Math.round(Number(value || 0.55) * 100) || 55))
+
 async function load() {
   try {
-    const [s, m] = await Promise.all([api.get('/settings'), api.get('/meta')])
+    const [s, m, ms] = await Promise.all([api.get('/settings'), api.get('/meta'), api.get('/models')])
+    models.value = Array.isArray(ms) ? ms : []
+    const rawTrim = Number(s.soft_trim_threshold ?? 0.55)
     form.value = {
       command_timeout_s: s.command_timeout_s, command_timeout_max_s: s.command_timeout_max_s,
       idle_timeout_s: s.idle_timeout_s, first_token_timeout_s: s.first_token_timeout_s,
       cooldown_s: s.cooldown_s, pinned_model_retries: s.pinned_model_retries ?? 3,
       auto_model_retries: s.auto_model_retries ?? 1,
       auto_failover_models: s.auto_failover_models ?? 5,
+      soft_trim_enabled: rawTrim > 0,
+      soft_trim_pct: softTrimPct(rawTrim > 0 ? rawTrim : 0.55),
+      compaction_cache_reuse: s.compaction_cache_reuse !== false,
+      summary_model_id: Number(s.summary_model_id || 0),
+      mcp_defer_threshold: Number(s.mcp_defer_threshold ?? 12),
       retention_days: s.retention_days, archive_retention_days: s.archive_retention_days,
       probe_programs: s.probe_programs, currency: s.currency || 'CNY',
       tavily_api_key: s.tavily_api_key, firecrawl_api_key: s.firecrawl_api_key,
@@ -168,7 +178,11 @@ async function openArchive(a) {
 
 async function save() {
   try {
-    const body = { ...form.value }
+    const { soft_trim_enabled, soft_trim_pct, ...rest } = form.value
+    const body = {
+      ...rest,
+      soft_trim_threshold: soft_trim_enabled ? Number(soft_trim_pct) / 100 : 0,
+    }
     for (const key of Object.keys(body)) if (!key.endsWith('_api_key') && key !== 'probe_programs' && key !== 'currency' && typeof body[key] !== 'boolean') body[key] = Number(body[key])
     await api.put('/settings', body)
     error.value = ''
@@ -291,6 +305,43 @@ async function save() {
           <span>{{ t('settings.autoFailoverModels') }}</span>
           <input v-model="form.auto_failover_models" type="number" min="1" max="99" step="1" required />
           <p class="hint">{{ t('settings.autoFailoverModelsHint') }}</p>
+        </label>
+      </div>
+    </div>
+    <div class="card">
+      <h2>{{ t('settings.tokenOptimization') }}</h2>
+      <label class="row" style="margin-bottom: 8px">
+        <input v-model="form.soft_trim_enabled" type="checkbox" />
+        <strong>{{ t('settings.softTrimEnabled') }}</strong>
+      </label>
+      <label class="field" style="max-width: 480px">
+        <span>{{ t('settings.softTrimThreshold') }}</span>
+        <div class="row">
+          <input v-model.number="form.soft_trim_pct" type="range" min="20" max="90" step="1" style="flex: 1" :disabled="!form.soft_trim_enabled" />
+          <output>{{ form.soft_trim_enabled ? form.soft_trim_pct + '%' : '—' }}</output>
+        </div>
+        <p class="hint">{{ t('settings.softTrimHint') }}</p>
+      </label>
+      <label class="row" style="margin: 10px 0 2px">
+        <input v-model="form.compaction_cache_reuse" type="checkbox" />
+        <strong>{{ t('settings.compactionCacheReuse') }}</strong>
+      </label>
+      <p class="hint" style="margin: 0 0 12px">{{ t('settings.compactionCacheReuseHint') }}</p>
+      <div class="grid2">
+        <label class="field">
+          <span>{{ t('settings.summaryModel') }}</span>
+          <select v-model.number="form.summary_model_id">
+            <option :value="0">{{ t('settings.summaryModelFollow') }}</option>
+            <option v-for="m in models" :key="m.id" :value="m.id">
+              {{ m.provider_name }} / {{ m.label || m.model }}
+            </option>
+          </select>
+          <p class="hint">{{ t('settings.summaryModelHint') }}</p>
+        </label>
+        <label class="field">
+          <span>{{ t('settings.mcpDeferThreshold') }}</span>
+          <input v-model="form.mcp_defer_threshold" type="number" min="0" step="1" required />
+          <p class="hint">{{ t('settings.mcpDeferThresholdHint') }}</p>
         </label>
       </div>
     </div>
