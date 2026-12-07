@@ -16,7 +16,7 @@ from typing import Any
 from .agent import Agent, OverLimit, TaskFailed, load_settings, over_limit_reason, session_options
 from .assistant import ASSISTANT_CALLER
 from .defaults import CONCLUSION_PROMPT
-from . import skills, project_mcp, scratch
+from . import files, skills, project_mcp, scratch
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
 from . import activity, runclock
@@ -204,6 +204,10 @@ class TaskManager:
                     k = self.agent.store.sweep()
                     if k:
                         log.info("swept %d images no task refers to", k)
+                    # 上传文件的行随会话删除，这里补扫删行时漏掉的磁盘文件。
+                    u = files.Store(self.db).sweep()
+                    if u:
+                        log.info("swept %d orphaned uploaded files", u)
                     self.agent.scheduler.refresh_usage()
             except Exception:
                 log.exception("purge failed")
@@ -716,16 +720,24 @@ class TaskManager:
             done.set()
 
     # -- tasks started by a turn -----------------------------------------------
+    def _drop_child(self, parent: str, receipt: str) -> None:
+        """Forget one child; once none are left, a turn that has ended no
+        longer needs an entry in the activity books either."""
+        children = self._children.get(parent)
+        if children is not None:
+            children.discard(receipt)
+            parent_task = self.db.get_task(parent)
+            if not children and parent_task is not None and parent_task["status"] in FINAL_STATUSES:
+                self._children.pop(parent, None)
+
     def _forget_child(self, receipt: str) -> None:
         """A child that ended without ever running leaves its parent's books here."""
         parent = self._parent_of.pop(receipt, None)
         if parent is not None:
-            children = self._children.get(parent)
-            if children is not None:
-                children.discard(receipt)
+            self._drop_child(parent, receipt)
 
     def _cancel_children(self, parent: str) -> None:
-        """A turn that ends takes the unfinished tasks it started down with it."""
+        """An explicitly stopped turn takes the unfinished tasks it started down with it (ADR 0009)."""
         children = self._children.pop(parent, None)
         if children:
             for child in children:
@@ -753,6 +765,11 @@ class TaskManager:
             active += 1
 
     def _on_runner_done(self, receipt: str) -> None:
+        # An explicit stop (stop button, cut-in, `cancel` tool) is the only end
+        # that takes a turn's unfinished children down with it. A turn that
+        # answers, runs over its limit or fails leaves them running: their
+        # results stay collectable by receipt from a later turn (ADR 0009).
+        stopped = receipt in self._cancelling
         self.running.pop(receipt, None)
         self._cancelling.discard(receipt)
         self._session_of.pop(receipt, None)
@@ -760,24 +777,25 @@ class TaskManager:
         # A runner cancelled before its first step never reaches its own
         # handlers, so the final status is settled here.
         task = self.db.get_task(receipt)
-        if task and task["status"] not in FINAL_STATUSES:
+        status = task["status"] if task else None
+        if task and status not in FINAL_STATUSES:
             if self._stopping:
                 self._finish(receipt, "failed", error=RESTART_REASON)
             else:
                 self._finish(receipt, "cancelled")
+            status = self.db.get_task(receipt)["status"]
         # A finished child must not hand its slot to a queued task when its
         # parent is about to resume and reclaim its own; the parent's wait_all
         # pumps in that case. If the parent keeps waiting for other tasks, or
         # is not waiting, or is already gone (cancelled, crashed), backfill here.
         parent = self._parent_of.pop(receipt, None)
         if parent is not None:
-            children = self._children.get(parent)
-            if children is not None:
-                children.discard(receipt)
+            self._drop_child(parent, receipt)
             waits = self._waiting.get(parent)
             if waits and all(self._all_final(w) for w in waits):
                 return
-        self._cancel_children(receipt)
+        if stopped or status == "cancelled":
+            self._cancel_children(receipt)
         self._pump()
 
     async def _run_one(self, receipt: str) -> None:

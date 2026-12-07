@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from . import files
 from .auth import hash_token, new_token
 from .defaults import DEFAULT_SETTINGS, RETENTION_MAX, RETENTION_MIN
 
@@ -342,6 +343,17 @@ CREATE TABLE IF NOT EXISTS attachments (
   touched_at REAL NOT NULL,
   task_ids TEXT NOT NULL DEFAULT '[]'
 );
+-- 上传的文件（spec 0103）：一行是一次上传。同一内容多个会话共用 files/ 里的
+-- 一个文件，但各记各的原名和会话 id，删会话时只删它的行，最后一行没了才删文件。
+CREATE TABLE IF NOT EXISTS files (
+  id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  created_at REAL NOT NULL,
+  PRIMARY KEY (id, session_id)
+);
+CREATE INDEX IF NOT EXISTS files_id ON files(id);
 """
 
 # `over_limit` is a turn that used up its steps or its time (ADR 0103); it
@@ -950,6 +962,9 @@ class Database:
             self.execute("DELETE FROM model_delivery WHERE task_id IN "
                          "(SELECT id FROM tasks WHERE session_id = ?)", (session_id,))
             self.unlink_attachments("SELECT id FROM tasks WHERE session_id = ?", (session_id,))
+            # 上传文件挂在会话名下（spec 0103）：彻底删除时一并清掉。
+            gone_files = self.delete_files_for_sessions([session_id])
+            files.remove_files(self.path, gone_files)
             self.drop_prompt_snapshot(session_id)
             self.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
@@ -1201,6 +1216,39 @@ class Database:
                 self.execute(f"DELETE FROM attachments WHERE id IN ({marks})", ids)
         return ids
 
+    # -- uploaded files (spec 0103) ------------------------------------------
+    def upsert_file(self, file_id: str, name: str, size: int, session_id: str) -> dict:
+        self.execute(
+            "INSERT INTO files(id, session_id, name, bytes, created_at) VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(id, session_id) DO UPDATE SET name = excluded.name, bytes = excluded.bytes",
+            (file_id, session_id, name, int(size), time.time()),
+        )
+        return self.get_file(file_id, session_id)
+
+    def get_file(self, file_id: str, session_id: str) -> dict | None:
+        return self.one("SELECT * FROM files WHERE id = ? AND session_id = ?", (file_id, session_id))
+
+    def file_ids(self) -> list[str]:
+        """所有还有会话引用的文件 id，给清扫认出磁盘上的孤儿。"""
+        return [r["id"] for r in self.all("SELECT DISTINCT id FROM files")]
+
+    def delete_files_for_sessions(self, session_ids: list[str]) -> list[str]:
+        """删掉这些会话的上传文件行，返回从此没有任何会话引用的文件 id；
+        内容只存一份，所以只有最后一个引用走了才能删磁盘上的文件。"""
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return []
+        marks = ", ".join("?" for _ in ids)
+        with self._lock:
+            rows = self.all(f"SELECT DISTINCT id FROM files WHERE session_id IN ({marks})", ids)
+            if not rows:
+                return []
+            candidates = [r["id"] for r in rows]
+            self.execute(f"DELETE FROM files WHERE session_id IN ({marks})", ids)
+            holds = ", ".join("?" for _ in candidates)
+            left = {r["id"] for r in self.all(f"SELECT DISTINCT id FROM files WHERE id IN ({holds})", candidates)}
+            return [file_id for file_id in candidates if file_id not in left]
+
     def get_task(self, task_id: str) -> dict | None:
         return self.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
 
@@ -1286,6 +1334,9 @@ class Database:
             self.execute("DELETE FROM model_delivery WHERE task_id IN "
                          f"(SELECT id FROM tasks WHERE session_id IN ({marks}))", ids)
             self.unlink_attachments(f"SELECT id FROM tasks WHERE session_id IN ({marks})", ids)
+            # 数据保留天数清理走与回收站彻底删除同一个挂钩（spec 0103）。
+            gone_files = self.delete_files_for_sessions(ids)
+            files.remove_files(self.path, gone_files)
             if ids:
                 self.execute(f"DELETE FROM system_prompt_snapshots WHERE session_id IN ({marks})", ids)
                 self.execute(f"DELETE FROM sessions WHERE id IN ({marks})", ids)
