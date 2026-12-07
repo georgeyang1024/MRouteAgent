@@ -186,6 +186,33 @@ def pasted_image_paths(text: str, wsl: bool = False, exists=os.path.isfile) -> l
     return []
 
 
+def pasted_file_paths(text: str, wsl: bool = False, exists=os.path.exists) -> list[str]:
+    """The local paths a paste names as a whole, or [] when it is not one.
+
+    A terminal drops a dragged file — image or not, folder included — as its
+    path; here every part only has to exist on this machine, whatever its
+    name, so the TUI can say the paths were taken in as file references
+    (spec 0103) while inserting them as plain text. The parsing mirrors
+    pasted_image_paths: same quoting, escaping, file:// and WSL handling,
+    without the image-extension rule."""
+    text = text.strip()
+    if not text or "\n" in text or len(text) > 4096:
+        return []
+    whole = local_path(text, wsl)
+    if exists(whole):
+        return [whole]
+    windows_style = bool(_WIN_DRIVE.match(_unquote(text)) or text.startswith("\\\\"))
+    try:
+        # A Windows path keeps its backslashes; a POSIX one may escape spaces with them.
+        parts = shlex.split(text, posix=not windows_style)
+    except ValueError:
+        return []
+    paths = [local_path(p, wsl) for p in parts]
+    if paths and all(exists(p) for p in paths):
+        return paths
+    return []
+
+
 # -- the [图片 #n] tokens of the draft ---------------------------------------------
 
 TOKEN_RE = re.compile(r"\[图片 #(\d+)\]")

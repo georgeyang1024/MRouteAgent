@@ -17,8 +17,9 @@ from PIL import Image  # noqa: E402
 from mrouteagent_tui import clipboard  # noqa: E402
 from mrouteagent_tui.client import Service  # noqa: E402
 from mrouteagent_tui.images import (ImageRefused, draft_message, fit_size, local_path,  # noqa: E402
-                                next_number, pasted_image_paths, placeholder, prepare_image,
-                                present_numbers, read_image_file, token_after, token_before)
+                                next_number, pasted_file_paths, pasted_image_paths, placeholder,
+                                prepare_image, present_numbers, read_image_file, token_after,
+                                token_before)
 from mrouteagent_tui.view import (SessionView, attachment_list, image_line, tool_title,  # noqa: E402
                               user_display)
 
@@ -143,6 +144,31 @@ def test_pasted_image_paths(tmp_path):
     seen = []
     exists = lambda p: seen.append(p) or True  # noqa: E731
     assert pasted_image_paths(r'"C:\Users\me\a b.png"', wsl=True, exists=exists) == ["/mnt/c/Users/me/a b.png"]
+
+
+def test_pasted_file_paths(tmp_path):
+    one, two = tmp_path / "notes.txt", tmp_path / "my shot.md"
+    one.write_text("x")
+    two.write_text("x")
+    folder = tmp_path / "a folder"
+    folder.mkdir()
+    assert pasted_file_paths(str(one)) == [str(one)]  # a dragged non-image file
+    assert pasted_file_paths(str(folder)) == [str(folder)]  # a folder counts too
+    assert pasted_file_paths(f"'{two}'") == [str(two)]  # quoted, as GNOME Terminal drops it
+    assert pasted_file_paths(str(two).replace(" ", "\\ ")) == [str(two)]  # escaped, as macOS does
+    assert pasted_file_paths(f"{one} '{folder}'") == [str(one), str(folder)]
+    assert pasted_file_paths(f"file://{str(two).replace(' ', '%20')}") == [str(two)]
+    # ordinary text, or a paste naming something missing, stays unrecognised
+    assert pasted_file_paths(f"look at {one}") == []
+    assert pasted_file_paths(str(tmp_path / "missing.txt")) == []
+    assert pasted_file_paths(f"{one} {tmp_path / 'missing.txt'}") == []
+    assert pasted_file_paths("hello world") == []
+    assert pasted_file_paths(f"{one}\n{one}") == []
+    assert pasted_file_paths("") == [] and pasted_file_paths("   ") == []
+    # a Windows path under WSL; existence checked on the mapped path
+    seen = []
+    exists = lambda p: seen.append(p) or True  # noqa: E731
+    assert pasted_file_paths(r'"C:\Users\me\a b.txt"', wsl=True, exists=exists) == ["/mnt/c/Users/me/a b.txt"]
 
 
 # -- the draft's tokens ----------------------------------------------------------------
