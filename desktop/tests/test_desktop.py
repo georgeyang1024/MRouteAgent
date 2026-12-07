@@ -447,3 +447,61 @@ def test_the_window_holds_no_part_of_the_service():
 
     assert not hasattr(desktop, "EmbeddedService")
     assert not any(name == "mrouteagent" or name.startswith("mrouteagent.") for name in sys.modules)
+
+
+# -- dropped file paths (spec 0103) -----------------------------------------------
+
+def test_dropped_paths_takes_the_full_paths_pywebview_added():
+    event = {"dataTransfer": {"files": [
+        {"name": "a.py", "pywebviewFullPath": "/home/x/a.py"},
+        {"name": "b.txt"},  # no path: not a file the engine could name
+        {"pywebviewFullPath": "C:\\r\\p.pdf"},
+        "not a file",
+    ]}}
+    assert desktop.dropped_paths(event) == ["/home/x/a.py", "C:\\r\\p.pdf"]
+
+
+def test_dropped_paths_of_odd_events_is_empty():
+    assert desktop.dropped_paths({}) == []
+    assert desktop.dropped_paths({"dataTransfer": {"files": []}}) == []
+    assert desktop.dropped_paths({"dataTransfer": {}}) == []
+    assert desktop.dropped_paths({"dataTransfer": {"files": "x"}}) == []
+
+
+def test_drop_event_js_hands_the_paths_over_as_a_page_event():
+    js = desktop.drop_event_js(["/a/b.py", "C:\\x\\y.pdf"])
+    assert "pywebviewDrop" in js
+    assert '["/a/b.py", "C:\\\\x\\\\y.pdf"]' in js
+
+
+def test_watch_drops_forwards_the_paths_once():
+    js = []
+    drop = _DropEvents()
+
+    class Window:
+        dom = type("dom", (), {"document": type("document", (), {"events": type("events", (), {"drop": drop})})})
+
+        def evaluate_js(self, script):
+            js.append(script)
+
+    window = Window()
+    desktop.watch_drops(window)
+    desktop.watch_drops(window)  # a second subscribe is a no-op: one event per drop
+    assert len(drop.handlers) == 1
+    drop.handlers[0]({"dataTransfer": {"files": [{"pywebviewFullPath": "/x/a.py"}]}})
+    assert len(js) == 1 and "pywebviewDrop" in js[0] and "/x/a.py" in js[0]
+    drop.handlers[0]({"dataTransfer": {"files": [{"name": "no path"}]}})
+    assert len(js) == 1  # nothing nameable: nothing forwarded
+    drop.handlers[0]({"dataTransfer": {"files": [{"pywebviewFullPath": "/x/b.py"}]}})
+    assert len(js) == 2  # a later drop forwards again
+
+
+class _DropEvents:
+    """Just the `drop` event of pywebview's DOM document, as `+=` sees it."""
+
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self

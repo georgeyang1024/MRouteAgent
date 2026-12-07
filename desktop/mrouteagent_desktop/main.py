@@ -291,6 +291,50 @@ def login_script(token: str) -> str:
 DESKTOP_MARK = "document.documentElement.setAttribute('data-desktop', '');"
 
 
+def dropped_paths(event: dict) -> list[str]:
+    """The full local paths of the files in a pywebview DOM drop event, in drop
+    order. The page cannot see these — the browser's File has no path — pywebview
+    adds them on the Python side (spec 0103)."""
+    try:
+        items = event["dataTransfer"]["files"]
+    except (KeyError, TypeError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [str(f["pywebviewFullPath"]) for f in items
+            if isinstance(f, dict) and f.get("pywebviewFullPath")]
+
+
+def drop_event_js(paths: list[str]) -> str:
+    """JavaScript that hands the dropped paths to the page: a `pywebviewDrop`
+    CustomEvent whose detail carries them (JSON keeps any quoting safe)."""
+    return ("window.dispatchEvent(new CustomEvent('pywebviewDrop', "
+            "{ detail: { paths: " + json.dumps(paths) + " } }))")
+
+
+def watch_drops(window) -> None:
+    """Forward dropped files' full paths to the panel once (spec 0103): the panel
+    references the originals instead of uploading them. A page without the bridge
+    (a browser tab) never hears the event and uploads instead."""
+    if getattr(window, "_drops_watched", False):
+        return
+    window._drops_watched = True
+
+    def on_drop(event, *_):  # a stray second argument is how some backends call it
+        paths = dropped_paths(event)
+        if not paths:
+            return
+        try:
+            window.evaluate_js(drop_event_js(paths))
+        except Exception:  # noqa: BLE001 - the window may be closing; the page falls back to uploading
+            pass
+
+    try:
+        window.dom.document.events.drop += on_drop
+    except Exception:  # noqa: BLE001 - an engine without DOM events: the page uploads, as in a browser
+        pass
+
+
 def page_script(token: str) -> str:
     """What runs in the page after every load: the desktop mark, and the sign-in when there is a token."""
     return DESKTOP_MARK + (login_script(token) if token else "")
@@ -611,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
 def open_panel(window, base_url: str, given_token: str | None, navigate: bool) -> None:
     """在窗口里打开面板：取令牌（服务要已经在应答，才能校验），挂上每次加载
     都执行的脚本（桌面标记和自动登录），navigate 时再跳到面板。"""
+    watch_drops(window)  # 拖入文件的原路径从这里转给页面（spec 0103），与令牌无关
     token = sign_in_token(base_url, given_token)
     # 只在面板的页面上执行：窗口自己的“正在启动”页晚一步加载完时，不往它那里写令牌
     script = f"if (location.href.indexOf({json.dumps(base_url + '/')}) === 0) {{ {page_script(token)} }}"

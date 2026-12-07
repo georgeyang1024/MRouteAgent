@@ -5,7 +5,7 @@ import { t } from '../i18n'
 import { FINAL, fmtContext, fmtDuration, fmtTime, midEllipsis, promptSectionsText, turnText } from '../util'
 import { buildRows, findCall } from '../turnRows'
 import { followTrace, singleFlight } from '../traceStream'
-import { MAX_IMAGES, classifyFile, packDraft, routeFile, shrinkImage, taskImages, unpackDraft } from '../images'
+import { MAX_IMAGES, classifyFile, classifyPath, packDraft, routeFile, shrinkImage, taskImages, unpackDraft } from '../images'
 import { MAX_FILE_REFS, insertFileRef, parseFileRefs, refLabel, removeFileRef } from '../fileRefs'
 import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceClock, insecureOriginGuide, insertAt, micUnavailable } from '../voice'
 import ChatTurn from '../components/ChatTurn.vue'
@@ -1361,7 +1361,66 @@ function onDrop(e) {
       if (entry?.isDirectory) dirs.push(String(entry.name || ''))
     }
   } catch {} // entries unreadable here: fall back to dataTransfer.files alone
-  addFiles([...e.dataTransfer.files], dirs)
+  const files = [...e.dataTransfer.files]
+  // The desktop window hands over full local paths a moment later (spec 0103):
+  // wait for them and reference the originals; a browser tab has none and uploads.
+  if (document.documentElement.hasAttribute('data-desktop')) awaitDesktopDrop(files, dirs)
+  else addFiles(files, dirs)
+}
+
+// -- desktop drop paths (spec 0103) ---------------------------------------------------
+// The desktop window re-dispatches a drop as `pywebviewDrop` with the files' full
+// local paths. While the round trip runs (fast, but not the same tick) the drop waits;
+// if no paths come — an older window program, or an engine without the bridge — the
+// drop falls back to the browser's own behaviour: upload like a browser tab does.
+let desktopDrop = null
+const DESKTOP_DROP_WAIT = 500 // ms: the Python round trip is local; generous without feeling laggy
+
+function awaitDesktopDrop(files, dirs) {
+  if (desktopDrop) clearTimeout(desktopDrop.timer) // a new drop supersedes the one still waiting
+  desktopDrop = { files, dirs }
+  desktopDrop.timer = setTimeout(finishDesktopDrop, DESKTOP_DROP_WAIT)
+}
+
+function onDesktopPaths(e) {
+  if (!desktopDrop) return
+  const paths = [...(e.detail?.paths || [])].map((p) => String(p || '')).filter(Boolean)
+  finishDesktopDrop(paths)
+}
+
+function finishDesktopDrop(paths) {
+  const wait = desktopDrop
+  if (!wait) return
+  clearTimeout(wait.timer)
+  desktopDrop = null
+  if (!paths || !paths.length) { addFiles(wait.files, wait.dirs); return }
+  addRefPaths(paths, wait.files)
+}
+
+/** References for the paths the desktop window handed over: the originals, never
+ *  uploaded. An image goes on as an attachment only when the switch is on — then
+ *  the matching File of the drop is shrunk and uploaded as in a browser tab; with
+ *  the switch off it becomes a reference too, like any other file. */
+function addRefPaths(paths, files) {
+  if (!session.value) return
+  const notes = []
+  let asFile = false
+  for (const path of paths) {
+    const kind = classifyPath(path)
+    if (kind === 'heic') notes.push(t('chat.imageHeic'))
+    else if (kind === 'svg') notes.push(t('chat.imageSvg'))
+    else if (kind === 'image' && visionOn.value) {
+      const file = files.find((f) => f && f.name === path.split(/[\\/]/).pop())
+      if (file) startImage(file) // the picture as pixels: an upload, a path tells the model nothing it can look at
+      else draft.value = withRef(draft.value, path) // no matching file: the path still tells the model where it is
+    } else if (parseFileRefs(draft.value).length >= MAX_FILE_REFS) notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
+    else {
+      draft.value = withRef(draft.value, path)
+      if (kind === 'image') asFile = true // the switch is off: say the image went in as a path
+    }
+  }
+  if (asFile) notes.push(t('chat.imageAsFile'))
+  composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
 }
 // A file dropped beside the composer must not make the page (or the desktop
 // window) navigate to it.
@@ -1839,6 +1898,7 @@ onMounted(() => {
   window.addEventListener('resize', fitPinnedText) // a refit keeps head and tail visible
   window.addEventListener('dragover', guardFileDrop)
   window.addEventListener('drop', guardFileDrop)
+  window.addEventListener('pywebviewDrop', onDesktopPaths)
   document.addEventListener('keyup', onDocKeyUp)
   window.addEventListener('blur', onWindowBlur)
   loadList()
@@ -1860,6 +1920,7 @@ onUnmounted(() => {
   window.removeEventListener('resize', fitPinnedText)
   window.removeEventListener('dragover', guardFileDrop)
   window.removeEventListener('drop', guardFileDrop)
+  window.removeEventListener('pywebviewDrop', onDesktopPaths)
   document.removeEventListener('keyup', onDocKeyUp)
   window.removeEventListener('blur', onWindowBlur)
   spaceHold.cancel()

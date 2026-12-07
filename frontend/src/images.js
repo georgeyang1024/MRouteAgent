@@ -53,6 +53,16 @@ export function classifyFile(file) {
   return 'other'
 }
 
+/** The same classes for a path instead of a File: the desktop window hands
+ *  over full local paths (spec 0103), and there only the extension can tell. */
+export function classifyPath(path) {
+  const name = String(path ?? '')
+  if (HEIC.test(name)) return 'heic'
+  if (SVG.test(name)) return 'svg'
+  if (RASTER.test(name)) return 'image'
+  return 'other'
+}
+
 /** Where one adopted file goes, given whether the image switch is on (spec 0103):
  *  'image' (an /attachments upload), 'file' (a file reference), 'refused' (HEIC/SVG,
  *  unsupported in either position), or 'dir' (a folder, noted once per drop). With
