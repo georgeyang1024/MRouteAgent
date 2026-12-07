@@ -37,9 +37,13 @@ const SVG = /\.(svg|svgz)$/i
 const RASTER = /\.(png|jpe?g|jfif|pjpeg|pjp|gif|webp|bmp|dib|ico|avif|apng|tiff?)$/i
 
 /** What the composer does with a pasted, dropped or picked file:
- *  'image' (shrink and upload), 'heic' or 'svg' (refused, not supported),
- *  'other' (not an image at all). */
+ *  'dir' (a folder — not supported in the panel, spec 0103), 'image' (shrink and
+ *  upload), 'heic' or 'svg' (refused, not supported), 'other' (not an image at all —
+ *  it becomes a file reference uploaded to POST /api/files). */
 export function classifyFile(file) {
+  // A dropped folder arrives as a directory entry (webkitGetAsEntry), which has no
+  // type; the browser tab has no path for it, so it is refused up front.
+  if (file?.isDirectory === true) return 'dir'
   const type = String(file?.type || '').toLowerCase()
   const name = String(file?.name || '')
   if (/^image\/hei[cf]/.test(type) || HEIC.test(name)) return 'heic'

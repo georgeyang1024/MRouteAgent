@@ -761,6 +761,13 @@ button.thumb:hover { filter: brightness(0.94); }
 .attach-err { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 20px; height: 20px; border-radius: 50%; background: var(--err); color: #fff; font-weight: 700; font-size: 13px; line-height: 20px; text-align: center; pointer-events: none; }
 .attach-x { position: absolute; top: -7px; right: -7px; width: 20px; height: 20px; padding: 0; border-radius: 50%; font-size: 13px; line-height: 1; background: var(--panel); color: var(--text); border: 1px solid var(--border); }
 .attach-x:hover { color: var(--err); border-color: var(--err); filter: none; }
+/* 文件引用（spec 0103）：由草稿文本里的 [文件 路径] 记号解析出的 chip，删 chip 即删记号 */
+.ref-strip { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; }
+.ref-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 280px; padding: 1px 3px 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--idle-bg); font-size: 12.5px; line-height: 1.7; }
+.ref-ico { flex: none; }
+.ref-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-x { flex: none; width: 18px; height: 18px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer; }
+.ref-x:hover { color: var(--err); }
 .vision-badge { margin-left: 6px; font-size: 13px; font-family: system-ui, 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; }
 .images-tag { margin-left: 6px; }
 /* 语音输入（ADR 0060）：录音和识别时盖在输入框上的语音框 */

@@ -6,6 +6,7 @@ import { FINAL, fmtContext, fmtDuration, fmtTime, midEllipsis, promptSectionsTex
 import { buildRows, findCall } from '../turnRows'
 import { followTrace, singleFlight } from '../traceStream'
 import { MAX_IMAGES, classifyFile, packDraft, shrinkImage, taskImages, unpackDraft } from '../images'
+import { MAX_FILE_REFS, insertFileRef, parseFileRefs, refLabel, removeFileRef } from '../fileRefs'
 import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceClock, insecureOriginGuide, insertAt, micUnavailable } from '../voice'
 import ChatTurn from '../components/ChatTurn.vue'
 import CopyMenu from '../components/CopyMenu.vue'
@@ -1217,22 +1218,35 @@ async function startImage(file) {
   }
 }
 
-// Images pasted, dropped or picked. Refused while the session's image switch
-// is off: the note offers to turn it on, and then adds them.
-function addFiles(files) {
-  if (!session.value || !files.length) return
-  if (!visionOn.value && files.some((f) => classifyFile(f) === 'image')) {
-    pendingAdd = [...files]
-    composerNote.value = { text: t('chat.imageOff'), enable: true }
+// Pasted, dropped or picked items. Images go through the image branch (refused
+// while the session's image switch is off: the note offers to turn it on, and then
+// adds them); every other file becomes a file reference uploaded right away
+// (spec 0103); folders get a clear "not supported" note instead of failing silently.
+function addFiles(files, dirs = []) {
+  if (!session.value) return
+  const notes = []
+  // A folder cannot become a reference in the browser tab: no local path for it ever
+  // reaches the page and POST /api/files takes single files (spec 0103).
+  let dirCount = dirs.length
+  for (const f of files) if (classifyFile(f) === 'dir') dirCount++
+  if (dirCount > 0) notes.push(t('chat.folderDrop'))
+  if (!files.length) {
+    composerNote.value = notes.length ? { text: notes.join(' ') } : null
     return
   }
-  const notes = []
+  if (!visionOn.value && files.some((f) => classifyFile(f) === 'image')) {
+    pendingAdd = [...files]
+    const off = t('chat.imageOff')
+    composerNote.value = notes.length ? { text: notes.join(' ') + ' ' + off, enable: true } : { text: off, enable: true }
+    return
+  }
   let room = MAX_IMAGES - attached.value.length
   for (const file of files) {
     const kind = classifyFile(file)
     if (kind === 'heic') notes.push(t('chat.imageHeic'))
     else if (kind === 'svg') notes.push(t('chat.imageSvg'))
-    else if (kind !== 'image') notes.push(t('chat.imageNotImage', { name: file.name || '' }))
+    else if (kind === 'dir') {} // folders were noted above, once for the whole drop
+    else if (kind !== 'image' && !startFileRef(file)) notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
     else if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
     else {
       room--
@@ -1240,6 +1254,52 @@ function addFiles(files) {
     }
   }
   composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
+}
+
+// -- file references (spec 0103) -------------------------------------------------------
+// The upload of a dropped or pasted non-image file starts at once; when it succeeds,
+// its `[文件 path]` token joins the draft text — the chips above the editor are parsed
+// from that text, so drafts and restore keep them with no new stored form. An upload
+// still running holds one slot of the cap meanwhile.
+const fileRefs = computed(() => parseFileRefs(draft.value)) // what the chip strip shows
+let refUploads = 0 // uploads in flight; they count against the cap while they run
+
+function startFileRef(file) {
+  if (parseFileRefs(draft.value).length + refUploads >= MAX_FILE_REFS) return false
+  const sid = props.id || ''
+  refUploads++
+  uploadFileRef(file, sid).finally(() => { refUploads-- })
+  return true
+}
+
+/** The draft text with one more reference at the end — unless it already carries that
+ *  path: content-addressed storage makes the same file twice one reference. */
+function withRef(text, path) {
+  const s = String(text || '')
+  if (parseFileRefs(s).some((r) => r.path === path)) return s
+  return insertFileRef(s, path)
+}
+
+async function uploadFileRef(file, sid) {
+  try {
+    // The endpoint takes the session as a query parameter too (ticket 01), so the
+    // shared multipart uploader works unchanged; it resolves to { id, path, name, bytes }.
+    const r = await uploadFile('/api/files?session_id=' + encodeURIComponent(sid), file, String(file?.name || ''))
+    if (!r?.path) throw new Error('upload failed')
+    if (props.id === sid) draft.value = withRef(draft.value, r.path) // still on that session
+    else {
+      // the session was left while the upload ran: the reference joins its stored draft
+      const d = savedDraft(sid)
+      if (parseFileRefs(d.text).length < MAX_FILE_REFS) saveDraft(sid, withRef(d.text, r.path))
+    }
+  } catch (e) {
+    // 413 is the endpoint's own size limit; anything else carries the server's detail.
+    composerNote.value = { text: e.status === 413 ? t('chat.fileTooBig') : String(e.message || e) }
+  }
+}
+
+function removeRefChip(i) {
+  draft.value = removeFileRef(draft.value, i) // the watch on `draft` saves the new text
 }
 
 // "Add images" in the + menu opens the file chooser — or, with images off, the note.
@@ -1295,7 +1355,18 @@ function onDrop(e) {
   e.preventDefault()
   dragDepth = 0
   dropping.value = false
-  addFiles([...e.dataTransfer.files])
+  // A folder arrives as a directory entry rather than a File (spec 0103): note which
+  // items are folders so addFiles can refuse them. Without entries to inspect the drop
+  // degrades gracefully to the plain file list, as before.
+  const dirs = []
+  try {
+    for (const item of [...(e.dataTransfer.items || [])]) {
+      if (item.kind !== 'file') continue
+      const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null
+      if (entry?.isDirectory) dirs.push(String(entry.name || ''))
+    }
+  } catch {} // entries unreadable here: fall back to dataTransfer.files alone
+  addFiles([...e.dataTransfer.files], dirs)
 }
 // A file dropped beside the composer must not make the page (or the desktop
 // window) navigate to it.
@@ -2416,6 +2487,14 @@ async function confirmPurge() {
               <span v-if="a.status === 'error'" class="attach-err">!</span>
               <button type="button" class="attach-x" :title="t('chat.imageRemove')" @click="removeImage(a)">×</button>
             </div>
+          </div>
+          <!-- File references (spec 0103): parsed from the [文件 path] tokens in the draft text -->
+          <div v-if="fileRefs.length" class="ref-strip">
+            <span v-for="(r, i) in fileRefs" :key="'ref' + i" class="ref-chip" :title="r.path">
+              <span class="ref-ico">📄</span>
+              <span class="ref-name">{{ refLabel(r.path) }}</span>
+              <button type="button" class="ref-x" :title="t('chat.imageRemove')" @click="removeRefChip(i)">×</button>
+            </span>
           </div>
           <div class="editor-wrap">
             <textarea ref="editor" v-model="draft" rows="3" :placeholder="editorPlaceholder" :readonly="!!voice.phase" @keydown="onKey" @keyup="onEditorKeyUp" @paste="onPaste"></textarea>
