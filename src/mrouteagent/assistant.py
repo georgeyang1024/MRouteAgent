@@ -606,25 +606,29 @@ class AssistantManager:
         a held turn and gets its receipt; one within the debounce window of a
         held turn joins it. Anything else waits in the pending queue without a
         receipt - an event always does - and is dropped when the queue of its
-        kind is full and it has the lowest priority."""
+        kind is full and it has the lowest priority. Every reply also carries
+        `in_window`, judged once at arrival, even for a duplicate (ADR 0111)."""
         if not enabled(self.db):
             raise AssistantError(404, "sentinel is off: switch it on in the sentinel settings")
         item = webhook_input(kind, body)
+        in_window = window(self.db)
         seen = self._seen[kind]
         if item["message_id"] and item["message_id"] in seen:
             receipt = seen[item["message_id"]]
             return {"duplicate": True, "task_id": receipt,
-                    "waiting": bool(receipt) and self.tasks.is_waiting(receipt)}
+                    "waiting": bool(receipt) and self.tasks.is_waiting(receipt),
+                    "in_window": in_window}
         self._last_trigger = time.monotonic()
-        if kind == INSTRUCTION and window(self.db):
+        if kind == INSTRUCTION and in_window:
             receipt = self._join_held(item) or (self._hold(item) if self._idle() else None)
             if receipt:
                 self._remember(kind, item["message_id"], receipt)
-                return {"task_id": receipt, "waiting": self.tasks.is_waiting(receipt)}
+                return {"task_id": receipt, "waiting": self.tasks.is_waiting(receipt),
+                        "in_window": in_window}
         if not self._enqueue_input(kind, item):
-            return {"dropped": True}
+            return {"dropped": True, "in_window": in_window}
         self._remember(kind, item["message_id"], None)
-        return {"pending": True}
+        return {"pending": True, "in_window": in_window}
 
     def receive_panel_message(self, text: str) -> dict:
         """A page message waits in the pending queue while a turn runs."""

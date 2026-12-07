@@ -296,18 +296,20 @@ def test_webhook_payload_validation(client):
     # an event is kept short: all the waiting ones go to the model as one turn
     assert post_event(client, "hi", extra={"log": "x" * 3000}).status_code == 400
     assert hook_event(client, "hi", extra={"log": "x" * 3000}).status_code == 200
-    assert post_event(client, "e" * 5000).json() == {"pending": True}
+    assert post_event(client, "e" * 5000).json() == {"pending": True, "in_window": True}
     assert [len(e["text"]) for e in client.state.assistant.queue if e["kind"] == "event"][-1] == 2000
 
 
 def test_webhook_instructions_debounce_into_one_turn(client):
     switch_on(client, assistant_debounce_s=2)
     one = hook_event(client, "build failed", message_id="e1", source_name="CI").json()
-    assert set(one) == {"task_id", "waiting"} and one["waiting"] is True
+    assert set(one) == {"task_id", "waiting", "in_window"} and one["waiting"] is True
+    assert one["in_window"] is True
     two = hook_event(client, "tests red", message_id="e2").json()
     assert two["task_id"] == one["task_id"]
     dup = hook_event(client, "build failed", message_id="e1").json()
     assert dup["duplicate"] is True and dup["task_id"] == one["task_id"]
+    assert dup["in_window"] is True
     assert client.get(f"/api/tasks/{one['task_id']}").json()["status"] == "queued"  # held, not started
     three = hook_event(client, "deploy now", priority=5).json()
     assert three["task_id"] == one["task_id"]
@@ -321,17 +323,35 @@ def test_webhook_instructions_debounce_into_one_turn(client):
     assert task["instruction"].index("deploy now") < task["instruction"].index("build failed") < task["instruction"].index("tests red")
 
 
+def test_webhook_replies_report_the_window_at_arrival(client, monkeypatch):
+    """ADR 0111: every reply carries the judgment made when the request arrived,
+    including a duplicate whose first request arrived in a different window."""
+    switch_on(client, assistant_debounce_s=0)
+    receipt = hook_event(client, "fix it", message_id="w1").json()
+    assert set(receipt) == {"task_id", "waiting", "in_window"} and receipt["in_window"] is True
+    assert post_event(client, "build failed").json() == {"pending": True, "in_window": True}
+    monkeypatch.setattr(assistant, "window", lambda db, now=None: False)
+    dup = hook_event(client, "fix it", message_id="w1").json()
+    assert dup["duplicate"] is True and dup["task_id"] == receipt["task_id"]
+    assert dup["in_window"] is False
+    assert hook_event(client, "outside", message_id="w2").json() == {"pending": True, "in_window": False}
+    assert post_event(client, "outside event", message_id="w3").json() == {"pending": True, "in_window": False}
+    monkeypatch.undo()
+    again = hook_event(client, "fix it", message_id="w1").json()
+    assert again["duplicate"] is True and again["in_window"] is True
+
+
 def test_out_of_window_input_queues_and_drains_one_turn_at_a_time(client, monkeypatch):
     """Outside the window everything waits (ADR 0073); when it opens, the queue
     lets one turn out at a time (ADR 0104): the page message first, then the
     instruction and the events, the earlier first among equal priorities."""
     switch_on(client, assistant_debounce_s=0)
     monkeypatch.setattr(assistant, "window", lambda db, now=None: False)
-    assert hook_event(client, "night build failed", message_id="e1", source_name="CI").json() == {"pending": True}
+    assert hook_event(client, "night build failed", message_id="e1", source_name="CI").json() == {"pending": True, "in_window": False}
     dup = hook_event(client, "night build failed", message_id="e1").json()
-    assert dup["duplicate"] is True and dup["task_id"] is None
+    assert dup["duplicate"] is True and dup["task_id"] is None and dup["in_window"] is False
     # the two addresses keep their own message ids
-    assert post_event(client, "disk 91%", message_id="e1", source_name="监控").json() == {"pending": True}
+    assert post_event(client, "disk 91%", message_id="e1", source_name="监控").json() == {"pending": True, "in_window": False}
     assert client.post("/api/assistant/message", json={"text": "帮我看看"}).json() == {"queued": True}
     assert len(client.state.assistant.queue) == 3
     monkeypatch.undo()
@@ -358,16 +378,16 @@ def test_a_full_queue_drops_the_lowest_priority_and_alerts_once_then_sums_up(cli
     with_alerts(client, assistant_instruction_max=2, assistant_event_max=1, assistant_debounce_s=0)
     monkeypatch.setattr(assistant, "window", lambda db, now=None: False)
     queued = lambda kind: [(e["text"], e["priority"]) for e in client.state.assistant.queue if e["kind"] == kind]
-    assert hook_event(client, "a", priority=1).json() == {"pending": True}
-    assert hook_event(client, "b", priority=0).json() == {"pending": True}
-    assert hook_event(client, "c", priority=5).json() == {"pending": True}  # b, the lowest, goes
+    assert hook_event(client, "a", priority=1).json() == {"pending": True, "in_window": False}
+    assert hook_event(client, "b", priority=0).json() == {"pending": True, "in_window": False}
+    assert hook_event(client, "c", priority=5).json() == {"pending": True, "in_window": False}  # b, the lowest, goes
     assert queued("instruction") == [("a", 1), ("c", 5)]
     assert len(notices(client)) == 1 and "队列已满" in notices(client)[0] and "优先级 0 的值守指令：b" in notices(client)[0]
-    assert hook_event(client, "d", priority=0, message_id="m-d").json() == {"dropped": True}  # the newcomer is the lowest
-    assert hook_event(client, "d", priority=9, message_id="m-d").json() == {"pending": True}  # a dropped one is not remembered
+    assert hook_event(client, "d", priority=0, message_id="m-d").json() == {"dropped": True, "in_window": False}  # the newcomer is the lowest
+    assert hook_event(client, "d", priority=9, message_id="m-d").json() == {"pending": True, "in_window": False}  # a dropped one is not remembered
     assert queued("instruction") == [("c", 5), ("d", 9)]  # a went: of the lowest, the earliest
-    assert post_event(client, "x").json() == {"pending": True}
-    assert post_event(client, "y").json() == {"pending": True}  # equal priorities: the earlier one goes
+    assert post_event(client, "x").json() == {"pending": True, "in_window": False}
+    assert post_event(client, "y").json() == {"pending": True, "in_window": False}  # equal priorities: the earlier one goes
     assert queued("event") == [("y", 0)]
     for i in range(3):
         assert client.post("/api/assistant/message", json={"text": f"msg {i}"}).json() == {"queued": True}
@@ -426,8 +446,8 @@ def test_an_event_waits_its_debounce_and_holds_off_instructions(client):
     idle, so an instruction queues behind it by priority instead of starting a
     held turn (ADR 0104)."""
     switch_on(client, assistant_debounce_s=60)
-    assert post_event(client, "build red").json() == {"pending": True}
-    assert hook_event(client, "fix it").json() == {"pending": True}
+    assert post_event(client, "build red").json() == {"pending": True, "in_window": True}
+    assert hook_event(client, "fix it").json() == {"pending": True, "in_window": True}
     client.portal.call(client.state.assistant.tick)
     assert client.state.assistant._busy() is False  # nothing ripe yet: no turn
     assert [e["kind"] for e in client.state.assistant.queue] == ["event", "instruction"]
@@ -853,7 +873,7 @@ def test_no_inspection_content_at_all_still_takes_events(client):
 
     r = client.post("/api/assistants/events", headers=client.hook,
                     json={"text": "张三 的私聊超过 30 分钟未回复", "source_name": "钉钉未回复", "priority": 5})
-    assert r.status_code == 200 and r.json() == {"pending": True}
+    assert r.status_code == 200 and r.json() == {"pending": True, "in_window": True}
     assert [e["kind"] for e in manager.queue_items()] == ["event"]
     client.portal.call(manager.tick)  # the queue lets the batch of events out as one turn
     assert manager.queue_items() == []

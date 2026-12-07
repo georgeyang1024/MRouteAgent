@@ -120,7 +120,7 @@ class McpSwitch:
         await self.app(scope, receive, send)
 
 
-def create_app(state: State | None = None, host: str = "127.0.0.1"):
+def create_app(state: State | None = None, host: str = "127.0.0.1", allowed_origins=()):
     state = state or State()
 
     async def index(request):
@@ -132,7 +132,7 @@ def create_app(state: State | None = None, host: str = "127.0.0.1"):
             return FileResponse(page, headers={"Cache-Control": "no-cache"})
         return HTMLResponse(NO_PANEL)
 
-    routes = [Mount("/api", app=build_api(state)), Route("/", index)]
+    routes = [Mount("/api", app=build_api(state, allowed_origins)), Route("/", index)]
     if (STATIC / "assets").is_dir():
         routes.append(Mount("/assets", app=StaticFiles(directory=STATIC / "assets")))
 

@@ -21,6 +21,13 @@ def serve_host(arg: str | None) -> str:
     return (arg or os.environ.get("MROUTEAGENT_HOST") or HOST).strip()
 
 
+def serve_allowed_origins() -> tuple[str, ...]:
+    """Browser origins explicitly trusted through a reverse proxy: the exact
+    pages named in MROUTEAGENT_ALLOWED_ORIGINS, none by default (ADR 0044)."""
+    from .api import parse_allowed_origins
+    return parse_allowed_origins(os.environ.get("MROUTEAGENT_ALLOWED_ORIGINS"))
+
+
 def print_seed(seeded: dict) -> None:
     """What the home copy took: nothing at all when it ran before or when the
     home had nothing, one block for the two parts it filled in."""
@@ -152,6 +159,7 @@ def main(argv: list[str] | None = None) -> None:
 
     data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
     host = serve_host(args.host)
+    origins = serve_allowed_origins()
     shown = "<this machine's IP>" if host in ANY_ADDRESS else host
     print(f"{SERVER_NAME} {__version__}")
     print(f"  panel: http://{shown}:{args.port}/")
@@ -160,6 +168,8 @@ def main(argv: list[str] | None = None) -> None:
     if host not in LOOPBACK:
         print(f"  listening on {host}: whoever can reach it can read every session; writes and MCP "
               "still need an access token. Open the panel by IP address, not by host name.", flush=True)
+    if origins:
+        print(f"  pages additionally allowed to use the API: {', '.join(origins)}", flush=True)
     state = State(data_dir / "data.db")
     if state.db.new_default_token:
         # 写进令牌文件，桌面窗口和 TUI 接着就能自动登录；输出不是终端时原文不进日志（ADR 0065）
@@ -184,8 +194,9 @@ def main(argv: list[str] | None = None) -> None:
     if state.asr.start_download():
         print(f"  downloading the speech model for voice input into {state.asr.dir} in the background …",
               flush=True)
-    app = create_app(state, host=host)
-    uvicorn.run(app, host=host, port=args.port, log_level="warning")
+    app = create_app(state, host=host, allowed_origins=origins)
+    # Open SSE streams have no natural end; do not let them block shutdown forever.
+    uvicorn.run(app, host=host, port=args.port, log_level="warning", timeout_graceful_shutdown=5)
 
 
 def run_asr(action: str, data_dir: Path | None) -> int:
