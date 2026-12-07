@@ -23,6 +23,9 @@ class ToolContext:
     # The service's Database, for the tools that keep records of their own (a
     # generation job, ADR 0091); a context built without one has None.
     db: Any = None
+    # Deferred downstream MCP tool state for this turn (populated by Agent.toolset
+    # when downstream MCP tools exceed mcp_defer_threshold).
+    mcp_deferred: dict[str, Any] | None = None
 
 
 @dataclass

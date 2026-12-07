@@ -764,11 +764,12 @@ async def test_manual_compaction_replaces_the_history_by_a_summary(db, tmp_path)
     messages = json.loads(db.get_session(sid)["messages"])
     assert [m["role"] for m in messages] == ["user", "assistant"]
     assert "<progress_summary>\nStill 42.\n</progress_summary>" in messages[0]["content"]
-    # the summary call saw the whole history; the instruction rides along
+    # the summary call preserved the live prefix for prompt-cache reuse, with the focus instruction appended
     req = fake.requests[-1]
-    assert [m["role"] for m in req["messages"]] == ["system", "user"]
-    assert "<work_log>" in req["messages"][1]["content"]
-    assert "keep the number" in req["messages"][1]["content"]
+    assert req["messages"][0]["role"] == "system"
+    assert req["messages"][-1]["role"] == "user"
+    assert "What does the command print?" in req["messages"][1]["content"]
+    assert "keep the number" in req["messages"][-1]["content"]
     await tm.stop()
 
 

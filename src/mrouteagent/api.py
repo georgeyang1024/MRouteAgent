@@ -130,6 +130,7 @@ class ModelIn(BaseModel):
     effort_param: str = ""  # thinking-strength request field; empty means not sent
     effort_value: str = ""
     vision: bool = False  # takes images, ticked by hand (ADR 0053)
+    cache_strategy: str = "auto"  # prompt cache protocol: auto | openai_key | anthropic | off
     enabled: bool = True
     # yuan per million tokens for the estimated bill (ADR 0105); input and
     # output both empty: not billed; cache empty: cached input at the input price
@@ -209,6 +210,10 @@ class SettingsIn(BaseModel):
     auto_failover_models: int | None = None  # max distinct models tried in one automatic turn
     # The chat default of the compaction threshold, a fraction of the context window (ADR 0059).
     compaction_threshold_chat: float | None = None
+    soft_trim_threshold: float | None = None  # 0 disables observation masking; else 0.2–0.9
+    compaction_cache_reuse: bool | None = None
+    summary_model_id: int | None = None  # 0 = follow current/task model
+    mcp_defer_threshold: int | None = None  # 0 disables deferred MCP tool schema loading
     retention_days: float | None = None
     # How long a hard-deleted session's archive is kept (ADR 0067).
     archive_retention_days: float | None = None
@@ -1537,6 +1542,7 @@ def build_api(state: Any) -> FastAPI:
             "max_output_tokens": m["max_output_tokens"], "concurrency": m["concurrency"],
             "effort_param": m["effort_param"], "effort_value": m["effort_value"],
             "vision": bool(m.get("vision")),
+            "cache_strategy": m.get("cache_strategy") or "auto",
             "enabled": bool(m["enabled"]),
             "provider_enabled": bool(m["provider_enabled"]),
             "cooldown_until": m["cooldown_until"] if m["cooldown_until"] > now else 0,
@@ -1567,6 +1573,10 @@ def build_api(state: Any) -> FastAPI:
             raise HTTPException(400, f"effort_value must be one of {', '.join(EFFORT_PARAMS[param])}")
         if not param:
             body.effort_param, body.effort_value = "", ""
+        strategy = (body.cache_strategy or "auto").strip().lower()
+        if strategy not in llm.CACHE_STRATEGIES:
+            raise HTTPException(400, f"cache_strategy must be one of {', '.join(llm.CACHE_STRATEGIES)}")
+        body.cache_strategy = strategy
         try:
             body.price_input, body.price_output, body.price_cache = prices.check(body.model_dump())
         except ValueError as e:
@@ -1585,12 +1595,12 @@ def build_api(state: Any) -> FastAPI:
         _check_model(body)
         cur = db.execute(
             "INSERT INTO models(provider_id, model, label, tier, context_window, max_output_tokens, "
-            "concurrency, effort_param, effort_value, vision, enabled, price_input, price_output, price_cache) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "concurrency, effort_param, effort_value, vision, cache_strategy, enabled, price_input, price_output, price_cache) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (body.provider_id, body.model.strip(), body.label.strip()[:40], body.tier, body.context_window,
              body.max_output_tokens or None, body.concurrency,
-             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), int(body.enabled),
-             body.price_input, body.price_output, body.price_cache),
+             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), body.cache_strategy,
+             int(body.enabled), body.price_input, body.price_output, body.price_cache),
         )
         prices.sync(db, cur.lastrowid)  # the price of today, for the bill (ADR 0105)
         return {"id": cur.lastrowid}
@@ -1617,12 +1627,12 @@ def build_api(state: Any) -> FastAPI:
                 setattr(body, key, was)
         db.execute(
             "UPDATE models SET provider_id = ?, model = ?, label = ?, tier = ?, context_window = ?, "
-            "max_output_tokens = ?, concurrency = ?, effort_param = ?, effort_value = ?, vision = ?, enabled = ?, "
-            "price_input = ?, price_output = ?, price_cache = ? WHERE id = ?",
+            "max_output_tokens = ?, concurrency = ?, effort_param = ?, effort_value = ?, vision = ?, "
+            "cache_strategy = ?, enabled = ?, price_input = ?, price_output = ?, price_cache = ? WHERE id = ?",
             (body.provider_id, body.model.strip(), body.label.strip()[:40], body.tier, body.context_window,
              body.max_output_tokens or None, body.concurrency,
-             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), int(body.enabled),
-             body.price_input, body.price_output, body.price_cache, mid),
+             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), body.cache_strategy,
+             int(body.enabled), body.price_input, body.price_output, body.price_cache, mid),
         )
         prices.sync(db, mid)  # a changed price (or name) counts from today (ADR 0105)
         # A raised concurrency limit must wake calls waiting for a slot.
@@ -1767,6 +1777,23 @@ def build_api(state: Any) -> FastAPI:
         if "compaction_threshold_chat" in data:
             _check_threshold("compaction_threshold_chat", data["compaction_threshold_chat"])
             db.set_setting("compaction_threshold_chat", float(data["compaction_threshold_chat"]))
+        if "soft_trim_threshold" in data:
+            val = float(data["soft_trim_threshold"])
+            if val != 0 and not (COMPACTION_THRESHOLD_MIN <= val <= 0.9):
+                raise HTTPException(400, f"soft_trim_threshold must be 0 or between {COMPACTION_THRESHOLD_MIN} and 0.9")
+            db.set_setting("soft_trim_threshold", val)
+        if "compaction_cache_reuse" in data:
+            db.set_setting("compaction_cache_reuse", bool(data["compaction_cache_reuse"]))
+        if "summary_model_id" in data:
+            mid = int(data["summary_model_id"])
+            if mid < 0 or (mid > 0 and db.get_model(mid) is None):
+                raise HTTPException(400, "summary_model_id must be 0 or an existing model id")
+            db.set_setting("summary_model_id", mid)
+        if "mcp_defer_threshold" in data:
+            val = int(data["mcp_defer_threshold"])
+            if val < 0:
+                raise HTTPException(400, "mcp_defer_threshold must be 0 or greater")
+            db.set_setting("mcp_defer_threshold", val)
         if "probe_programs" in data:
             value = (data["probe_programs"] or "").strip()
             if value != str(db.get_setting("probe_programs") or ""):

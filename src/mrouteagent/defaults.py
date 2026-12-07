@@ -43,6 +43,18 @@ DEFAULT_SETTINGS = {
     # The fraction of the context window at which a chat turn compacts in place;
     # a conversation may carry its own (ADR 0059, 0102).
     "compaction_threshold_chat": 0.85,
+    # Context fraction at which old oversized tool outputs are batch-trimmed in place
+    # (zero LLM cost observation masking) before triggering full LLM compaction; 0 disables it.
+    "soft_trim_threshold": 0.55,
+    # When compacting on the same model and headroom permits, append the compaction prompt
+    # to the live message prefix (preserving the provider prompt cache) instead of sending a
+    # separate cold <work_log> request.
+    "compaction_cache_reuse": True,
+    # Dedicated model id for compaction and generate_conclusion; 0 = use the current/task model.
+    "summary_model_id": 0,
+    # Defer downstream MCP tool schemas behind load_mcp_tools when more than this many MCP
+    # tools are available; 0 disables deferral and sends all schemas eagerly.
+    "mcp_defer_threshold": 12,
     "summary_max_tokens": 5000,  # upper bound of the progress summary
     "mcp_enabled": True,  # whether the MCP endpoint accepts callers; the panel works either way
     # Auto-selection order: "low" = small tier numbers first, "high" = large
@@ -172,7 +184,6 @@ Use write only for new files or complete rewrites.
 <environment>
 Working directory: {cwd}
 Session ID: {session_id}
-Date: {date}
 Operating system: {os}
 Available tools: {tools}
 {shell}
@@ -181,6 +192,7 @@ Available tools: {tools}
 {guidance}
 {memory}
 {vision}
+Date: {date}
 </environment>
 
 {mode}
@@ -314,21 +326,12 @@ see now, trust what you see and update or delete the entry.
 # other turn, and for an empty list, the variable is removed with its line.
 # Not an editable section: the lead is this constant; compose wraps it in
 # <standing_guidance>.
-GUIDANCE_LEAD = ("Standing guidance shared by every conversation and every future session of this service: "
-                 "operation rules and working conventions, recently and commonly used, that every session "
-                 "sees the moment it starts, newest first. Read the lines before starting on the work and "
-                 "follow the ones it touches. Add a line with write_guidance; there is no delete or update "
-                 "on your side — the list keeps the latest 20 entries and an add to a full list moves the "
-                 "entry with the smallest id into the memory entries, where memory_search still finds it; "
-                 "so to change a line, write the new wording and let the old one age out. Before adding, "
-                 "glance over the list: do not save a line that repeats "
-                 "one already here or this lead — change the existing wording instead. When the user asks "
-                 "to note something down, remember it, or do it differently next time, first decide "
-                 "whether it is an operation rule you yourself should follow in later sessions — a way of "
-                 "working, a step to take, a constraint, or a preference on how the work is done. If it "
-                 "is, save it here with write_guidance. If it is a fact, a piece of background or a lesson "
-                 "worth keeping instead, save it through the memory entries (write_memory). When the user "
-                 "names a tool explicitly, follow that.")
+GUIDANCE_LEAD = ("Standing guidance shared by every session (newest first): read and follow applicable rules "
+                 "before starting. Add with write_guidance (keeps latest 20; overflow archives to memory_search); "
+                 "no delete/update — add new wording to supersede old lines, and do not repeat existing lines. "
+                 "When asked to remember/note something: if it is an operation rule you yourself should follow "
+                 "in later sessions, use write_guidance; for facts, background or lessons, use write_memory "
+                 "(an explicit tool name from the user wins).")
 
 # The five AgentTask tools. The same definitions serve the MCP endpoint and the
 # model of a top-level turn, which calls them mcp__mrouteagent__submit_tasks, mcp__mrouteagent__wait, …; the

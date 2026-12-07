@@ -545,6 +545,138 @@ def render_transcript(messages: list[dict], cap: int | None) -> str:
     return "\n\n".join(parts)
 
 
+# Soft trimming (observation masking): batch-fold old oversized tool outputs and
+# superseded file reads before triggering a full LLM compaction.
+SOFT_TRIM_KEEP_RECENT = 6
+SOFT_TRIM_MIN_CHARS = 2048
+SOFT_TRIM_STALE_READ_MIN_CHARS = 400
+SOFT_TRIM_MIN_SAVED_TOKENS = 400
+_TRIMMED_PREFIX = "[Trimmed "
+
+
+def _brief_tool_target(name: str, args: dict) -> str:
+    """Compact identifier of what a tool call operated on, for trimmed placeholders."""
+    if name in ("read", "write", "edit"):
+        path = str(args.get("path") or "").strip()
+        offset = args.get("offset")
+        limit = args.get("limit")
+        if path and (offset or limit):
+            return f"{path} offset={offset or 1}" + (f" limit={limit}" if limit else "")
+        return path
+    if name in ("bash", "powershell", "bash_background", "powershell_background"):
+        cmd = " ".join(str(args.get("command") or "").split())
+        return (cmd[:77] + "...") if len(cmd) > 80 else cmd
+    if name == "web_fetch":
+        urls = args.get("urls") or args.get("url") or ""
+        if isinstance(urls, list):
+            urls = ", ".join(str(u) for u in urls[:2]) + (f" (+{len(urls) - 2})" if len(urls) > 2 else "")
+        text = str(urls)
+        return (text[:77] + "...") if len(text) > 80 else text
+    if name in ("web_search", "glob", "memory_search"):
+        q = str(args.get("query") or args.get("pattern") or "").strip()
+        return (q[:77] + "...") if len(q) > 80 else q
+    for key in ("path", "url", "query", "pattern", "id", "ids"):
+        if args.get(key):
+            val = str(args[key]).strip()
+            return (val[:77] + "...") if len(val) > 80 else val
+    return ""
+
+
+def _norm_file_key(path: str) -> str:
+    p = path.strip()
+    return os.path.normpath(p) if p else ""
+
+
+def soft_trim_messages(
+    messages: list[dict],
+    *,
+    keep_recent_tools: int = SOFT_TRIM_KEEP_RECENT,
+    min_chars: int = SOFT_TRIM_MIN_CHARS,
+    stale_read_min_chars: int = SOFT_TRIM_STALE_READ_MIN_CHARS,
+) -> tuple[list[dict], int]:
+    """Batch-fold old oversized tool outputs and superseded file reads in place.
+
+    Leaves the most recent `keep_recent_tools` tool results untouched so active
+    working context stays intact, and never mutates the input message dicts.
+    Returns `(new_messages, trimmed_count)`.
+    """
+    call_meta: dict[str, tuple[str, dict]] = {}
+    tool_indices: list[int] = []
+    latest_file_op: dict[str, int] = {}
+
+    for idx, m in enumerate(messages):
+        role = m.get("role")
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                cid = tc.get("id") or ""
+                fn = tc.get("function") or {}
+                name = fn.get("name") or ""
+                raw_args = fn.get("arguments") or ""
+                try:
+                    parsed = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else {}
+                    if not isinstance(parsed, dict):
+                        parsed = {}
+                except ValueError:
+                    parsed = {}
+                if cid:
+                    call_meta[cid] = (name, parsed)
+        elif role == "tool":
+            tool_indices.append(idx)
+            cid = m.get("tool_call_id") or ""
+            name, parsed = call_meta.get(cid, ("", {}))
+            if name in ("read", "edit", "write"):
+                key = _norm_file_key(str(parsed.get("path") or ""))
+                if key:
+                    latest_file_op[key] = idx
+
+    if len(tool_indices) <= keep_recent_tools:
+        return messages, 0
+
+    cutoff_idx = tool_indices[-keep_recent_tools]
+    out: list[dict] = []
+    trimmed = 0
+    for idx, m in enumerate(messages):
+        if idx >= cutoff_idx or m.get("role") != "tool" or m.get("_images"):
+            out.append(m)
+            continue
+        content = m.get("content")
+        if not isinstance(content, str) or content.startswith(_TRIMMED_PREFIX):
+            out.append(m)
+            continue
+        cid = m.get("tool_call_id") or ""
+        name, parsed = call_meta.get(cid, ("tool", {}))
+        file_key = _norm_file_key(str(parsed.get("path") or "")) if name == "read" else ""
+        is_stale_read = bool(file_key and latest_file_op.get(file_key, -1) > idx
+                             and len(content) >= stale_read_min_chars)
+        is_oversized = len(content) >= min_chars
+        if not (is_stale_read or is_oversized):
+            out.append(m)
+            continue
+
+        target = _brief_tool_target(name, parsed)
+        label = f"{name}({target})" if target else name
+        if is_stale_read:
+            note = (f"[Trimmed stale {label}: {len(content)} chars omitted because the file was "
+                    f"read or modified later; call read if needed.]")
+        elif name == "read":
+            note = (f"[Trimmed {label}: {len(content)} chars omitted to save context; "
+                    f"call read with offset/limit if needed.]")
+        else:
+            saved_path = ""
+            marker = "Full output: "
+            pos = content.rfind(marker)
+            if pos != -1:
+                tail = content[pos + len(marker):].splitlines()[0].rstrip("]. ")
+                if tail:
+                    saved_path = f" Full output: {tail}."
+            note = (f"[Trimmed {label}: {len(content)} chars omitted to save context."
+                    f"{saved_path} Re-run if needed.]")
+        out.append({**m, "content": note})
+        trimmed += 1
+
+    return (out, trimmed) if trimmed else (messages, 0)
+
+
 class Agent:
     def __init__(self, db: Database, scheduler: Scheduler, downstream: DownstreamManager | None = None,
                  http_client: httpx.AsyncClient | None = None, project_mcp=None):
@@ -561,6 +693,10 @@ class Agent:
         self.assistant: Any = None
         self.store = attachments.Store(db)  # the image files and rows (ADR 0053)
         self.memory = memory.Memory(db.path)  # memory entries (ADR 0054)
+        # Per-session cache of finished instruction sections (keyed by session id ->
+        # (cache_key, text)) so editing AGENTS.md mid-conversation does not silently
+        # invalidate the provider's warm prompt cache until compaction / switch change / day rollover.
+        self._instruction_cache: dict[str, tuple[tuple, str]] = {}
 
     def toolset(self, session: dict | None, settings: dict, ctx: ToolContext) -> tuple[dict, list[dict]]:
         """The tools a turn of this session gets: (handlers by name, schemas)."""
@@ -653,6 +789,7 @@ class Agent:
         # produce the task tools' names; those stay with the task tools.
         reserved = {model_tool_name(name) for name in INPUT_SCHEMAS} if top_level else set()
         seen_mcp: set[str] = set()
+        mcp_entries: list[tuple[str, dict, Callable]] = []
         # Project MCP tools first: a project server of the same name wins over a
         # system one, matching the skill rule.
         if opts.get("project_mcp", True) and self.project_mcp is not None:
@@ -660,14 +797,37 @@ class Agent:
                 if name in handlers or name in reserved or name in seen_mcp:
                     continue
                 seen_mcp.add(name)
-                handlers[name] = lambda args, c=conn, o=original: self.project_mcp.call(c, o, args)
-                schemas.append(schema)
+                mcp_entries.append((name, schema, lambda args, c=conn, o=original: self.project_mcp.call(c, o, args)))
         if opts.get("system_mcp", True) and self.downstream:
             for name, schema, conn, original in self.downstream.tools():
                 if name in handlers or name in reserved or name in seen_mcp:
                     continue
                 seen_mcp.add(name)
-                handlers[name] = lambda args, c=conn, o=original: self.downstream.call(c, o, args)
+                mcp_entries.append((name, schema, lambda args, c=conn, o=original: self.downstream.call(c, o, args)))
+
+        defer_threshold = int(settings.get("mcp_defer_threshold") or 0)
+        if defer_threshold > 0 and len(mcp_entries) > defer_threshold:
+            available_mcp = {name: (schema, fn) for name, schema, fn in mcp_entries}
+            raw_loaded = opts.get("_loaded_mcp_tools") or []
+            loaded_list = [n for n in dict.fromkeys(raw_loaded) if isinstance(n, str) and n in available_mcp]
+            state: dict[str, Any] = {
+                "available": available_mcp,
+                "loaded": loaded_list,
+                "dirty": False,
+                "catalog": self._mcp_catalog_section(mcp_entries),
+            }
+            ctx.mcp_deferred = state
+            for name in loaded_list:
+                schema, fn = available_mcp[name]
+                handlers[name] = fn
+                schemas.append(schema)
+            loader = self._mcp_loader_tool(session, state)
+            handlers[loader.name] = lambda args, t=loader: self._run_builtin(t, args, ctx)
+            schemas.append(loader.schema())
+        else:
+            ctx.mcp_deferred = None
+            for name, schema, fn in mcp_entries:
+                handlers[name] = fn
                 schemas.append(schema)
         # The task tools are this service's own, dispatched in process: the
         # sub-agents switch and the top-level rule alone decide them.
@@ -676,6 +836,105 @@ class Agent:
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
         return handlers, schemas
+
+    @staticmethod
+    def _mcp_catalog_section(mcp_entries: list[tuple[str, dict, Callable]]) -> str:
+        lines = [
+            "<mcp_tools_available>",
+            "Additional MCP tools are available on demand. Call `load_mcp_tools` with exact tool names "
+            "(or a server name / `mcp__<server>__` prefix) to load their schemas before calling them:",
+        ]
+        for name, schema, _ in mcp_entries:
+            desc = " ".join(str((schema.get("function") or {}).get("description") or "").split())
+            if len(desc) > 120:
+                desc = desc[:117].rstrip() + "..."
+            lines.append(f"- {name}: {desc}" if desc else f"- {name}")
+        lines.append("</mcp_tools_available>")
+        return "\n".join(lines)
+
+    def _save_loaded_mcp_tools(self, session: dict | None, loaded: list[str]) -> None:
+        if not session or not session.get("id"):
+            return
+        row = self.db.get_session(session["id"])
+        if row is None:
+            return
+        try:
+            opts = json.loads(row.get("options") or "{}")
+            if not isinstance(opts, dict):
+                opts = {}
+        except ValueError:
+            opts = {}
+        if loaded:
+            opts["_loaded_mcp_tools"] = list(loaded)
+        else:
+            opts.pop("_loaded_mcp_tools", None)
+        self.db.update_session(session["id"], options=json.dumps(opts, ensure_ascii=False))
+
+    def _mcp_loader_tool(self, session: dict | None, state: dict[str, Any]):
+        from .tools.base import Tool
+
+        async def _load(args: dict, _ctx: ToolContext) -> str:
+            raw = args.get("names")
+            if isinstance(raw, str):
+                raw = [raw]
+            if not isinstance(raw, list) or not raw:
+                raise ToolError("`names` must be a non-empty array of MCP tool names or server prefixes.")
+            available: dict[str, tuple[dict, Callable]] = state["available"]
+            already = set(state["loaded"])
+            matched: list[str] = []
+            unknown: list[str] = []
+            for item in raw:
+                token = str(item or "").strip()
+                if not token:
+                    continue
+                if token in available:
+                    matched.append(token)
+                    continue
+                prefix = token if token.startswith("mcp__") else f"mcp__{token}__"
+                if not prefix.endswith("__"):
+                    prefix += "__"
+                prefixed = sorted(n for n in available if n.startswith(prefix))
+                if prefixed:
+                    matched.extend(prefixed)
+                else:
+                    unknown.append(token)
+            newly = [n for n in dict.fromkeys(matched) if n not in already]
+            if newly:
+                state["loaded"].extend(newly)
+                state["dirty"] = True
+                self._save_loaded_mcp_tools(session, state["loaded"])
+            if not matched:
+                raise ToolError(f"No matching MCP tools found for: {', '.join(unknown)}. Check <mcp_tools_available>.")
+            parts = []
+            if newly:
+                parts.append(f"Loaded {len(newly)} MCP tool(s): {', '.join(newly)}. You can call them on your next step.")
+            else:
+                parts.append(f"Already loaded: {', '.join(dict.fromkeys(matched))}.")
+            if unknown:
+                parts.append(f"Unknown: {', '.join(unknown)}.")
+            return " ".join(parts)
+
+        return Tool(
+            name="load_mcp_tools",
+            description=(
+                "Load full schemas for deferred MCP tools listed under <mcp_tools_available>. "
+                "Pass exact tool names (e.g. `mcp__github__list_issues`) or a server name/prefix "
+                "(e.g. `github`) to activate all tools from that server for this session."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "MCP tool names or server names/prefixes to load.",
+                    },
+                },
+                "required": ["names"],
+            },
+            handler=_load,
+        )
 
     def _snapshot_content(self, session: dict | None, mode: str, tool_names: list[str],
                           refresh: bool = False, fill_mode: bool = True) -> str:
@@ -711,13 +970,45 @@ class Agent:
                                      self.db.save_system_prompt(content, prompt_hash(content)))
         return content
 
+    def _session_instructions_suffix(self, session: dict | None, cwd: str, options: dict,
+                                     *, refresh: bool = False) -> str:
+        """Read system/project instructions, holding a per-session snapshot once the
+        session has started so mid-turn edits to AGENTS.md do not break a warm cache."""
+        opts = options if options is not None else {}
+        want_sys = bool(opts.get("system_instructions", True))
+        want_proj = bool(opts.get("project_instructions", True))
+        if not want_sys and not want_proj:
+            return ""
+        sid = (session or {}).get("id") or ""
+        today = time.localtime()[:3]
+        snap = self.db.get_prompt_snapshot(sid) if sid else None
+        cache_key = (want_sys, want_proj, cwd, today, snap["prompt_id"] if snap else 0)
+        if sid and not refresh and session_started(session) and not (snap and snap["stale"]):
+            cached = self._instruction_cache.get(sid)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+        parts: list[str] = []
+        if want_sys:
+            ins = system_instructions()
+            if ins:
+                parts.append(ins)
+        if want_proj:
+            ins = project_instructions(cwd)
+            if ins:
+                parts.append(ins)
+        rendered = "\n\n".join(parts)
+        if sid:
+            self._instruction_cache[sid] = (cache_key, rendered)
+        return rendered
+
     def session_system_prompt(self, session: dict | None, mode: str, cwd: str, tool_names: list[str],
-                              options: dict, task: dict | None = None, refresh: bool = False) -> str:
+                              options: dict, task: dict | None = None, refresh: bool = False,
+                              mcp_catalog: str = "") -> str:
         """The system prompt of a turn, rendered from the session's stored
         snapshot of the composed prompt (ADR 0110, `_snapshot_content`). The
         session-level variables render per turn, so the date rolls over by
-        itself; the instruction files and the skills list are read per turn, as
-        they always were. An assistant turn fills the `{mode}` slot from the
+        itself; instruction files are snapshotted per started session to protect
+        warm prompt caches. An assistant turn fills the `{mode}` slot from the
         paragraph its trigger picks after the render, keeping the paragraph's
         own template variables literal (ADR 0084)."""
         extra = extra_section(self.db, session, task) if session is not None else ""
@@ -728,12 +1019,23 @@ class Agent:
         if extra.lstrip().startswith("<mode>"):
             prompt = prompt.replace("{mode}", extra)
             extra = ""
-        return finish_system_prompt(self.db, prompt, cwd, tool_names, options, extra)
+        ins_block = self._session_instructions_suffix(session, cwd, options, refresh=refresh)
+        if ins_block:
+            prompt = prompt.rstrip() + "\n\n" + ins_block + "\n"
+        listed = skills.prompt_section(skills.enabled(cwd, options, skills.system_off(self.db)))
+        if listed:
+            prompt = prompt.rstrip() + "\n\n" + listed + "\n"
+        if mcp_catalog:
+            prompt = prompt.rstrip() + "\n\n" + mcp_catalog + "\n"
+        if extra.strip():
+            prompt = prompt.rstrip() + "\n\n" + extra.strip() + "\n"
+        return prompt
 
     def refresh_session_prompt(self, session: dict, mode: str, tool_names: list[str]) -> None:
         """Recompose and store the session's prompt snapshot now (ADR 0110):
         manual compaction replaces the whole history, so the prompt cache is
         gone anyway — the newest configuration rides along for free."""
+        self._instruction_cache.pop(session["id"], None)
         extra = extra_section(self.db, session)
         self._snapshot_content(session, mode, tool_names, refresh=True,
                                fill_mode=not extra.lstrip().startswith("<mode>"))
@@ -747,9 +1049,12 @@ class Agent:
         that has not started yet composes from the configuration of right now,
         so entries and settings saved after it was created show up here."""
         settings = load_settings(self.db)
-        handlers, schemas = self.toolset(session, settings, ToolContext(cwd=session["cwd"], settings=settings, db=self.db))
+        ctx = ToolContext(cwd=session["cwd"], settings=settings, db=self.db)
+        handlers, schemas = self.toolset(session, settings, ctx)
+        mcp_catalog = (ctx.mcp_deferred or {}).get("catalog") or ""
         prompt = self.session_system_prompt(session, mode, session["cwd"], list(handlers),
-                                            turn_options(self.db, session, settings))
+                                            turn_options(self.db, session, settings),
+                                            mcp_catalog=mcp_catalog)
         return {"system_prompt": prompt, "tools": list(handlers),
                 "tool_definitions": json.dumps(schemas, ensure_ascii=False, indent=2),
                 "preview_tokens": llm.estimate_tokens(prompt + json.dumps(schemas, ensure_ascii=False))}
@@ -798,10 +1103,14 @@ class Agent:
 
     def _preview(self, session: dict, mode: str, settings: dict, system_mcp_on: bool,
                  system_skills_on: bool, extra: str = "") -> dict:
-        handlers, schemas = self.toolset(session, settings, ToolContext(cwd=PREVIEW_CWD, settings=settings, db=self.db))
+        ctx = ToolContext(cwd=PREVIEW_CWD, settings=settings, db=self.db)
+        handlers, schemas = self.toolset(session, settings, ctx)
         prompt = system_prompt(self.db, mode, PREVIEW_CWD, list(handlers),
                                turn_options(self.db, session, settings), PREVIEW_SESSION, extra=extra,
                                guidance=self.memory.guidance_entries())
+        mcp_catalog = (ctx.mcp_deferred or {}).get("catalog") or ""
+        if mcp_catalog:
+            prompt = prompt.rstrip() + "\n\n" + mcp_catalog + "\n"
         # The session id is only known when a task is created, too (ADR 0054).
         variables = [PREVIEW_CWD] + ([PREVIEW_SESSION] if PREVIEW_SESSION in prompt else [])
         counted = prompt + json.dumps(schemas, ensure_ascii=False)
@@ -812,9 +1121,10 @@ class Agent:
         # other two groups only when their task setting is on.
         names = list(handlers)
         mcp_tools = [n for n in names if n.startswith("mcp__")]
+        deferred_count = len((ctx.mcp_deferred or {}).get("available") or {})
         groups = {
-            "builtin": len(names) - len(mcp_tools) - (skills.SKILL_TOOL in names),
-            "system_mcp": len(mcp_tools), "system_mcp_on": system_mcp_on,
+            "builtin": len(names) - len(mcp_tools) - (skills.SKILL_TOOL in names) - ("load_mcp_tools" in names),
+            "system_mcp": deferred_count if deferred_count else len(mcp_tools), "system_mcp_on": system_mcp_on,
             "system_skills": len(skills.enabled(PREVIEW_CWD, turn_options(self.db, session, settings),
                                                 skills.system_off(self.db))),
             "system_skills_on": system_skills_on,
@@ -856,8 +1166,10 @@ class Agent:
         if mode == "compact":
             return await self._compact_session(task, emit, settings, session, history, schemas, list(handlers),
                                                images)
+        mcp_catalog = (ctx.mcp_deferred or {}).get("catalog") or ""
         system = {"role": "system", "content": self.session_system_prompt(
-            session, mode, task["cwd"], list(handlers), turn_options(self.db, session, settings), task=task)}
+            session, mode, task["cwd"], list(handlers), turn_options(self.db, session, settings), task=task,
+            mcp_catalog=mcp_catalog)}
         if scratch.WRITING_TOOLS.intersection(handlers):  # the prompt names it, so it must exist (ADR 0045)
             try:
                 scratch.ensure(self.db.path)
@@ -883,7 +1195,7 @@ class Agent:
         try:
             return await self._loop(task, emit, settings, box, system, schemas, handlers, tools_tokens, session,
                                     images, images.on and bool(carried), time_limit=time_limit, over=over,
-                                    since=since)
+                                    since=since, mcp_deferred=ctx.mcp_deferred)
         except TaskFailed as e:
             if over.get("reason"):  # the wrap-up call itself failed: still over the limit
                 # Text written next to refused tool calls is all the conclusion there is.
@@ -961,15 +1273,15 @@ class Agent:
         self._save_stats(task["id"], stats)
 
         # What the next turn would send: the system prompt, the tool schemas, the history.
-        fixed = llm.estimate_tokens(system_prompt(self.db, "chat", task["cwd"], tool_names,
-                                                  session_options(session), task.get("session_id") or "",
-                                                  extra=extra_section(self.db, session),
-                                                  guidance=self.memory.guidance_entries())) \
-            + llm.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
+        sys_prompt = self.session_system_prompt(
+            session, "chat", task["cwd"], tool_names, session_options(session), task=task)
+        fixed = llm.estimate_tokens(sys_prompt) + llm.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
         before = fixed + llm.estimate_message_tokens(history)
-        summary, summarizer = await self._compact(history, model, settings, emit, stats, task["id"], choice["pinned"], retry,
-                                                  reason=COMPACTION_REASON_MANUAL, focus=task["instruction"],
-                                                  order=order, images=images)
+        full_msgs = [{"role": "system", "content": sys_prompt}, *history]
+        summary, summarizer, cache_reused = await self._compact(
+            full_msgs, model, settings, emit, stats, task["id"], choice["pinned"], retry,
+            reason=COMPACTION_REASON_MANUAL, focus=task["instruction"],
+            order=order, images=images, schemas=schemas, used_tokens=before)
         if not summary.strip():
             raise TaskFailed("The model returned an empty summary, so the history was left as it was.")
         messages = [{"role": "user", "content": COMPACTION_RESUME.format(summary=summary)},
@@ -979,6 +1291,7 @@ class Agent:
             raise TaskFailed(f"The history is already short ({before} tokens): a summary would not be "
                              "smaller, so it was left as it was.")
         self.db.update_session(session["id"], messages=json.dumps(messages, ensure_ascii=False))
+        self._save_loaded_mcp_tools(session, [])
         self.refresh_session_prompt(session, "chat", tool_names)  # the history swap broke the cache anyway (ADR 0110)
         label = model_label(summarizer)
         if label not in stats["models"]:
@@ -986,13 +1299,15 @@ class Agent:
         stats.update(rounds=1, context_tokens=after, context_window=summarizer["context_window"])
         self._save_stats(task["id"], stats)
         emit("compaction", {"model": label, "before_tokens": before, "after_tokens": after,
-                            "summary": summary, "manual": True})
+                            "summary": summary, "manual": True,
+                            **({"cache_reused": True} if cache_reused else {})})
         return summary
 
     async def _loop(self, task: dict, emit: Emit, settings: dict, box: list, system: dict,
                     schemas: list[dict], handlers: dict, tools_tokens: int, session: dict | None,
                     images: Any = None, vision: bool = False, time_limit: float = 0,
-                    over: dict | None = None, since: float | None = None) -> str:
+                    over: dict | None = None, since: float | None = None,
+                    mcp_deferred: dict[str, Any] | None = None) -> str:
         """`vision`: the message carries images, so every model of this turn
         is a vision model — the first one, failover, a busy model's stand-in,
         the compaction summarizer, retries (ADR 0053).
@@ -1094,6 +1409,8 @@ class Agent:
         # Where this turn escalates or compacts, fixed for the turn (ADR 0059).
         threshold = compaction_threshold(session, mode, settings)
 
+        soft_trimmed_at_len = 0
+
         def switch(new: dict) -> None:
             nonlocal model
             model = new
@@ -1105,27 +1422,62 @@ class Agent:
         while True:
             used = base_tokens + llm.estimate_message_tokens(messages[base_index:], images, images.sees(model))
             limit = model["context_window"] * threshold
+            soft_thresh = float(settings.get("soft_trim_threshold") or 0)
+            if (0 < soft_thresh < threshold and not just_compacted
+                    and used >= model["context_window"] * soft_thresh
+                    and len(messages) >= soft_trimmed_at_len + SOFT_TRIM_KEEP_RECENT):
+                trimmed_msgs, trimmed_count = soft_trim_messages(messages)
+                if trimmed_count:
+                    after_est = llm.estimate_message_tokens(trimmed_msgs, images, images.sees(model)) + tools_tokens
+                    if after_est + SOFT_TRIM_MIN_SAVED_TOKENS <= used:
+                        messages = trimmed_msgs
+                        box[0] = messages
+                        base_tokens = after_est
+                        base_index = len(messages)
+                        soft_trimmed_at_len = len(messages)
+                        emit("soft_trim", {"trimmed_count": trimmed_count,
+                                           "before_tokens": used, "after_tokens": after_est})
+                        used = after_est
             if used >= limit and not just_compacted:
                 # No escalation: automatic turns compact in place with the
-                # current model, the same as pinned turns (ADR 0102).
-                summary, summarizer = await self._compact(messages, model, settings, emit, stats, task["id"],
-                                                          pinned_id, retry, order=order, images=images,
-                                                          vision=vision)
-                switch(summarizer)
+                # current model, the same as pinned turns (ADR 0102). A dedicated
+                # summary_model_id runs only the summary call without switching
+                # the main conversation onto it.
+                summary, summarizer, cache_reused = await self._compact(
+                    messages, model, settings, emit, stats, task["id"],
+                    pinned_id, retry, order=order, images=images,
+                    vision=vision, schemas=schemas, used_tokens=used)
+                dedicated_id = int(settings.get("summary_model_id") or 0)
+                if not (dedicated_id and summarizer["id"] == dedicated_id and model["id"] != dedicated_id):
+                    switch(summarizer)
                 # The history swap breaks the prompt cache anyway, so the system
-                # prompt is refreshed around the newest configuration (ADR 0110).
+                # prompt is refreshed around the newest configuration (ADR 0110),
+                # and any lazily loaded MCP schemas are cleared to keep the fresh
+                # post-compaction context lean.
+                if mcp_deferred and mcp_deferred.get("loaded"):
+                    drop = set(mcp_deferred["loaded"])
+                    for name in drop:
+                        handlers.pop(name, None)
+                    schemas = [s for s in schemas if (s.get("function") or {}).get("name") not in drop]
+                    mcp_deferred["loaded"].clear()
+                    mcp_deferred["dirty"] = False
+                    self._save_loaded_mcp_tools(session, [])
+                    tools_tokens = llm.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
+                mcp_catalog = (mcp_deferred or {}).get("catalog") or ""
                 system = {"role": "system", "content": self.session_system_prompt(
                     session, mode, task["cwd"], list(handlers), turn_options(self.db, session, settings),
-                    task=task, refresh=True)}
+                    task=task, refresh=True, mcp_catalog=mcp_catalog)}
                 messages = [system, {"role": "user", "content": COMPACTION_RESUME.format(summary=summary)}]
                 if wrap_up_prompt:  # compacted while wrapping up: the summary must not drop the order to stop
                     messages.append({"role": "user", "content": wrap_up_prompt})
                 box[0] = messages
                 base_tokens = llm.estimate_message_tokens(messages, images, images.sees(model)) + tools_tokens
                 base_index = len(messages)
+                soft_trimmed_at_len = 0
                 just_compacted = True
-                emit("compaction", {"model": model_label(model), "before_tokens": used,
-                                    "after_tokens": base_tokens, "summary": summary})
+                emit("compaction", {"model": model_label(summarizer), "before_tokens": used,
+                                    "after_tokens": base_tokens, "summary": summary,
+                                    **({"cache_reused": True} if cache_reused else {})})
                 continue
             just_compacted = False
 
@@ -1288,6 +1640,20 @@ class Agent:
                 if image_ids:
                     result["_images"] = image_ids  # expanded per model when sent (ADR 0053)
                 messages.append(result)
+            # If load_mcp_tools activated new deferred MCP schemas this step, append
+            # them in deterministic order so earlier schemas stay cache-stable.
+            if mcp_deferred and mcp_deferred.get("dirty"):
+                available_mcp = mcp_deferred["available"]
+                added = False
+                for name in mcp_deferred["loaded"]:
+                    if name not in handlers and name in available_mcp:
+                        schema, fn = available_mcp[name]
+                        handlers[name] = fn
+                        schemas.append(schema)
+                        added = True
+                mcp_deferred["dirty"] = False
+                if added:
+                    tools_tokens = llm.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
 
     # -- model changes -------------------------------------------------------
     def log_delivery(self, task: dict, session: dict | None, models: list[str], tool_calls: int, ms: float,
@@ -1442,45 +1808,115 @@ class Agent:
         if model["cooldown_until"] > time.time():
             self.scheduler.clear_cooldown(model["id"])
 
+    def _summary_model(self, settings: dict) -> dict | None:
+        """Optional dedicated low-cost model for compaction and conclusions."""
+        mid = int(settings.get("summary_model_id") or 0)
+        if mid <= 0:
+            return None
+        candidate = self.db.get_model(mid)
+        if candidate is not None and self.scheduler.usable(candidate):
+            return candidate
+        return None
+
     async def _compact(self, messages: list[dict], model: dict, settings: dict, emit: Emit,
                        stats: dict, task_id: str, pinned_id: int = 0,
                        retry: dict | None = None, reason: str = COMPACTION_REASON_FULL,
                        focus: str = "", order: str | None = None, images: Any = None,
-                       vision: bool = False) -> tuple[str, dict]:
-        """Have a model write the progress summary. Returns (summary, model that wrote it).
+                       vision: bool = False, schemas: list[dict] | None = None,
+                       used_tokens: int = 0) -> tuple[str, dict, bool]:
+        """Have a model write the progress summary. Returns (summary, model that wrote it, cache_reused).
         `focus` is what the user asked the summary to pay attention to, for a manual compaction."""
         max_tokens = int(settings["summary_max_tokens"])
         prompt = COMPACTION_PROMPT.format(max_tokens=max_tokens, reason=reason)
         if focus.strip():
             prompt += COMPACTION_FOCUS.format(focus=focus.strip())
+
+        original_model = model
+        dedicated = self._summary_model(settings)
+        use_dedicated = dedicated is not None and dedicated["id"] != model["id"]
+        if use_dedicated:
+            model = dedicated
+            compact_pinned = 0
+        else:
+            compact_pinned = pinned_id
+
+        # Cache-preserving prefix compaction: when summarizing on the same live model
+        # that warmed the conversation's prefix cache and the window has headroom for
+        # prompt + summary output, append the compaction instruction to the existing
+        # message prefix with the same tool schemas so the provider hits its prefix cache.
+        prompt_overhead = llm.estimate_tokens(prompt) + 64
+        can_try_prefix = (
+            bool(settings.get("compaction_cache_reuse", True))
+            and not use_dedicated
+            and bool(messages)
+            and messages[0].get("role") == "system"
+        )
+        prefix_tried = False
+
         while True:
-            budget = int(model["context_window"] * 0.9) - max_tokens - llm.estimate_tokens(prompt) - 200
-            transcript = ""
-            for cap in (None, 8000, 2000, 500, 120):
-                transcript = render_transcript(messages, cap)
-                if llm.estimate_tokens(transcript) <= budget:
-                    break
+            trying_prefix = (
+                can_try_prefix
+                and not prefix_tried
+                and model["id"] == original_model["id"]
+            )
+            if trying_prefix:
+                in_est = used_tokens or (
+                    llm.estimate_message_tokens(messages, images, images.sees(model) if images else False)
+                    + llm.estimate_tokens(json.dumps(schemas or [], ensure_ascii=False))
+                )
+                if in_est + max_tokens + prompt_overhead > int(model["context_window"] * 0.95):
+                    trying_prefix = False
+                    prefix_tried = True
+
+            if trying_prefix:
+                prefix_tried = True
+                request = [*close_open_tool_calls(messages), {"role": "user", "content": prompt}]
+                req_tools = schemas or None
+                req_images = images
             else:
-                keep = max(2000, budget * 2)  # last resort: keep the head and the tail
-                transcript = transcript[: keep // 2] + "\n[... omitted ...]\n" + transcript[-keep // 2:]
-            request = [
-                {"role": "system", "content": "You write progress summaries of agent work logs."},
-                {"role": "user", "content": f"<work_log>\n{transcript}\n</work_log>\n\n{prompt}"},
-            ]
+                budget = int(model["context_window"] * 0.9) - max_tokens - llm.estimate_tokens(prompt) - 200
+                transcript = ""
+                for cap in (None, 8000, 2000, 500, 120):
+                    transcript = render_transcript(messages, cap)
+                    if llm.estimate_tokens(transcript) <= budget:
+                        break
+                else:
+                    keep = max(2000, budget * 2)  # last resort: keep the head and the tail
+                    transcript = transcript[: keep // 2] + "\n[... omitted ...]\n" + transcript[-keep // 2:]
+                request = [
+                    {"role": "system", "content": "You write progress summaries of agent work logs."},
+                    {"role": "user", "content": f"<work_log>\n{transcript}\n</work_log>\n\n{prompt}"},
+                ]
+                req_tools = None
+                req_images = None
+
             # Same concurrency rule as the main loop: switch away from a full
             # model, wait only when nothing has a slot left.
-            slot_model = await self._take_call_slot(model, emit, pinned_id, order=order, vision=vision)
+            slot_model = await self._take_call_slot(model, emit, compact_pinned, order=order,
+                                                    vision=False if use_dedicated else vision)
             if slot_model is not model:
                 model = slot_model
+                use_dedicated = False
                 continue
             call_model = model
             try:
-                resp = await llm.chat(call_model, request, None, idle_timeout=float(settings["idle_timeout_s"]),
+                resp = await llm.chat(call_model, request, req_tools, idle_timeout=float(settings["idle_timeout_s"]),
                                       first_token_timeout=float(settings["first_token_timeout_s"]),
                                       max_tokens=max_tokens, client=self.http,
-                                      session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id)
+                                      session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id,
+                                      images=req_images)
             except llm.LLMError as e:
-                if pinned_id:  # a pinned model is retried alone, like the main loop
+                if trying_prefix and e.status in (400, 422):
+                    # Prefix compaction exceeded provider window or schema constraint:
+                    # fall back cleanly to truncated <work_log> transcript without cooling down.
+                    continue
+                if use_dedicated:
+                    # Dedicated summary model failed: fall back to the main model before failover.
+                    use_dedicated = False
+                    model = original_model
+                    compact_pinned = pinned_id
+                    continue
+                if compact_pinned:  # a pinned model is retried alone, like the main loop
                     nxt = await self._retry_pinned(call_model, str(e), emit, retry or {}, timeout=e.timeout,
                                                    status=e.status)
                     if nxt is None:
@@ -1515,27 +1951,31 @@ class Agent:
             stats["completion_tokens"] += resp["timing"]["out_tokens"]
             stats["gen_ms"] += resp["timing"]["gen_ms"]
             self._save_stats(task_id, stats)
-            summary = resp["message"].get("content") or ""
+            summary = (resp["message"].get("content") or "").strip()
+            if trying_prefix and not summary:
+                # Model answered with tool calls only despite the instruction: fall back to no-tool transcript.
+                continue
             over = llm.estimate_tokens(summary) / max_tokens
             if over > 1:
                 summary = summary[: int(len(summary) / over)]
-            return summary, model
+            return summary, call_model, trying_prefix
 
     async def one_shot(self, task: dict, emit: Emit, prompt: str, *, start_label: str = "",
                        max_switches: int = 2, deadline_s: float,
                        max_tokens: int = 2000) -> str:
         """Generate a conclusion with one tool-free model call.
 
-        The starting model and the failover path are the ones the ended
-        AgentTask used; unlike a turn, the call writes no session history and
-        does not overwrite the task's model/step statistics (ADR 0101).
+        Uses the configured dedicated `summary_model_id` when set and usable,
+        otherwise falls back to the model the ended AgentTask used (ADR 0101).
         """
         settings = load_settings(self.db)
         order = str(settings.get("model_sort_task") or "speed")
-        by_label = {model_label(m): m for m in self.db.list_models()}
-        model = by_label.get(start_label) if start_label else None
-        if model is not None and not self.scheduler.usable(model):
-            model = None
+        model = self._summary_model(settings)
+        if model is None:
+            by_label = {model_label(m): m for m in self.db.list_models()}
+            model = by_label.get(start_label) if start_label else None
+            if model is not None and not self.scheduler.usable(model):
+                model = None
         if model is None:
             model = self.scheduler.pick(order=order)
             if model is None:

@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
+import sys
 import time
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta
@@ -26,6 +28,7 @@ from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, ASSISTANT_IDLE_MODE, ASSI
 from .integrations import IntegrationError
 from .scheduler import Scheduler
 from .tools.base import Tool, ToolError
+from .tools.shell import find_bash, find_powershell
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +42,9 @@ TEXT_MAX = 100_000
 PROMPT_MAX = 100_000
 # How many idle-inspection contents the list may hold (ADR 0104).
 INSPECTION_ITEMS_MAX = 20
+PRECHECK_CMD_MAX = 4000
+PRECHECK_TIMEOUT_MIN, PRECHECK_TIMEOUT_MAX, PRECHECK_TIMEOUT_DEFAULT = 1, 120, 15
+PRECHECK_OUTPUT_MAX = 8000
 EXTRA_MAX = 16 * 1024
 NAME_MAX = 200
 MODEL_SORTS = ("random", *Scheduler.SORT_ORDERS)
@@ -287,7 +293,8 @@ def update_settings(db: Database, body: dict) -> None:
 
 def _inspection_items(value) -> list[dict]:
     """The panel's idle-inspection list, checked as one (ADR 0104, 0108): 0 to
-    INSPECTION_ITEMS_MAX items of {text, enabled}, every text non-empty after
+    INSPECTION_ITEMS_MAX items of {text, enabled} (plus optional precheck_cmd
+    and precheck_timeout_s for zero-token probes), every text non-empty after
     trimming (only the ends are trimmed, as for the mode paragraphs, ADR 0084),
     an item switched off included: it is kept for later. Every item off, or
     no item at all, is allowed — that is idle inspection off; the sentinel
@@ -307,7 +314,25 @@ def _inspection_items(value) -> list[dict]:
             raise AssistantError(400, f"assistant_inspection_items item {n} must not be empty")
         if len(text) > PROMPT_MAX:
             raise AssistantError(400, f"assistant_inspection_items item {n} is longer than {PROMPT_MAX} characters")
-        items.append({"text": text, "enabled": item.get("enabled", True)})
+        entry: dict = {"text": text, "enabled": item.get("enabled", True)}
+        raw_cmd = item.get("precheck_cmd")
+        if raw_cmd is not None:
+            if not isinstance(raw_cmd, str):
+                raise AssistantError(400, f"assistant_inspection_items item {n} precheck_cmd must be a string")
+            cmd = raw_cmd.strip()
+            if len(cmd) > PRECHECK_CMD_MAX:
+                raise AssistantError(400, f"assistant_inspection_items item {n} precheck_cmd is longer than {PRECHECK_CMD_MAX} characters")
+            if cmd:
+                entry["precheck_cmd"] = cmd
+                raw_to = item.get("precheck_timeout_s")
+                if raw_to is not None:
+                    if isinstance(raw_to, bool) or not isinstance(raw_to, (int, float)):
+                        raise AssistantError(400, f"assistant_inspection_items item {n} precheck_timeout_s must be a number")
+                    to = int(raw_to)
+                    if not PRECHECK_TIMEOUT_MIN <= to <= PRECHECK_TIMEOUT_MAX:
+                        raise AssistantError(400, f"assistant_inspection_items item {n} precheck_timeout_s must be between {PRECHECK_TIMEOUT_MIN} and {PRECHECK_TIMEOUT_MAX}")
+                    entry["precheck_timeout_s"] = to
+        items.append(entry)
     return items
 
 
@@ -319,9 +344,21 @@ def inspection_items(db: Database) -> list[dict]:
     saved off (`fold_heartbeat_switch` folds that in at start)."""
     saved = db.get_setting("assistant_inspection_items")
     if isinstance(saved, list):
-        items = [{"text": str(e.get("text") or "").strip(), "enabled": e.get("enabled") is not False}
-                 for e in saved if isinstance(e, dict)]
-        items = [e for e in items if e["text"]]
+        items = []
+        for e in saved:
+            if not isinstance(e, dict):
+                continue
+            text = str(e.get("text") or "").strip()
+            if not text:
+                continue
+            entry: dict = {"text": text, "enabled": e.get("enabled") is not False}
+            cmd = str(e.get("precheck_cmd") or "").strip()
+            if cmd:
+                entry["precheck_cmd"] = cmd
+                if e.get("precheck_timeout_s") is not None:
+                    entry["precheck_timeout_s"] = _clamp(
+                        e.get("precheck_timeout_s"), PRECHECK_TIMEOUT_MIN, PRECHECK_TIMEOUT_MAX, PRECHECK_TIMEOUT_DEFAULT)
+            items.append(entry)
         # `has_setting` tells a list saved empty from one never saved: the
         # built-in default of the key is [] too
         if items or db.has_setting("assistant_inspection_items"):
@@ -329,6 +366,42 @@ def inspection_items(db: Database) -> list[dict]:
     legacy = str(db.get_setting("assistant_inspection_content") or "").strip()
     return [{"text": legacy or ASSISTANT_INSPECTION_CONTENT,
              "enabled": db.get_setting("assistant_heartbeat", True) is not False}]
+
+
+def run_precheck(cmd: str, cwd: Path, timeout_s: float = PRECHECK_TIMEOUT_DEFAULT) -> tuple[bool, str]:
+    """Run a zero-token local precheck command before waking the sentinel LLM.
+
+    Returns `(should_wake, suffix)`:
+    - Exit code 0 and empty output -> `(False, "")` (skip LLM wakeup, 0 tokens).
+    - Non-empty output or non-zero exit code -> `(True, "<precheck_output ...>")`.
+    - Timeout or execution error -> fails open (`True`) so issues are not silently missed.
+    """
+    try:
+        cwd.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    if sys.platform == "win32":
+        ps = find_powershell()
+        argv = [ps, "-NoProfile", "-Command", cmd] if ps else ["cmd", "/c", cmd]
+    else:
+        argv = [find_bash(), "-c", cmd]
+    try:
+        proc = subprocess.run(
+            argv, cwd=str(cwd), capture_output=True, text=True,
+            timeout=max(1.0, float(timeout_s)), stdin=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return True, f'\n\n<precheck_output error="precheck timed out after {timeout_s:g}s" />'
+    except OSError as e:
+        return True, f'\n\n<precheck_output error="{_escape(str(e)[:300])}" />'
+    combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+    if proc.returncode == 0 and not combined:
+        return False, ""
+    if len(combined) > PRECHECK_OUTPUT_MAX:
+        combined = combined[:PRECHECK_OUTPUT_MAX] + f"\n[... {len(combined) - PRECHECK_OUTPUT_MAX} chars truncated ...]"
+    body = combined or "(no output)"
+    return True, f'\n\n<precheck_output exit_code="{proc.returncode}">\n{body}\n</precheck_output>'
 
 
 def patrolling(db: Database) -> bool:
@@ -469,6 +542,7 @@ class AssistantManager:
         self._dropped = {k: 0 for k in WEBHOOK_INPUTS}
         self._last_trigger = time.monotonic()  # 空闲起点：上一个值守轮次进入终态的时刻，或最近一次唤醒发起时刻（ADR 0092）
         self._last_heartbeat_summary = ""
+        self._precheck_skipped = 0
         self._runner: asyncio.Task | None = None
         tasks.listeners.append(self.on_trace)
 
@@ -490,11 +564,16 @@ class AssistantManager:
         while True:
             try:
                 await asyncio.sleep(CHECK_EVERY_S)
-                self.tick()
+                await self.tick_async()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("assistant tick failed")
+
+    def _should_patrol(self) -> bool:
+        patrol_s = _clamp(self.db.get_setting("assistant_patrol_s"), MIN_PATROL_S, None, 1800)
+        return (not self.queue and time.monotonic() - self._last_trigger >= patrol_s
+                and window(self.db) and patrolling(self.db) and not self._busy())
 
     def tick(self) -> None:
         """The periodic check: with the switch off, drop everything; in the
@@ -508,12 +587,20 @@ class AssistantManager:
         # so what still waits stays in the queue dialog, not in the turn list.
         if self.queue and window(self.db) and not self._busy():
             self._drain_one()
-        patrol_s = _clamp(self.db.get_setting("assistant_patrol_s"), MIN_PATROL_S, None, 1800)
-        # 空闲判定：未处理队列为空，且值守会话无运行中/排队中的轮次（ADR 0092）
-        # the cheap checks first: most ticks end at the timer, reading nothing more
-        if (not self.queue and time.monotonic() - self._last_trigger >= patrol_s
-                and window(self.db) and patrolling(self.db) and not self._busy()):
+        if self._should_patrol():
             self._heartbeat()
+
+    async def tick_async(self) -> None:
+        """Async patrol tick used by the background loop so precheck commands
+        run off the event loop."""
+        if not enabled(self.db):
+            if self.queue or self._held:
+                self.discard_all()
+            return
+        if self.queue and window(self.db) and not self._busy():
+            self._drain_one()
+        if self._should_patrol():
+            await self._heartbeat_async()
 
     def discard_all(self) -> None:
         """The switch went off: nothing may survive (ADR 0073)."""
@@ -831,15 +918,44 @@ class AssistantManager:
 
     def _heartbeat(self) -> None:
         """One idle patrol (ADR 0104): every enabled inspection content joins the
-        pending queue in list order, and the queue lets them into the session
-        one turn at a time, each with its own step and time budget. The first
-        starts at once; the rest wait in the queue dialog, where one can be
-        cancelled, until the turn before has ended. No new patrol starts while
-        any of them waits or runs, and the interval restarts when the last one
-        ends (ADR 0092)."""
+        pending queue in list order (items with a precheck_cmd that exits 0 with
+        no output are skipped at zero LLM token cost)."""
+        cwd = root(self.db)
         for item in inspection_items(self.db):
-            if item["enabled"]:
-                self._queue_append("inspection", item["text"], item["text"])
+            if not item["enabled"]:
+                continue
+            text = item["text"]
+            cmd = item.get("precheck_cmd") or ""
+            if cmd:
+                to = int(item.get("precheck_timeout_s") or PRECHECK_TIMEOUT_DEFAULT)
+                should_wake, suffix = run_precheck(cmd, cwd, to)
+                if not should_wake:
+                    self._precheck_skipped += 1
+                    log.info("sentinel precheck skipped inspection (0 tokens): %s", text.splitlines()[0][:60])
+                    continue
+                text = text + suffix
+            self._queue_append("inspection", text, text)
+        self._last_trigger = time.monotonic()
+        if self.queue:
+            self._drain_one()
+
+    async def _heartbeat_async(self) -> None:
+        """Async variant of `_heartbeat` running precheck commands in worker threads."""
+        cwd = root(self.db)
+        for item in inspection_items(self.db):
+            if not item["enabled"]:
+                continue
+            text = item["text"]
+            cmd = item.get("precheck_cmd") or ""
+            if cmd:
+                to = int(item.get("precheck_timeout_s") or PRECHECK_TIMEOUT_DEFAULT)
+                should_wake, suffix = await asyncio.to_thread(run_precheck, cmd, cwd, to)
+                if not should_wake:
+                    self._precheck_skipped += 1
+                    log.info("sentinel precheck skipped inspection (0 tokens): %s", text.splitlines()[0][:60])
+                    continue
+                text = text + suffix
+            self._queue_append("inspection", text, text)
         self._last_trigger = time.monotonic()
         if self.queue:
             self._drain_one()
@@ -920,6 +1036,7 @@ class AssistantManager:
             "model_sort": str(self.db.get_setting("assistant_model_sort") or "random"),
             "session_id": self.session_id(),
             "queue_length": len(self.queue),
+            "precheck_skipped": self._precheck_skipped,
             "next_patrol_at": self.next_patrol_at(),
             "running_task_ids": self.running_task_ids(),
             "in_window": window(self.db),

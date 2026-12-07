@@ -74,6 +74,74 @@ async def get_through_outlets(url: str, headers: dict[str, str], timeout: float 
 # plan requires it); other providers ignore a header they do not know.
 SESSION_HEADER = "x-opencode-session"
 
+# Per-model prompt cache protocol strategy.
+CACHE_STRATEGIES = ("auto", "openai_key", "anthropic", "off")
+
+
+def resolve_cache_strategy(model: dict) -> str:
+    """Resolve the active prompt-caching protocol for `model`.
+
+    - 'openai_key': sends OpenAI-standard `prompt_cache_key` in the request body.
+    - 'anthropic': attaches `cache_control: {"type": "ephemeral"}` breakpoints on
+      system prompt, last tool definition, and the tail message.
+    - 'off': sends neither (relies solely on provider implicit prefix caching).
+    - 'auto': conservatively enables 'anthropic' for Anthropic/OpenRouter-Claude
+      endpoints and 'openai_key' for OpenAI endpoints, leaving generic gateways
+      untouched so strict OpenAI-compatible servers never reject unknown fields.
+    """
+    raw = str(model.get("cache_strategy") or "auto").strip().lower()
+    if raw in ("openai_key", "anthropic", "off"):
+        return raw
+    base = str(model.get("base_url") or "").lower()
+    name = str(model.get("model") or "").lower()
+    if "anthropic" in base or ("openrouter.ai" in base and "claude" in name):
+        return "anthropic"
+    if "api.openai.com" in base:
+        return "openai_key"
+    return "off"
+
+
+def _mark_cache_control_message(msg: dict) -> dict:
+    """Return a shallow copy of `msg` with `cache_control: ephemeral` on its tail block."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content:
+            return msg
+        return {**msg, "content": [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]}
+    if isinstance(content, list) and content:
+        parts = list(content)
+        last = parts[-1]
+        if isinstance(last, dict):
+            parts[-1] = {**last, "cache_control": {"type": "ephemeral"}}
+            return {**msg, "content": parts}
+    return msg
+
+
+def apply_anthropic_cache_breakpoints(
+    wire: list[dict], tools: list[dict] | None
+) -> tuple[list[dict], list[dict] | None]:
+    """Attach ephemeral cache breakpoints without mutating caller objects.
+
+    Breakpoints are placed on:
+    1. System prompt (index 0 when role == 'system')
+    2. Last tool definition (covers the entire stable tools prefix)
+    3. Last non-system message with content (keeps multi-turn history cached)
+    """
+    out_msgs = list(wire)
+    if out_msgs and out_msgs[0].get("role") == "system":
+        out_msgs[0] = _mark_cache_control_message(out_msgs[0])
+    if len(out_msgs) >= 2:
+        for idx in range(len(out_msgs) - 1, 0, -1):
+            marked = _mark_cache_control_message(out_msgs[idx])
+            if marked is not out_msgs[idx]:
+                out_msgs[idx] = marked
+                break
+    out_tools = None
+    if tools:
+        out_tools = list(tools)
+        out_tools[-1] = {**out_tools[-1], "cache_control": {"type": "ephemeral"}}
+    return out_msgs, out_tools
+
 
 class LLMError(Exception):
     """One failed model call.
@@ -284,14 +352,21 @@ async def chat(
 
     Returns {"message": assistant message, "usage": {...} | None, "finish_reason": str | None}.
     """
+    wire = wire_messages(messages, model, images)
+    strategy = resolve_cache_strategy(model)
+    req_tools = tools
+    if strategy == "anthropic":
+        wire, req_tools = apply_anthropic_cache_breakpoints(wire, tools)
     body: dict[str, Any] = {
         "model": model["model"],
-        "messages": wire_messages(messages, model, images),
+        "messages": wire,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    if tools:
-        body["tools"] = tools
+    if strategy == "openai_key" and session_id:
+        body["prompt_cache_key"] = session_id
+    if req_tools:
+        body["tools"] = req_tools
         if tool_choice:
             body["tool_choice"] = tool_choice
     limit = max_tokens or model.get("max_output_tokens")
