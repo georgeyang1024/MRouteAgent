@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { fileFlags, fileParts, gitFlags, parseDiffText, recordLines } from '../src/changes.js'
+import { fileFlags, fileParts, gitDiffBlocks, gitFlags, recordLines } from '../src/changes.js'
 
 test('fileParts splits name and dir; a bare name has no dir', () => {
   assert.deepEqual(fileParts('/a/b/c.py'), { name: 'c.py', dir: '/a/b' })
@@ -25,13 +25,16 @@ test('recordLines of a huge record falls back to whole-block in/out instead of a
   assert.ok(lines.length > 0)
 })
 
-test('parseDiffText keeps +/-/space rows and @@ hunks, drops headers', () => {
+test('gitDiffBlocks: per-hunk lines with old/new start numbers, headers dropped', () => {
   const text = [
     'diff --git a/a.txt b/a.txt', 'index 111..222 100644', '--- a/a.txt', '+++ b/a.txt',
-    '@@ -1,2 +1,2 @@', ' one', '-two', '+2', '',
+    '@@ -1,2 +1,2 @@', ' one', '-two', '+2', '@@ -10 +10,2 @@', '+ten',
   ].join('\n')
-  const lines = parseDiffText(text)
-  assert.deepEqual(lines.map((l) => l.sign + l.text), ['h@@ -1,2 +1,2 @@', ' one', '-two', '+2'])
+  const blocks = gitDiffBlocks(text)
+  assert.equal(blocks.length, 2)
+  assert.deepEqual(blocks[0], { oldStart: 1, newStart: 1, lines: [
+    { sign: ' ', text: 'one' }, { sign: '-', text: 'two' }, { sign: '+', text: '2' } ] })
+  assert.deepEqual(blocks[1], { oldStart: 10, newStart: 10, lines: [{ sign: '+', text: 'ten' }] })
 })
 
 test('fileFlags of the backend file views', () => {

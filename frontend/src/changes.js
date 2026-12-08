@@ -21,18 +21,25 @@ export function recordLines(rec) {
 
 
 
-/** git diff（unified）文本 → diff 行。头部的 diff/index/---/+++ 行跳过，
- *  @@ hunk 头显示为 sign 'h'，供样式区分。 */
-export function parseDiffText(text) {
-  const out = []
+/** git diff（unified）文本 → 逐 hunk 的 diff 块：头部的 diff/index/---/+++ 行跳过，
+ *  每个 @@ hunk 一块，携带新旧起始行号供 diffHtml 的双列行号用。 */
+export function gitDiffBlocks(text) {
+  const blocks = []
+  let cur = null
   for (const line of (text || '').split('\n')) {
     if (/^(diff --git|index |--- |\+\+\+ |old mode|new mode|similarity index|rename )/.test(line)) continue
-    if (line.startsWith('@@')) { out.push({ sign: 'h', text: line }); continue }
+    if (line.startsWith('@@')) {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)?/.exec(line)
+      cur = { oldStart: m ? Number(m[1]) : null, newStart: m ? Number(m[2]) : null, lines: [] }
+      blocks.push(cur)
+      continue
+    }
+    if (!cur) continue
     if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) {
-      out.push({ sign: line[0] === ' ' ? ' ' : line[0], text: line.slice(1) })
+      cur.lines.push({ sign: line[0] === ' ' ? ' ' : line[0], text: line.slice(1) })
     }
   }
-  return out
+  return blocks
 }
 
 /** 会话文件列表行的徽标键（按优先级）：新文件/已被外部修改/不可重建/已应用/已撤回。 */

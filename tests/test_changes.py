@@ -84,6 +84,27 @@ def test_edit_call_with_edits_array_becomes_one_record_each(client, tmp_path):
     assert len(f["records"]) == 2
 
 
+def test_records_carry_start_lines_from_tool_results(client, tmp_path):
+    """edit 的起始行号来自 tool_result 结果尾句（与前端 DiffModal 同源）；
+    write 从第 1 行起；结果不在（老会话）时为 None，前端不展示行号。"""
+    sid = new_session(client, tmp_path)
+    db = client.state.db
+    (tmp_path / "c.txt").write_text("a\nb\nc\n", encoding="utf-8")
+    emit_edit(db, sid, tmp_path, "c.txt", "b", "B")
+    db.add_event(list(db.all("SELECT id FROM tasks WHERE session_id = ?", (sid,)))[-1]["id"],
+                 "tool_result", {"id": "c1", "output": "Successfully replaced 1 block(s) in x (line 2)."})
+    emit_shell(db, sid, tmp_path, "true")  # 无关调用，不产生记录
+    out = client.get(f"/api/sessions/{sid}/changes").json()
+    by_name = {Path(f["path"]).name: f for f in out["files"]}
+    assert by_name["c.txt"]["records"][0]["line"] == 2
+    assert out["shell_files"] == []
+    # 老会话：edit 结果事件不在，line 为 None
+    sid2 = new_session(client, tmp_path)
+    emit_edit(client.state.db, sid2, tmp_path, "c.txt", "a", "A")
+    f2 = client.get(f"/api/sessions/{sid2}/changes").json()["files"][0]
+    assert f2["records"][0]["line"] is None
+
+
 # -- 逐条撤回 -----------------------------------------------------------------
 
 def test_revert_record_reverses_only_that_record(client, tmp_path):
@@ -265,6 +286,8 @@ def test_shell_products_are_listed_but_unreconstructable(client, tmp_path):
     (tmp_path / "out.txt").write_text("hi\n", encoding="utf-8")
     (tmp_path / "gone.txt").write_text("x\n", encoding="utf-8")
     emit_shell(client.state.db, sid, tmp_path, "echo hi > out.txt")
+    # /dev/null 是设备不是产物：重定向与 rm 都不进列表（会话其实未改动）
+    emit_shell(client.state.db, sid, tmp_path, "true > /dev/null 2>&1")
     emit_shell(client.state.db, sid, tmp_path, "rm gone.txt")
     (tmp_path / "gone.txt").unlink()
     out = client.get(f"/api/sessions/{sid}/changes").json()

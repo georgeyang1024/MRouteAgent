@@ -3,7 +3,8 @@
 
 - 重放：会话各任务的 events（type=llm_call）里 edit/write 工具调用的参数，
   按 path 分组、按 events.id 升序得每个文件的改动记录；edit 的一次调用可含
-  edits 数组（fs.py 的 _coerce_edits），每个元素算一条记录。
+  edits 数组（fs.py 的 _coerce_edits），每个元素算一条记录；配套 tool_result
+  事件解析各处编辑的起始行，给前端 diff 块展示行号。
 - 状态：从当前磁盘内容反向应用未撤回的记录；edit 要求 newText 唯一出现，
   write 要求磁盘内容与记录内容一致。全部成功且首条是 write → 会话新建文件；
   中途遇到对既有文件的整体重写 → 原始内容不可重建（unknown）；任何一步对不上
@@ -48,8 +49,21 @@ def _args_of(call: dict) -> dict:
     return args if isinstance(args, dict) else {}
 
 
-def _edit_records(args: dict) -> list[dict]:
-    """edit 调用的参数 → 每个元素一条记录；兼容 edits 数组与顶层 oldText/newText。"""
+def _result_starts(output: Any) -> list[int] | None:
+    """edit 工具结果尾句的各处编辑起始行：'(lines 3, 7).' / '(line 3).'；
+    结果不在（老会话、出错）或解析不出时 None。与前端 util.js 的 editStartLines 同源。"""
+    if not isinstance(output, str):
+        return None
+    m = re.search(r"\((?:lines? )([\d,\s]+)\)\.$", output)
+    if not m:
+        return None
+    nums = [int(x) for x in m.group(1).replace(" ", "").split(",") if x]
+    return nums or None
+
+
+def _edit_records(args: dict, starts: list[int] | None = None) -> list[dict]:
+    """edit 调用的参数 → 每个元素一条记录；兼容 edits 数组与顶层 oldText/newText。
+    starts 是工具结果报告的各处编辑起始行（老会话没有结果时为 None，行号不展示）。"""
     edits = args.get("edits")
     if isinstance(edits, dict):
         edits = [edits]
@@ -57,8 +71,9 @@ def _edit_records(args: dict) -> list[dict]:
         edits = [{"oldText": args["oldText"], "newText": args["newText"]}]
     if not isinstance(edits, list):
         return []
-    return [{"tool": "edit", "oldText": e.get("oldText") or "", "newText": e.get("newText") or "", "content": None}
-            for e in edits if isinstance(e, dict) and isinstance(e.get("oldText"), str)]
+    return [{"tool": "edit", "oldText": e.get("oldText") or "", "newText": e.get("newText") or "", "content": None,
+             "line": starts[i] if starts and i < len(starts) else None}
+            for i, e in enumerate(edits) if isinstance(e, dict) and isinstance(e.get("oldText"), str)]
 
 
 def session_records(db, session_id: str) -> dict[str, list[dict]]:
@@ -71,12 +86,22 @@ def session_records(db, session_id: str) -> dict[str, list[dict]]:
     per_path: dict[str, list[dict]] = {}
     for task in tasks:
         events = db.all(
-            "SELECT id, ts, data FROM events WHERE task_id = ? AND type = 'llm_call' ORDER BY id", (task["id"],))
+            "SELECT id, ts, type, data FROM events WHERE task_id = ? AND type IN ('llm_call', 'tool_result') ORDER BY id",
+            (task["id"],))
+        results: dict[str, str] = {}  # 工具调用 id → 结果输出，供 edit 解析起始行
+        parsed = []
         for ev in events:
             try:
                 data = json.loads(ev["data"])
             except ValueError:
                 continue
+            if ev["type"] == "tool_result":
+                if isinstance(data.get("id"), str) and isinstance(data.get("output"), str):
+                    results[data["id"]] = data["output"]
+                continue
+            parsed.append((ev, data))
+        # 两遍：结果事件总在后头，先收齐再处理调用
+        for ev, data in parsed:
             for call in _calls_of(data):
                 name = (call.get("name") or "").strip()
                 args = _args_of(call)
@@ -84,8 +109,8 @@ def session_records(db, session_id: str) -> dict[str, list[dict]]:
                 if not isinstance(path_arg, str) or not path_arg:
                     continue
                 path = str(resolve_path(task["cwd"], path_arg))
-                recs = _edit_records(args) if name == "edit" else (
-                    [{"tool": "write", "oldText": None, "newText": None,
+                recs = _edit_records(args, _result_starts(results.get(call.get("id")))) if name == "edit" else (
+                    [{"tool": "write", "oldText": None, "newText": None, "line": 1,
                       "content": args.get("content") if isinstance(args.get("content"), str) else None}]
                     if name == "write" else [])
                 for rec in recs:
@@ -184,6 +209,8 @@ def _file_view(db, session_id: str, path: str, actions: list[dict]) -> dict:
         view_records.append({
             "index": i, "tool": rec["tool"], "ts": rec["ts"], "isNew": rec["isNew"],
             "reverted": is_rev, "absorbed": absorbed, "oversized": oversized,
+            # diff 块首行在文件里的起始行号（write 从 1 起；edit 来自工具结果），缺失时前端不展示
+            "line": rec.get("line"),
             # 超大的记录不给内容，前端只显示「无法预览」。
             **({} if oversized else {k: rec[k] for k in ("oldText", "newText", "content")}),
         })
@@ -380,9 +407,14 @@ def apply_edit(db, session_id: str, path: str, content: str, base: str | None = 
 # 命令产物启发式：shell 命令里改文件的路径（不可重建）
 # ---------------------------------------------------------------------------
 
+# 设备/伪文件系统下的路径不是命令产物（echo x > /dev/null 之类不进抽屉）。
+_PSEUDO_PREFIXES = ("/dev", "/proc", "/sys")
+
+
 def shell_products(db, session_id: str, known: set[str]) -> list[str]:
     """从 shell 类工具调用的 command 里提取候选路径：重定向、tee、cp/mv 的目标、
-    rm 的目标。只报磁盘上存在（rm 报已不存在）且不在会话记录里的文件；尽力而为。"""
+    rm 的目标。只报磁盘上存在的常规文件（/dev/null 这类设备不算；rm 报已不存在），
+    且不在会话记录里、不在 /dev /proc /sys 下；尽力而为。"""
     out: list[str] = []
     seen: set[str] = set()
     tasks = db.all("SELECT id, cwd FROM tasks WHERE session_id = ?", (session_id,))
@@ -402,9 +434,9 @@ def shell_products(db, session_id: str, known: set[str]) -> list[str]:
                     continue
                 for raw in _command_targets(command):
                     path = str(resolve_path(task["cwd"], raw))
-                    if path in known or path in seen:
+                    if path in known or path in seen or path.startswith(_PSEUDO_PREFIXES):
                         continue
-                    exists = Path(path).exists()
+                    exists = Path(path).is_file()
                     if exists or _kind_of(command, raw) == "rm":
                         seen.add(path)
                         out.append(path)

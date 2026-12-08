@@ -8,12 +8,13 @@ import { api } from '../api'
 import { t } from '../i18n'
 import { askConfirm } from '../confirm'
 import { diffHtml, fmtTime } from '../util'
-import { fileFlags, fileParts, gitFlags, parseDiffText, recordLines } from '../changes'
+import { fileFlags, fileParts, gitDiffBlocks, gitFlags, recordLines } from '../changes'
 
 const props = defineProps({ sessionId: { type: String, default: '' } })
 
+// 默认收起（2026-12-09 调整）：首次使用不自动弹出挡住会话框；用户展开过（存了 '0'）则保持展开。
 const folded = ref((() => {
-  try { return localStorage.getItem('chat.changesFolded') === '1' } catch { return false }
+  try { return localStorage.getItem('chat.changesFolded') !== '0' } catch { return true }
 })())
 
 // 本次抽屉打开期间的动作，收起时合并记一条汇总（ADR 0113；状态本身在每步
@@ -47,10 +48,12 @@ function parts(path) {
   return fileParts(path)
 }
 function recordHtml(rec) {
-  return diffHtml(recordLines(rec))
+  // rec.line 是工具结果报告的起始行号（write 从 1 起）；老会话没有结果时没有，不展示行号
+  return diffHtml(recordLines(rec), rec.line)
 }
 function gitHtml(f) {
-  return diffHtml(parseDiffText(f.diff))
+  // 逐 hunk 渲染，行号取自 @@ 头的新旧起始行
+  return gitDiffBlocks(f.diff).map((b) => diffHtml(b.lines, b.oldStart, b.newStart)).join('')
 }
 function recMeta(rec) {
   const head = tab.value === 'sess' ? `#${rec.index + 1} · ${t('chat.changesTool_' + rec.tool)} · ${fmtTime(rec.ts)}` : ''
@@ -118,6 +121,13 @@ function startEdit() {
   mode.value = 'edit'
 }
 const dirty = computed(() => mode.value === 'edit' && selected.value && draft.value !== (base.value ?? ''))
+// 编辑全文的行号栏：行数随内容变化；空内容也至少 1 行（textarea 总有一行）。
+const editLines = computed(() => draft.value.split('\n').length)
+const editorEl = ref(null)   // 同步行号栏滚动用
+const gutterEl = ref(null)
+function syncGutter() {
+  if (gutterEl.value && editorEl.value) gutterEl.value.scrollTop = editorEl.value.scrollTop
+}
 
 async function revertRecord(rec) {
   if (!(await askConfirm({
@@ -152,7 +162,9 @@ async function applyEdit() {
   }))) return
   try {
     const body = { path: sel.value, content: draft.value, base: base.value }
-    await api.post(`/sessions/${props.sessionId}/changes/${isRepo ? 'git-changes/apply' : 'changes/apply'}`, body)
+    // 仓库 tab 的写回路由是 /git-changes/apply，不带 changes/ 前缀（先前拼成 /changes/git-changes/apply 一直 404）
+    const url = isRepo ? `/sessions/${props.sessionId}/git-changes/apply` : `/sessions/${props.sessionId}/changes/apply`
+    await api.post(url, body)
     turn.applies.push({ path: sel.value })
     mode.value = 'diff'
     await load()
@@ -240,7 +252,11 @@ const editDisabled = computed(() => !selected.value || selected.value.current ==
         <p v-if="error" class="changes-note warn">{{ error }}</p>
 
         <template v-if="selected && mode === 'edit'">
-          <textarea class="changes-editor" v-model="draft" spellcheck="false"></textarea>
+          <div class="changes-editor-wrap">
+            <div ref="gutterEl" class="changes-gutter" aria-hidden="true"><span v-for="n in editLines" :key="n">{{ n }}</span></div>
+            <!-- wrap=off：长行不软换行，行号才始终对得上 -->
+            <textarea ref="editorEl" class="changes-editor" v-model="draft" spellcheck="false" wrap="off" @scroll="syncGutter"></textarea>
+          </div>
         </template>
         <div v-else-if="selected && tab === 'sess'" class="changes-flow">
           <div v-for="rec in selected.records" :key="rec.index" class="changes-block" :class="{ reverted: rec.reverted }">
@@ -255,7 +271,7 @@ const editDisabled = computed(() => !selected.value || selected.value.current ==
           </div>
           <p v-if="!selected.records.length" class="muted small" style="padding: 8px 12px">{{ t('chat.changesNoRecords') }}</p>
         </div>
-        <div v-else-if="selected" class="changes-flow">
+        <div v-else-if="selected" class="changes-flow changes-flow-full">
           <div class="changes-block">
             <div class="changes-block-head">
               <span class="meta">{{ t('chat.changesWorktree') }}</span>

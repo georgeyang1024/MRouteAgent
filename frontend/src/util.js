@@ -229,16 +229,17 @@ export function editStartLines(output) {
 
 /** HTML of a lineDiff result for v-html: one span per line, removed and added
     lines coloured. With a starting line number, each row gets two gutter
-    numbers — the line in the old file and in the new one: a removed row fills
-    only the first, an added row only the second, a context row both. Everything
-    is escaped, so the content is inert. */
-export function diffHtml(lines, start) {
+    numbers — the line in the old file and in the new one (a removed row fills
+    only the first, an added row only the second, a context row both; pass
+    separate old/new starts for a unified diff's hunks). Everything is escaped,
+    so the content is inert. */
+export function diffHtml(lines, oldStart, newStart = oldStart) {
   const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const row = (cls, mark, text, old, cur) => {
-    const nos = start == null ? '' : `<span class="no">${old}</span><span class="no">${cur}</span>`
+    const nos = oldStart == null ? '' : `<span class="no">${old}</span><span class="no">${cur}</span>`
     return `<span class="ln${cls}">${nos}${mark} ${esc(text)}</span>`
   }
-  let oldN = start, newN = start
+  let oldN = oldStart, newN = newStart
   return lines.map((l) => {
     const cls = l.sign === '-' ? ' del' : l.sign === '+' ? ' add' : ''
     const mark = l.sign === ' ' ? ' ' : l.sign
