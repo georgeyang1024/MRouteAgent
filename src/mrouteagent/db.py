@@ -198,6 +198,13 @@ CREATE TABLE IF NOT EXISTS tokens (
   webhook INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, id);
+-- Action records for the "changes drawer" (spec 0113 / ADR 0113): one row per revert (per record, per file, or edit apply) performed on a session. ts = time, data = JSON text.
+CREATE TABLE IF NOT EXISTS changes_actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  ts REAL NOT NULL,
+  data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS model_usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts REAL NOT NULL,

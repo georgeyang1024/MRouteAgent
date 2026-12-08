@@ -15,6 +15,7 @@ import DirPicker from '../components/DirPicker.vue'
 import ImageThumb from '../components/ImageThumb.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
+import ChangesDrawer from '../components/ChangesDrawer.vue'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
 import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
@@ -2677,6 +2678,8 @@ async function confirmPurge() {
         </form>
       </template>
     </section>
+    <!-- 改动抽屉（spec 0113）：悬浮在右侧，跟随当前选中的会话 -->
+    <ChangesDrawer :session-id="id" />
   </div>
   <!-- The new conversation's settings, asked for before it is created. A click
        outside closes it without creating anything; nothing is lost but the form.

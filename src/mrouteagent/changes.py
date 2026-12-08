@@ -1,0 +1,580 @@
+"""改动抽屉的后端（spec 0113 / ADR 0113）：会话改动重放、逐条/整文件撤回、
+应用编辑、命令产物启发式、仓库改动（git）与动作记录。
+
+- 重放：会话各任务的 events（type=llm_call）里 edit/write 工具调用的参数，
+  按 path 分组、按 events.id 升序得每个文件的改动记录；edit 的一次调用可含
+  edits 数组（fs.py 的 _coerce_edits），每个元素算一条记录。
+- 状态：从当前磁盘内容反向应用未撤回的记录；edit 要求 newText 唯一出现，
+  write 要求磁盘内容与记录内容一致。全部成功且首条是 write → 会话新建文件；
+  中途遇到对既有文件的整体重写 → 原始内容不可重建（unknown）；任何一步对不上
+  → conflict（文件被外部改过）。整体语义见 ADR 0113。
+- 写盘与 edit 工具同口径：保留 BOM 与 CRLF，按 LF 归一后的文本做替换。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from .tools.fs import resolve_path
+
+# 超过这个字节数的文件/记录内容不再预览、不允许操作（代码常量，spec 0113）。
+OVERSIZED_BYTES = 200 * 1024
+
+# shell 里改文件的原语，用于命令产物启发式（尽力而为，漏检可接受）。
+_SHELL_TOOLS = {"bash", "powershell", "bash_background", "powershell_background"}
+
+
+# ---------------------------------------------------------------------------
+# 重放：会话 → 每个文件的改动记录
+# ---------------------------------------------------------------------------
+
+def _calls_of(data: dict) -> list[dict]:
+    calls = data.get("tool_calls")
+    return calls if isinstance(calls, list) else []
+
+
+def _args_of(call: dict) -> dict:
+    args = call.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return {}
+    return args if isinstance(args, dict) else {}
+
+
+def _edit_records(args: dict) -> list[dict]:
+    """edit 调用的参数 → 每个元素一条记录；兼容 edits 数组与顶层 oldText/newText。"""
+    edits = args.get("edits")
+    if isinstance(edits, dict):
+        edits = [edits]
+    if not isinstance(edits, list) and isinstance(args.get("oldText"), str) and isinstance(args.get("newText"), str):
+        edits = [{"oldText": args["oldText"], "newText": args["newText"]}]
+    if not isinstance(edits, list):
+        return []
+    return [{"tool": "edit", "oldText": e.get("oldText") or "", "newText": e.get("newText") or "", "content": None}
+            for e in edits if isinstance(e, dict) and isinstance(e.get("oldText"), str)]
+
+
+def session_records(db, session_id: str) -> dict[str, list[dict]]:
+    """重放会话全部任务的 llm_call 事件，返回 {绝对路径: [记录]}。
+
+    记录按 (events.id, tool_calls 下标, edits 下标) 排序，即模型实际执行的顺序；
+    首条是 write 的文件视为会话内新建（isNew）。
+    """
+    tasks = db.all("SELECT id, cwd FROM tasks WHERE session_id = ? ORDER BY created_at, id", (session_id,))
+    per_path: dict[str, list[dict]] = {}
+    for task in tasks:
+        events = db.all(
+            "SELECT id, ts, data FROM events WHERE task_id = ? AND type = 'llm_call' ORDER BY id", (task["id"],))
+        for ev in events:
+            try:
+                data = json.loads(ev["data"])
+            except ValueError:
+                continue
+            for call in _calls_of(data):
+                name = (call.get("name") or "").strip()
+                args = _args_of(call)
+                path_arg = args.get("path")
+                if not isinstance(path_arg, str) or not path_arg:
+                    continue
+                path = str(resolve_path(task["cwd"], path_arg))
+                recs = _edit_records(args) if name == "edit" else (
+                    [{"tool": "write", "oldText": None, "newText": None,
+                      "content": args.get("content") if isinstance(args.get("content"), str) else None}]
+                    if name == "write" else [])
+                for rec in recs:
+                    per_path.setdefault(path, []).append({"ts": ev["ts"], **rec})
+    for records in per_path.values():
+        is_new = records[0]["tool"] == "write"
+        for rec in records:
+            rec["isNew"] = is_new
+    return per_path
+
+
+# ---------------------------------------------------------------------------
+# 与 edit 工具同口径的读写（保留 BOM / CRLF，替换在 LF 归一文本上做）
+# ---------------------------------------------------------------------------
+
+def _read_like_edit(path: Path) -> tuple[str, bool, bool] | None:
+    """返回 (LF 归一文本, bom, crlf)；不是可读 UTF-8 文本时返回 None。"""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    try:
+        text = raw[len(b"\xef\xbb\xbf") if bom else 0:].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    crlf = "\r\n" in text
+    return text.replace("\r\n", "\n"), bom, crlf
+
+
+def _write_like_edit(path: Path, text: str, bom: bool, crlf: bool) -> None:
+    data = text.replace("\n", "\r\n") if crlf else text
+    path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + data.encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# 状态：反向应用未撤回的记录
+# ---------------------------------------------------------------------------
+
+def _reverse_state(records: list[dict], reverted: set[int], disk_text: str) -> dict:
+    """判定文件状态，返回 {"status": "ok"|"conflict"|"unknown", "original": str|None, "isNew": bool}。
+
+    - 会话新建（首条是 write）：从创建内容正向重放未撤回的记录，磁盘不一致即 conflict；
+      ok 时 original 为 None，整文件撤回=删除文件。
+    - 既有文件（首条是 edit）：从磁盘反向回退未撤回的记录，edit 要求 newText 唯一出现；
+      中途遇到对既有文件的整体重写 → 记录仍能解释磁盘现状，但改动前内容不可重建（unknown）。
+    - 任何一步对不上 → conflict（文件在改动之后又被外部修改）。
+    """
+    if records[0]["tool"] == "write":  # 会话内新建：正向重放
+        content = records[0]["content"]
+        for i in range(1, len(records)):
+            if i in reverted:
+                continue
+            rec = records[i]
+            if rec["tool"] == "edit":
+                if content.count(rec["oldText"]) != 1:
+                    return {"status": "conflict", "original": None, "isNew": True}
+                content = content.replace(rec["oldText"], rec["newText"], 1)
+            else:
+                content = rec["content"]
+        if disk_text != content:
+            return {"status": "conflict", "original": None, "isNew": True}
+        return {"status": "ok", "original": None, "isNew": True}
+    current = disk_text
+    for i in range(len(records) - 1, -1, -1):
+        if i in reverted:
+            continue
+        rec = records[i]
+        if rec["tool"] == "edit":
+            count = current.count(rec["newText"])
+            if count != 1:
+                return {"status": "conflict", "original": None, "isNew": False}
+            current = current.replace(rec["newText"], rec["oldText"], 1)
+        else:  # 对既有文件的整体重写：磁盘一致则继续，但改动前内容不可重建
+            if current != rec["content"]:
+                return {"status": "conflict", "original": None, "isNew": False}
+            return {"status": "unknown", "original": None, "isNew": False}
+    return {"status": "ok", "original": current, "isNew": False}
+
+
+def _file_view(db, session_id: str, path: str, actions: list[dict]) -> dict:
+    """一个文件的完整视图：记录（含 reverted 标记）+ 状态 + 原始内容。"""
+    records = session_records(db, session_id).get(path, [])
+    last_apply = _last_apply_ts(actions, path)
+    reverted = _effective_reverted(actions, path, records)
+    view_records = []
+    live = False
+    for i, rec in enumerate(records):
+        text_len = max(len(rec.get("oldText") or ""), len(rec.get("newText") or ""),
+                       len(rec.get("content") or ""))
+        oversized = text_len > OVERSIZED_BYTES
+        absorbed = last_apply is not None and rec["ts"] < last_apply
+        is_rev = i in reverted
+        if not is_rev and not absorbed:
+            live = True
+        view_records.append({
+            "index": i, "tool": rec["tool"], "ts": rec["ts"], "isNew": rec["isNew"],
+            "reverted": is_rev, "absorbed": absorbed, "oversized": oversized,
+            # 超大的记录不给内容，前端只显示「无法预览」。
+            **({} if oversized else {k: rec[k] for k in ("oldText", "newText", "content")}),
+        })
+    read = _read_like_edit(Path(path))
+    current = None
+    if read is None:
+        state = {"status": "gone", "original": None, "isNew": records[0]["isNew"] if records else False}
+    else:
+        text, _bom, _crlf = read
+        # 编辑全文需要磁盘现状；超大文件不给内容，前端只显示「无法预览」。
+        if len(text.encode("utf-8")) <= OVERSIZED_BYTES:
+            current = text
+        if not live:
+            # 全部记录都已撤回或被应用编辑吸收：状态以磁盘为准。
+            if last_apply is not None:
+                state = {"status": "applied", "original": None, "isNew": records[0]["isNew"]}
+            else:
+                state = {"status": "ok", "original": text, "isNew": records[0]["isNew"]}
+        else:
+            state = _reverse_state(records, reverted, text)
+    return {"path": path, "isNew": state["isNew"], "status": state["status"],
+            "original": state["original"], "current": current, "records": view_records}
+
+
+# ---------------------------------------------------------------------------
+# 动作记录（changes_actions 表）：抽屉收起时合并记一条
+# ---------------------------------------------------------------------------
+
+def log_action(db, session_id: str, data: dict) -> None:
+    db.execute("INSERT INTO changes_actions(session_id, ts, data) VALUES(?, ?, ?)",
+               (session_id, time.time(), json.dumps(data, ensure_ascii=False)))
+
+
+def get_actions(db, session_id: str) -> list[dict]:
+    out = []
+    for row in db.all("SELECT data FROM changes_actions WHERE session_id = ? ORDER BY id", (session_id,)):
+        try:
+            item = json.loads(row["data"])
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+def _reverted_indexes(actions: list[dict], path: str) -> set[int]:
+    """动作记录里把这个文件撤到第几条：{记录序号}。"""
+    out: set[int] = set()
+    for action in actions:
+        for rev in action.get("reverts") or []:
+            if isinstance(rev, dict) and rev.get("path") == path and isinstance(rev.get("index"), int):
+                out.add(rev["index"])
+    return out
+
+
+def _last_apply_ts(actions: list[dict], path: str) -> float | None:
+    """这个文件最近一次被「应用编辑」的时间；没有则 None。"""
+    out = None
+    for action in actions:
+        for app in action.get("applies") or []:
+            if isinstance(app, dict) and app.get("path") == path and isinstance(app.get("ts"), (int, float)):
+                out = max(out or 0, app["ts"])
+    return out
+
+
+def _effective_reverted(actions: list[dict], path: str, records: list[dict]) -> set[int]:
+    """对状态计算而言「已不存在」的记录序号：显式撤回的，加上被后来某次
+    应用编辑吸收的（时间早于最近一次应用的记录——那次写入以磁盘为准）。"""
+    out = _reverted_indexes(actions, path)
+    last_apply = _last_apply_ts(actions, path)
+    if last_apply is not None:
+        for i, rec in enumerate(records):
+            if rec["ts"] < last_apply:
+                out.add(i)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 会话改动总览
+# ---------------------------------------------------------------------------
+
+def session_changes(db, session_id: str) -> dict:
+    files = [ _file_view(db, session_id, path, get_actions(db, session_id))
+              for path in sorted(session_records(db, session_id)) ]
+    known = {f["path"] for f in files}
+    return {"files": files, "shellFiles": shell_products(db, session_id, known)}
+
+
+# ---------------------------------------------------------------------------
+# 撤回 / 应用
+# ---------------------------------------------------------------------------
+
+def revert_record(db, session_id: str, path: str, index: int) -> tuple[bool, str, int]:
+    """逐条撤回：edit 记录要求 newText 在当前磁盘内容中唯一出现；write 记录
+    只允许会话新建文件的那条（=删除文件）。成功返回 (True, "")。"""
+    actions = get_actions(db, session_id)
+    records = session_records(db, session_id).get(path, [])
+    if index < 0 or index >= len(records):
+        return False, "record index out of range", 404
+    if index in _effective_reverted(actions, path, records):
+        return False, "该条已撤回过", 409
+    rec = records[index]
+    read = _read_like_edit(Path(path))
+    if read is None:
+        if rec["tool"] == "write" and rec["isNew"]:
+            return True, "", 200  # 文件已经不在，视为已撤回
+        return False, "文件不在磁盘上或不是可编辑文本", 409
+    text, bom, crlf = read
+    if rec["tool"] == "edit":
+        if text.count(rec["newText"]) != 1:
+            return False, "文件内容与该条改动对不上（可能被外部修改），已拒绝撤回", 409
+        _write_like_edit(Path(path), text.replace(rec["newText"], rec["oldText"], 1), bom, crlf)
+        log_action(db, session_id, {"reverts": [{"path": path, "index": index}], "applies": []})
+        return True, "", 200
+    if rec["isNew"]:
+        if text != rec["content"]:
+            return False, "文件内容与该条改动对不上（可能被外部修改），已拒绝撤回", 409
+        Path(path).unlink(missing_ok=True)
+        log_action(db, session_id, {"reverts": [{"path": path, "index": index}], "applies": []})
+        return True, "", 200
+    return False, "模型对既有文件整体重写过，无法单条撤回；请整文件撤回或直接编辑", 409
+
+
+def revert_file(db, session_id: str, path: str) -> tuple[bool, str, int]:
+    """整文件撤回：反向应用全部未撤回记录；会话新建的文件直接删除。"""
+    actions = get_actions(db, session_id)
+    records = session_records(db, session_id).get(path, [])
+    if not records:
+        return False, "该文件没有本会话的改动记录", 404
+    read = _read_like_edit(Path(path))
+    if read is None:
+        return False, "文件不在磁盘上或不是可编辑文本", 409
+    text, bom, crlf = read
+    effective = _effective_reverted(actions, path, records)
+    if not [i for i in range(len(records)) if i not in effective]:
+        return False, "没有可撤回的改动", 409
+    state = _reverse_state(records, effective, text)
+    if state["status"] == "conflict":
+        return False, "文件在改动之后又被外部修改过，已拒绝撤回", 409
+    if state["status"] == "unknown":
+        return False, "模型对该文件整体重写过，会话改动前的内容不可重建", 409
+    if state["isNew"]:
+        Path(path).unlink(missing_ok=True)
+    else:
+        _write_like_edit(Path(path), state["original"], bom, crlf)
+    # 整文件撤回 = 把全部未撤记录都记为已撤，重放从此把它们当作已不存在。
+    log_action(db, session_id, {"reverts": [{"path": path, "index": i} for i in range(len(records)) if i not in effective],
+                                "applies": []})
+    return True, "", 200
+
+
+def apply_edit(db, session_id: str, path: str, content: str, base: str | None = None) -> tuple[bool, str, int]:
+    """应用编辑：把提交的内容写回。仅接受会话记录里或仓库改动里的路径；
+    会话路径写回前校验磁盘仍与重放状态一致（否则外部改过，409）；
+    记录已被吸收（applied 状态）的文件没有重放基线，改用 base 比对
+    （编辑器打开时看到的磁盘内容）。"""
+    if base is not None:
+        read0 = _read_like_edit(Path(path))
+        if read0 is not None and read0[0] != base:
+            return False, "文件在打开之后又被外部修改过，已拒绝应用编辑", 409
+    known = set(session_records(db, session_id))
+    if path not in known:  # 仓库改动里的路径也接受，见 git_changes
+        git = git_changes(db, session_id)
+        if not git.get("repo") or path not in {f["path"] for f in git["files"]}:
+            return False, "该路径不在本会话的改动或仓库改动里", 400
+    records = session_records(db, session_id)
+    p = Path(path)
+    if path in known:
+        read = _read_like_edit(p)
+        if read is None:
+            return False, "文件不在磁盘上或不是可编辑文本", 409
+        text, _bom, _crlf = read
+        effective = _effective_reverted(get_actions(db, session_id), path, records[path])
+        live = [i for i in range(len(records[path])) if i not in effective]
+        if live:  # 没有未吸收的记录时（状态 applied）没有基线可比，直接接受编辑
+            state = _reverse_state(records[path], effective, text)
+            if state["status"] == "conflict":
+                return False, "文件在改动之后又被外部修改过，已拒绝应用编辑", 409
+    try:
+        read = _read_like_edit(p)
+        if read is None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8", newline="")
+        else:
+            _write_like_edit(p, content.replace("\r\n", "\n"), *read[1:])
+    except OSError as e:
+        return False, f"写回失败：{e}", 409
+    # 应用编辑立即记一条：此后这个文件的状态以磁盘为准（记录成历史，状态 applied）。
+    log_action(db, session_id, {"reverts": [], "applies": [{"path": path, "ts": time.time()}]})
+    return True, "", 200
+
+
+# ---------------------------------------------------------------------------
+# 命令产物启发式：shell 命令里改文件的路径（不可重建）
+# ---------------------------------------------------------------------------
+
+def shell_products(db, session_id: str, known: set[str]) -> list[str]:
+    """从 shell 类工具调用的 command 里提取候选路径：重定向、tee、cp/mv 的目标、
+    rm 的目标。只报磁盘上存在（rm 报已不存在）且不在会话记录里的文件；尽力而为。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    tasks = db.all("SELECT id, cwd FROM tasks WHERE session_id = ?", (session_id,))
+    for task in tasks:
+        events = db.all(
+            "SELECT data FROM events WHERE task_id = ? AND type = 'llm_call' ORDER BY id", (task["id"],))
+        for ev in events:
+            try:
+                data = json.loads(ev["data"])
+            except ValueError:
+                continue
+            for call in _calls_of(data):
+                if (call.get("name") or "").strip() not in _SHELL_TOOLS:
+                    continue
+                command = _args_of(call).get("command")
+                if not isinstance(command, str):
+                    continue
+                for raw in _command_targets(command):
+                    path = str(resolve_path(task["cwd"], raw))
+                    if path in known or path in seen:
+                        continue
+                    exists = Path(path).exists()
+                    if exists or _kind_of(command, raw) == "rm":
+                        seen.add(path)
+                        out.append(path)
+    return out
+
+
+def _kind_of(command: str, raw: str) -> str:
+    i = command.rfind(raw)
+    head = command[:i].rsplit(maxsplit=1)
+    return head[-1] if head else ""
+
+
+def _command_targets(command: str) -> list[str]:
+    """一条命令里的候选目标路径（去引号；顺序保持，供 _kind_of 找上下文）。"""
+    out: list[tuple[str, str]] = []  # (kind, raw)
+    for m in re.finditer(r'(?:>>?|tee)\s*(?:&\d\s*)?[\'"]?([^\s\'";|&]+)[\'"]?', command):
+        out.append(("redir", m.group(1)))
+    for verb in ("cp", "mv"):
+        for m in re.finditer(rf'(?:^|;|&&|\|\|)\s*{verb}\s+(?:-\S+\s+)*(\S+)\s+(\S+)', command):
+            out.append((verb, m.group(2)))
+    for m in re.finditer(r'(?:^|;|&&|\|\|)\s*rm\s+(?:-\S+\s+)*(\S+)', command):
+        out.append(("rm", m.group(1)))
+    return [raw for _kind, raw in out]
+
+
+# ---------------------------------------------------------------------------
+# 仓库改动（git）
+# ---------------------------------------------------------------------------
+
+def _git(root: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=timeout)
+
+
+def repo_root(cwd: str) -> str | None:
+    try:
+        proc = _git(cwd, "rev-parse", "--show-toplevel")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout.decode("utf-8", "replace").strip() or None if proc.returncode == 0 else None
+
+
+def git_changes(db, session_id: str) -> dict:
+    """工作区全部未忽略改动：已跟踪（暂存/未暂存）与未跟踪文件，含 diff 文本。"""
+    session = db.get_session(session_id)
+    if not session:
+        return {"repo": False, "root": None, "files": []}
+    root = repo_root(session["cwd"])
+    if not root:
+        return {"repo": False, "root": None, "files": []}
+    try:
+        status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    except (OSError, subprocess.TimeoutExpired):
+        return {"repo": False, "root": root, "files": []}
+    files: list[dict] = []
+    tokens = status.stdout.decode("utf-8", "replace").split("\0")
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        xy, path = token[:2], token[3:]
+        if xy[0] in "RC":  # 重命名在 -z 输出里跟一个原始路径
+            i += 2
+        else:
+            i += 1
+        if "R" in xy or "C" in xy:
+            staged = True
+        else:
+            staged = xy[0] not in " ?!"
+        untracked = xy == "??"
+        files.append(_git_file_view(root, path, staged=staged, untracked=untracked))
+    return {"repo": True, "root": root, "files": files}
+
+
+def _git_file_view(root: str, path: str, staged: bool, untracked: bool) -> dict:
+    full = Path(root) / path
+    view = {"path": str(full), "staged": staged, "untracked": untracked,
+            "binary": False, "oversized": False, "diff": ""}
+    if untracked:
+        size = full.stat().st_size if full.is_file() else 0
+        if size > OVERSIZED_BYTES:
+            view["oversized"] = True
+            return view
+        raw = full.read_bytes() if full.is_file() else b""
+        if b"\x00" in raw[:8192]:
+            view["binary"] = True
+            return view
+        text = raw.decode("utf-8", "replace")
+        view["current"] = text
+        view["diff"] = "".join(f"+{line}\n" for line in text.split("\n") if line != "")
+        return view
+    try:
+        proc = _git(root, "diff", "HEAD", "--numstat", "--", path)
+        line = proc.stdout.decode("utf-8", "replace").strip().split("\t")
+        if proc.returncode == 0 and line and line[0] == "-":  # numstat 的 - 表示二进制
+            view["binary"] = True
+            return view
+        proc = _git(root, "diff", "HEAD", "--", path)
+    except (OSError, subprocess.TimeoutExpired):
+        return view
+    diff = proc.stdout.decode("utf-8", "replace")
+    if len(diff.encode("utf-8")) > OVERSIZED_BYTES:
+        view["oversized"] = True
+        return view
+    view["diff"] = diff
+    # 编辑全文需要磁盘现状（超大/二进制不给）。
+    read = _read_like_edit(full)
+    if read is not None and len(read[0].encode("utf-8")) <= OVERSIZED_BYTES:
+        view["current"] = read[0]
+    return view
+
+
+def git_discard(db, session_id: str, path: str) -> tuple[bool, str, int]:
+    """丢弃一个文件的工作区改动：已跟踪恢复到 HEAD（含暂存区），未跟踪删除。"""
+    session = db.get_session(session_id)
+    if not session:
+        return False, "session not found", 404
+    root = repo_root(session["cwd"])
+    if not root:
+        return False, "不是 git 仓库", 400
+    full = Path(path)
+    if not full.is_absolute() or Path(root).resolve() not in full.resolve().parents:
+        return False, "路径不在仓库里", 400
+    try:
+        proc = _git(root, "status", "--porcelain=v1", "-z", "--", full.relative_to(Path(root)))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False, "git 查询失败", 409
+    token = proc.stdout.decode("utf-8", "replace").split("\0")[0]
+    if not token:
+        return False, "该文件没有未提交改动", 409
+    if token[:2] == "??":
+        try:
+            full.unlink(missing_ok=True)
+        except OSError as e:
+            return False, f"删除失败：{e}", 409
+        return True, "", 200
+    try:
+        proc = _git(root, "restore", "--source=HEAD", "--staged", "--worktree", "--",
+                    full.relative_to(Path(root)))
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "git restore 失败", 409
+    if proc.returncode != 0:
+        return False, proc.stderr.decode("utf-8", "replace").strip() or "git restore 失败", 409
+    return True, "", 200
+
+
+def git_apply(db, session_id: str, path: str, content: str) -> tuple[bool, str, int]:
+    """仓库侧的文档编辑：把内容写回工作区文件（不动暂存区）。"""
+    session = db.get_session(session_id)
+    if not session:
+        return False, "session not found", 404
+    root = repo_root(session["cwd"])
+    if not root:
+        return False, "不是 git 仓库", 400
+    full = Path(path)
+    if not full.is_absolute() or Path(root).resolve() not in full.resolve().parents:
+        return False, "路径不在仓库里", 400
+    try:
+        proc = _git(root, "status", "--porcelain=v1", "-z", "--", full.relative_to(Path(root)))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False, "git 查询失败", 409
+    if not proc.stdout.decode("utf-8", "replace").split("\0")[0]:
+        return False, "该文件没有未提交改动", 409
+    read = _read_like_edit(full)
+    try:
+        if read is None:
+            full.write_text(content, encoding="utf-8", newline="")
+        else:
+            _write_like_edit(full, content.replace("\r\n", "\n"), *read[1:])
+    except OSError as e:
+        return False, f"写回失败：{e}", 409
+    return True, "", 200

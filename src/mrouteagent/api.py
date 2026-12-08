@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import SERVER_NAME, __version__, asr, attachments, assistant, files, integrations, llm, ocr, skills
+from . import SERVER_NAME, __version__, asr, attachments, assistant, changes, files, integrations, llm, ocr, skills
 from . import modelimport
 from . import project_mcp
 from . import schedules as sched
@@ -322,6 +322,26 @@ class SessionIn(SessionUpdateIn):
     # "last" pins the session to the last-used model (ADR 0027), a snapshot of
     # settings.last_chat_model_id taken when the conversation is created.
     last_model: bool | None = None
+
+
+# 改动抽屉的请求体（spec 0113）：路径必须给；逐条撤回带记录序号；应用带全文；收起带动作汇总。
+class ChangesPathIn(BaseModel):
+    path: str
+
+class ChangesRevertIn(BaseModel):
+    path: str
+    index: int
+
+class ChangesApplyIn(BaseModel):
+    path: str
+    content: str
+    # 编辑器打开时看到的磁盘内容：给了就多一道外部修改检测（磁盘 ≠ base → 409），
+    # 对记录已吸收（applied 状态）的文件是唯一可用的检测手段。
+    base: str | None = None
+
+class ChangesCloseIn(BaseModel):
+    reverts: list[dict] = []  # [{path, index}]：逐条撤回（整文件撤回=该文件全部未撤序号）
+    applies: list[dict] = []  # [{path}]
 
 
 # The settings fields of both bodies, everything but the working directory: what
@@ -772,6 +792,75 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             "mcp_json": mcp_json,
             "mcp_json_exists": os.path.isfile(mcp_json),
         }
+
+    # -- 改动抽屉（spec 0113）：会话改动的重放与撤回、仓库改动。读打开，写靠中间件的令牌 --
+    @api.get("/sessions/{session_id}/changes")
+    def session_changes_view(session_id: str):
+        session = db.get_session(session_id)
+        if not session:
+            raise HTTPException(404, "session not found")
+        return changes.session_changes(db, session_id)
+
+    @api.post("/sessions/{session_id}/changes/revert-record")
+    def session_revert_record(session_id: str, body: ChangesRevertIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.revert_record(db, session_id, body.path, body.index)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/changes/revert-file")
+    def session_revert_file(session_id: str, body: ChangesPathIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.revert_file(db, session_id, body.path)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/changes/apply")
+    def session_apply_edit(session_id: str, body: ChangesApplyIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.apply_edit(db, session_id, body.path, body.content, body.base)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/changes/close")
+    def session_changes_close(session_id: str, body: ChangesCloseIn):
+        """抽屉收起时把本次的逐条撤回与应用合并记一条动作（ADR 0113）。"""
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        # 状态在每步撤回/应用时已立即入库；这条只是人可读的汇总（ADR 0113）。
+        changes.log_action(db, session_id, {"summary": True, "reverts": body.reverts, "applies": body.applies})
+        return {"ok": True}
+
+    @api.get("/sessions/{session_id}/git-changes")
+    def session_git_changes(session_id: str):
+        session = db.get_session(session_id)
+        if not session:
+            raise HTTPException(404, "session not found")
+        return changes.git_changes(db, session_id)
+
+    @api.post("/sessions/{session_id}/git-changes/discard")
+    def session_git_discard(session_id: str, body: ChangesPathIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.git_discard(db, session_id, body.path)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/git-changes/apply")
+    def session_git_apply(session_id: str, body: ChangesApplyIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.git_apply(db, session_id, body.path, body.content)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
 
     @api.get("/sessions/{session_id}/skills")
     def session_skills(session_id: str):

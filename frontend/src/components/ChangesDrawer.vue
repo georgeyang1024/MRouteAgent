@@ -1,0 +1,277 @@
+<script setup>
+// 改动抽屉（spec 0113 / ADR 0113）：会话框右侧悬浮、可收起；顶部「会话改动 /
+// 仓库改动」两个 tab，左侧改动文件列表，右侧统一 diff 流（多条记录逐块、逐条
+// 可撤回），「编辑全文」切换单栏编辑器，底部撤回/应用按钮。收起交互镜像左侧
+// 会话列表（chat.changesFolded）。跟随左侧选中的会话，切换会话即重建。
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { api } from '../api'
+import { t } from '../i18n'
+import { askConfirm } from '../confirm'
+import { diffHtml, fmtTime } from '../util'
+import { fileFlags, fileParts, gitFlags, parseDiffText, recordLines } from '../changes'
+
+const props = defineProps({ sessionId: { type: String, default: '' } })
+
+const folded = ref((() => {
+  try { return localStorage.getItem('chat.changesFolded') === '1' } catch { return false }
+})())
+
+// 本次抽屉打开期间的动作，收起时合并记一条汇总（ADR 0113；状态本身在每步
+// 撤回/应用时已立即入库，这条只是人可读的汇总）。
+const turn = reactive({ reverts: [], applies: [] })
+
+const tab = ref('sess')            // 'sess' | 'repo'
+const files = ref([])              // 会话改动的文件视图（GET /changes 的 files）
+const git = ref(null)              // 仓库改动（GET /git-changes 的响应）
+const gitLoaded = ref(false)       // 是否拉过一次仓库改动（决定仓库 tab 显隐）
+const sel = ref('')                // 当前选中的文件路径
+const mode = ref('diff')           // 'diff' 审阅 | 'edit' 编辑全文
+const draft = ref('')              // 编辑全文的内容
+const base = ref(null)             // 进入编辑时看到的磁盘内容（外部修改检测）
+const error = ref('')
+const loading = ref(false)
+
+const sessionFiles = computed(() => files.value)
+const repoFiles = computed(() => git.value?.files || [])
+const showRepoTab = computed(() => gitLoaded.value && !!git.value?.repo)
+const currentFiles = computed(() => (tab.value === 'sess' ? sessionFiles.value : repoFiles.value))
+const selected = computed(() => currentFiles.value.find((f) => f.path === sel.value) || null)
+
+function flags(f) {
+  return tab.value === 'sess' ? fileFlags(f) : gitFlags(f)
+}
+function parts(path) {
+  return fileParts(path)
+}
+function recordHtml(rec) {
+  return diffHtml(recordLines(rec))
+}
+function gitHtml(f) {
+  return diffHtml(parseDiffText(f.diff))
+}
+function recMeta(rec) {
+  const head = tab.value === 'sess' ? `#${rec.index + 1} · ${rec.tool} · ${fmtTime(rec.ts)}` : ''
+  if (rec.reverted) return t('chat.changesRecordReverted')
+  if (rec.absorbed) return t('chat.changesRecordAbsorbed')
+  if (rec.oversized) return t('chat.changesOversized')
+  return head
+}
+
+async function load() {
+  if (!props.sessionId || folded.value) return
+  loading.value = true
+  error.value = ''
+  try {
+    if (tab.value === 'sess') {
+      files.value = (await api.get(`/sessions/${props.sessionId}/changes`)).files
+    } else {
+      git.value = await api.get(`/sessions/${props.sessionId}/git-changes`)
+      gitLoaded.value = true
+      if (git.value.repo && tab.value === 'repo' && !repoFiles.value.some((f) => f.path === sel.value)) sel.value = ''
+    }
+    // 选中的文件在新数据里不在了（比如切了会话）就清掉
+    if (tab.value === 'sess' && sel.value && !sessionFiles.value.some((f) => f.path === sel.value)) sel.value = ''
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(() => props.sessionId, () => {
+  sel.value = ''
+  mode.value = 'diff'
+  turn.reverts = []
+  turn.applies = []
+  load()
+})
+watch(tab, () => { mode.value = 'diff'; load() })
+watch(folded, (f) => {
+  if (!f) load()
+  else if (turn.reverts.length || turn.applies.length) {
+    // 收起抽屉：本次动作合并记一条汇总（规格 0113）。状态已即时入库，失败不阻塞。
+    api.post(`/sessions/${props.sessionId}/changes/close`, turn).catch(() => {})
+    turn.reverts = []
+    turn.applies = []
+  }
+})
+onMounted(load)
+
+function toggleFold() {
+  folded.value = !folded.value
+  try { localStorage.setItem('chat.changesFolded', folded.value ? '1' : '0') } catch {}
+}
+
+function pick(path) {
+  sel.value = path
+  mode.value = 'diff'
+  error.value = ''
+}
+
+function startEdit() {
+  draft.value = selected.value.current ?? ''
+  base.value = selected.value.current ?? null
+  mode.value = 'edit'
+}
+const dirty = computed(() => mode.value === 'edit' && selected.value && draft.value !== (base.value ?? ''))
+
+async function revertRecord(rec) {
+  if (!(await askConfirm({
+    tone: 'danger', title: t('chat.changesRevertRecordTitle'),
+    message: t('chat.changesRevertRecordText', { n: rec.index + 1 }), confirmText: t('chat.changesRevert'),
+  }))) return
+  try {
+    await api.post(`/sessions/${props.sessionId}/changes/revert-record`, { path: sel.value, index: rec.index })
+    turn.reverts.push({ path: sel.value, index: rec.index })
+    await load()
+  } catch (e) { error.value = e.message }
+}
+
+async function revertFile() {
+  const f = selected.value
+  const title = f.isNew ? t('chat.changesRevertDeleteTitle') : t('chat.changesRevertFileTitle')
+  const message = f.isNew ? t('chat.changesRevertDeleteText', { path: f.path }) : t('chat.changesRevertFileText', { path: f.path })
+  if (!(await askConfirm({ tone: 'danger', title, message, confirmText: t('chat.changesRevert') }))) return
+  try {
+    await api.post(`/sessions/${props.sessionId}/changes/revert-file`, { path: sel.value })
+    for (const rec of f.records) if (!rec.reverted) turn.reverts.push({ path: sel.value, index: rec.index })
+    mode.value = 'diff'
+    await load()
+  } catch (e) { error.value = e.message }
+}
+
+async function applyEdit() {
+  const isRepo = tab.value === 'repo'
+  if (!(await askConfirm({
+    tone: 'warn', title: t('chat.changesApplyTitle'),
+    message: t('chat.changesApplyText', { path: sel.value }), confirmText: t('chat.changesApply'),
+  }))) return
+  try {
+    const body = { path: sel.value, content: draft.value, base: base.value }
+    await api.post(`/sessions/${props.sessionId}/changes/${isRepo ? 'git-changes/apply' : 'changes/apply'}`, body)
+    turn.applies.push({ path: sel.value })
+    mode.value = 'diff'
+    await load()
+  } catch (e) { error.value = e.message }
+}
+
+async function discardFile(f) {
+  if (!(await askConfirm({
+    tone: 'danger', title: t('chat.changesDiscardTitle'),
+    message: t('chat.changesDiscardText', { path: f.path }), confirmText: t('chat.changesDiscard'),
+  }))) return
+  try {
+    await api.post(`/sessions/${props.sessionId}/git-changes/discard`, { path: f.path })
+    if (sel.value === f.path) { sel.value = ''; mode.value = 'diff' }
+    await load()
+  } catch (e) { error.value = e.message }
+}
+
+const rightNote = computed(() => {
+  const f = selected.value
+  if (!f) return ''
+  if (f.binary) return t('chat.changesBinary')
+  if (f.oversized) return t('chat.changesOversized')
+  if (tab.value === 'sess' && f.status === 'conflict') return t('chat.changesConflict')
+  if (tab.value === 'sess' && f.status === 'applied') return t('chat.changesApplied')
+  if (tab.value === 'sess' && f.status === 'gone') return t('chat.changesGone')
+  return ''
+})
+// 撤回/应用是否可用：冲突、二进制、超大、已撤完一律禁用；服务端还会再验一遍。
+const opsDisabled = computed(() => {
+  const f = selected.value
+  if (!f || f.binary || f.oversized) return true
+  if (tab.value === 'sess') {
+    if (f.status === 'conflict' || f.status === 'gone' || f.status === 'applied') return true
+    return f.records.every((r) => r.reverted)
+  }
+  return false
+})
+const editDisabled = computed(() => !selected.value || selected.value.current == null)
+</script>
+
+<template>
+  <button v-if="folded" type="button" class="changes-toggle changes-toggle-closed" :title="t('chat.changesOpen')" @click="toggleFold">⟨</button>
+  <div v-else class="changes-drawer">
+    <div class="changes-head">
+      <b>{{ t('chat.changesTitle') }}</b>
+      <button type="button" class="ghost changes-fold" :title="t('chat.changesClose')" @click="toggleFold">⟩</button>
+    </div>
+
+    <div class="changes-tabs">
+      <button type="button" :class="{ on: tab === 'sess' }" @click="tab = 'sess'">
+        {{ t('chat.changesTabSession') }}<span class="changes-cnt">{{ sessionFiles.length }}</span>
+      </button>
+      <button v-if="showRepoTab" type="button" :class="{ on: tab === 'repo' }" @click="tab = 'repo'">
+        {{ t('chat.changesTabRepo') }}<span class="changes-cnt">{{ repoFiles.length }}</span>
+      </button>
+    </div>
+
+    <div class="changes-body">
+      <div class="changes-list">
+        <button v-for="f in currentFiles" :key="f.path" type="button" class="changes-file" :class="{ on: f.path === sel }" @click="pick(f.path)">
+          <span class="changes-file-path">
+            <span class="nm" :title="f.path">{{ parts(f.path).name }}</span>
+            <span class="dir" :title="f.path">{{ parts(f.path).dir }}</span>
+          </span>
+          <span class="changes-badges">
+            <span v-for="k in flags(f)" :key="k" class="changes-badge" :class="'b-' + k">{{ t('chat.changesFlag_' + k) }}</span>
+          </span>
+        </button>
+        <p v-if="!currentFiles.length && !loading" class="muted small" style="padding: 8px 10px">{{ t('chat.changesEmpty') }}</p>
+      </div>
+
+      <div class="changes-right">
+        <div class="changes-tool">
+          <span class="file" :title="sel">{{ selected ? parts(selected.path).name : '' }}</span>
+          <span class="spacer"></span>
+          <button type="button" class="ghost" :disabled="loading" :title="t('chat.changesRefresh')" @click="load">⟳</button>
+          <button v-if="selected" type="button" class="ghost" :disabled="editDisabled" @click="mode === 'edit' ? (mode = 'diff') : startEdit()">
+            {{ mode === 'edit' ? t('chat.changesBackToDiff') : t('chat.changesEditFull') }}
+          </button>
+        </div>
+
+        <p v-if="rightNote" class="changes-note" :class="{ warn: selected && (selected.status === 'conflict' || tab === 'sess' && selected.status === 'gone'), info: !(selected && selected.status === 'conflict') }">{{ rightNote }}</p>
+        <p v-if="error" class="changes-note warn">{{ error }}</p>
+
+        <template v-if="selected && mode === 'edit'">
+          <textarea class="changes-editor" v-model="draft" spellcheck="false"></textarea>
+        </template>
+        <div v-else-if="selected && tab === 'sess'" class="changes-flow">
+          <div v-for="rec in selected.records" :key="rec.index" class="changes-block" :class="{ reverted: rec.reverted }">
+            <div class="changes-block-head">
+              <span class="tag">#{{ rec.index + 1 }} · {{ rec.tool }} · {{ fmtTime(rec.ts) }}</span>
+              <span class="meta">{{ recMeta(rec) }}</span>
+              <button type="button" class="danger" :disabled="rec.reverted || rec.absorbed || rec.oversized || selected.status === 'conflict' || selected.status === 'applied'"
+                      @click="revertRecord(rec)">{{ t('chat.changesRevertOne') }}</button>
+            </div>
+            <div v-if="rec.oversized" class="changes-empty-hint">{{ t('chat.changesOversized') }}</div>
+            <div v-else class="diff-lines changes-lines" v-html="recordHtml(rec)"></div>
+          </div>
+          <p v-if="!selected.records.length" class="muted small" style="padding: 8px 12px">{{ t('chat.changesNoRecords') }}</p>
+        </div>
+        <div v-else-if="selected" class="changes-flow">
+          <div class="changes-block">
+            <div class="changes-block-head">
+              <span class="meta">{{ t('chat.changesWorktree') }}</span>
+              <button type="button" class="danger" @click="discardFile(selected)">{{ t('chat.changesDiscard') }}</button>
+            </div>
+            <div v-if="selected.binary || selected.oversized" class="changes-empty-hint">{{ selected.binary ? t('chat.changesBinary') : t('chat.changesOversized') }}</div>
+            <div v-else-if="!selected.diff" class="changes-empty-hint">{{ t('chat.changesNoDiff') }}</div>
+            <div v-else class="diff-lines changes-lines" v-html="gitHtml(selected)"></div>
+          </div>
+        </div>
+        <div v-else class="changes-empty-hint" style="flex: 1">{{ t('chat.changesPickFile') }}</div>
+      </div>
+    </div>
+
+    <div class="changes-foot">
+      <span class="note muted small">{{ selected && tab === 'sess' && selected.status === 'conflict' ? t('chat.changesConflict') : '' }}</span>
+      <span class="spacer"></span>
+      <button v-if="tab === 'sess'" type="button" class="danger" :disabled="opsDisabled" @click="revertFile">
+        {{ selected?.isNew ? t('chat.changesRevertDelete') : t('chat.changesRevertFile') }}
+      </button>
+      <button type="button" :disabled="!dirty || editDisabled" @click="applyEdit">{{ t('chat.changesApply') }}</button>
+    </div>
+  </div>
+</template>
