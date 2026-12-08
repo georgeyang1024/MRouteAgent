@@ -363,7 +363,12 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
             template = template.replace(chunk, "")
     # The background shell section goes where {background_funs} is, or the
     # variable goes altogether: a turn without the tools must not advertise them.
-    bg_section = bgshell.prompt_section(tool_names)
+    # The delivery bullet follows the toolset (ADR 0114): a task turn with the
+    # background tools may always declare notify; a chat turn needs the
+    # scheduled-task tools too — their switch governs the notify parameter.
+    bg_notify = (("bash_background" in tool_names or "powershell_background" in tool_names)
+                 and (mode == "task" or "schedule_create" in tool_names))
+    bg_section = bgshell.prompt_section(tool_names, notify=bg_notify)
     if bg_section:
         template = template.replace("{background_funs}", bg_section)
     else:
@@ -633,7 +638,11 @@ class Agent:
         # sessions carry no switches of their own.
         if (opts.get("bash_bg", True) if session and session["source"] == "chat"
                 else bool(settings.get("task_bash_background", True))):
-            for tool in bgshell.background_tools(settings):
+            # The notify parameter rides the same tools (ADR 0114): a chat turn
+            # has it when its scheduled-task switch is on, a task turn always —
+            # the task setting above already gated the whole trio.
+            bg_notify = opts.get("schedules", True) if session and session["source"] == "chat" else True
+            for tool in bgshell.background_tools(settings, notify=bg_notify):
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
         # The memory tools (ADR 0054): a conversation follows its own memory

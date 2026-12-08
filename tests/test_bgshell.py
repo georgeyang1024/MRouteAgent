@@ -265,3 +265,126 @@ def test_prompt_migration_adds_the_variable(db, tmp_path):
                          ["read", "bash_background", "bash_output", "bash_kill"])
     assert "<background_shells>" in text
     assert text.index("Shell: bash") < text.index("<background_shells>")  # after {shell}
+
+
+# -- the completion delivery (ADR 0114) ---------------------------------------
+
+@pytest.fixture
+def deliveries(monkeypatch):
+    """Every delivery message the tests' hook saw: (session_id, text, kwargs)."""
+    seen: list[tuple[str, str, dict]] = []
+    monkeypatch.setattr(bgshell, "deliver", lambda sid, text, **kw: seen.append((sid, text, kw)))
+    return seen
+
+
+@pytest.fixture
+def trio_on():
+    """The trio with the notify parameter available (ADR 0114)."""
+    tools = bgshell.background_tools({}, notify=True)
+    if not tools:
+        pytest.skip("no shell on this platform can run in the background")
+    by_name = {t.name: t for t in tools}
+    prefix = tools[0].name[:-len("_background")]
+    return (by_name[f"{prefix}_background"], by_name[f"{prefix}_output"], by_name[f"{prefix}_kill"], prefix)
+
+
+async def test_notify_delivers_once_on_exit(trio_on, tmp_path, deliveries):
+    start, query, kill, prefix = trio_on
+    ctx = _ctx(tmp_path)
+    out = await start.handler({"command": _echo(prefix, "hello-bg"), "notify": True}, ctx)
+    bid = out.splitlines()[0]
+    assert "sent back into this conversation" in out  # the launch says so at once
+    await query.handler({"id": bid, "wait_s": 10}, ctx)
+    assert len(deliveries) == 1
+    sid, text, kw = deliveries[0]
+    assert sid == "s_test" and kw.get("caller") == bgshell.DELIVERY_CALLER
+    assert bid in text and "exited with code 0" in text and "hello-bg" in text
+    assert "echo" not in text  # the command itself is not echoed back
+    await kill.handler({"id": bid}, ctx)  # already ended: no second delivery
+    assert len(deliveries) == 1
+
+
+async def test_no_notify_never_delivers(trio_on, tmp_path, deliveries):
+    start, query, kill, prefix = trio_on
+    ctx = _ctx(tmp_path)
+    out = await start.handler({"command": _echo(prefix, "plain")}, ctx)
+    bid = out.splitlines()[0]
+    assert "sent back" not in out
+    await query.handler({"id": bid, "wait_s": 10}, ctx)
+    assert deliveries == []
+
+
+async def test_kill_delivers_the_end(trio_on, tmp_path, deliveries):
+    start, query, kill, prefix = trio_on
+    ctx = _ctx(tmp_path)
+    out = await start.handler({"command": _linger(prefix), "notify": True}, ctx)
+    bid = out.splitlines()[0]
+    await kill.handler({"id": bid}, ctx)
+    assert len(deliveries) == 1
+    sid, text, _ = deliveries[0]
+    assert bid in text and "killed" in text
+
+
+async def test_a_person_kill_delivers_too(trio_on, tmp_path, deliveries):
+    start, query, kill, prefix = trio_on
+    ctx = _ctx(tmp_path)
+    out = await start.handler({"command": _echo(prefix, "from-above"), "notify": True}, ctx)
+    bid = out.splitlines()[0]
+    await bgshell.kill("s_test", bid)
+    assert len(deliveries) == 1
+    assert "from-above" in deliveries[0][1]
+
+
+async def test_notify_without_the_switch_is_rejected(trio, tmp_path, deliveries):
+    start, query, kill, prefix = trio
+    assert "notify" not in start.parameters["properties"]  # the schema hides it
+    ctx = _ctx(tmp_path)
+    with pytest.raises(ToolError, match="does not take notify"):
+        await start.handler({"command": _echo(prefix, "nope"), "notify": True}, ctx)
+    assert deliveries == []  # nothing was started, nothing was delivered
+    assert "notify" in bgshell.background_tools({}, notify=True)[0].parameters["properties"]
+
+
+async def test_kill_session_leaves_no_delivery(trio_on, tmp_path, deliveries):
+    start, query, kill, prefix = trio_on
+    ctx = _ctx(tmp_path)
+    await start.handler({"command": _linger(prefix), "notify": True}, ctx)
+    await bgshell.kill_session("s_test")  # the session is gone; nobody is left to wake
+    assert deliveries == []
+
+
+def test_prompt_section_carries_the_delivery_bullet():
+    names = ["read", "bash_background", "bash_output", "bash_kill"]
+    assert "notify" not in bgshell.prompt_section(names)
+    text = bgshell.prompt_section(names, notify=True)
+    assert "`notify: true`" in text and "sent back into this conversation" in text
+
+
+def _agent_tools(agent, session, settings, tmp_path):
+    ctx = ToolContext(cwd=str(tmp_path), settings=settings, task={"session_id": "s_x"})
+    return agent.toolset(session, settings, ctx)[0]
+
+
+async def test_the_switches_gate_notify(db, tmp_path):
+    """A chat turn has notify when its scheduled-task switch is on; a task turn
+    always does, behind the task setting that already gates the trio (ADR 0114).
+    A stray parameter comes back as a tool error, not a started shell."""
+    agent = _agent(db)
+    settings = dict(DEFAULT_SETTINGS)
+    chat = {"source": "chat", "options": json.dumps({})}
+    quiet = {"source": "chat", "options": json.dumps({"schedules": False})}
+    task = {"source": "mcp", "options": json.dumps({})}
+    prefix = next(n for n in _agent_tools(agent, chat, settings, tmp_path) if n.endswith("_background"))
+    prefix = prefix[:-len("_background")]
+
+    async def start_with(row, notify=True):
+        ctx = ToolContext(cwd=str(tmp_path), settings=settings, task={"session_id": "s_x"})
+        handlers, _ = agent.toolset(row, settings, ctx)
+        return await handlers[f"{prefix}_background"]({"command": _echo(prefix, "x"), "notify": notify})
+
+    out = (await start_with(chat))[0]  # schedules on: the parameter is there
+    assert out.startswith("bg_") and "sent back into this conversation" in out
+    err = (await start_with(quiet))[0]  # the scheduled-task switch is off
+    assert not err.startswith("bg_") and "does not take notify" in err
+    out = (await start_with(task))[0]  # a task turn: always available
+    assert out.startswith("bg_") and "sent back into this conversation" in out

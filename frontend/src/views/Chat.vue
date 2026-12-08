@@ -15,6 +15,7 @@ import DirPicker from '../components/DirPicker.vue'
 import ImageThumb from '../components/ImageThumb.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
+import ChangesDrawer from '../components/ChangesDrawer.vue'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
 import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
@@ -2194,16 +2195,6 @@ async function rename() {
     tuning.value = false // the error line is behind the dialog
   }
 }
-async function remove() {
-  // The session only moves to the recycle bin, so this asks as a reminder
-  // (yellow), not as a warning (ADR 0089).
-  if (!(await askConfirm({ tone: 'warn', message: t('chat.confirmDelete', { name: session.value.title || session.value.id }) }))) return
-  forgetSession(props.id) // before navigating back, or the restore would reopen it
-  await api.del('/sessions/' + props.id)
-  location.hash = '#/chat'
-  loadList()
-}
-
 // -- the emoji marker -------------------------------------------------------------
 // An emoji the user picks for a session: shown in the list in front of the turn
 // count, chosen from a picker panel that opens from the session settings dialog
@@ -2490,7 +2481,7 @@ async function confirmPurge() {
           <a class="activity-link" :class="{ idle: !activityCount }" href="#" role="button" :title="t('chat.activityHint')" @click.prevent="openActivity">{{ t('chat.activity') }}<span v-if="activityCount" class="activity-count">{{ activityCount }}</span></a>
           <button class="ghost" @click="openTuning">{{ t('chat.tuning') }}</button>
           <button class="ghost" @click="showInfo">{{ t('chat.info') }}</button>
-          <button class="danger" @click="remove">{{ t('common.delete') }}</button>
+          <!-- 删除入口只在会话列表右键菜单（软删进回收站）：顶部按钮收起抽屉后容易误点，2026-12-09 移除 -->
         </header>
 
         <div ref="scroller" class="messages" @scroll="onScroll">
@@ -2677,6 +2668,8 @@ async function confirmPurge() {
         </form>
       </template>
     </section>
+    <!-- 改动抽屉（spec 0113）：悬浮在右侧，跟随当前选中的会话 -->
+    <ChangesDrawer :session-id="id" />
   </div>
   <!-- The new conversation's settings, asked for before it is created. A click
        outside closes it without creating anything; nothing is lost but the form.
