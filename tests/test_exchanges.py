@@ -32,6 +32,7 @@ def manager(db, fake):
     ({"mode": "chat", "caller": "panel", "models": '["p/a"]'}, "failed", False),
     ({"mode": "chat", "caller": "panel", "models": '["p/a"]'}, "over_limit", True),  # 超限也交了回答（ADR 0103）
     ({"mode": "chat", "caller": "schedule", "models": '["p/a"]'}, "succeeded", False),  # 定时任务不是人在说话
+    ({"mode": "chat", "caller": "delivery", "models": '["p/a"]'}, "succeeded", False),  # 回送消息也不是（ADR 0114）
     ({"mode": "task", "caller": "mcp", "models": '["p/a"]'}, "succeeded", False),  # 智能体任务
     ({"mode": "compact", "caller": "panel", "models": '["p/a"]'}, "succeeded", False),  # 手动压缩
     ({"mode": "chat", "caller": "panel", "models": '["p/a", "p/b"]'}, "succeeded", False),  # 换过模型

@@ -65,8 +65,8 @@ def is_exchange(task: dict, status: str) -> bool:
     选到模型之前就结束的轮没有模型可记）。"""
     if status not in ("succeeded", "over_limit", "cancelled") or task.get("mode") != "chat":
         return False
-    if (task.get("caller") or "") in (SCHEDULE_CALLER, ASSISTANT_CALLER):
-        return False  # 定时任务送的、值守心跳与 webhook 唤醒的，都不是人在说话（ADR 0073）
+    if (task.get("caller") or "") in (SCHEDULE_CALLER, ASSISTANT_CALLER, bgshell.DELIVERY_CALLER):
+        return False  # 定时任务送的、回送消息唤醒的、值守心跳与 webhook 唤醒的，都不是人在说话（ADR 0073、0114）
     return exchange_model(task.get("models")) is not None
 
 
