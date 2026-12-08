@@ -269,7 +269,7 @@ def test_shell_products_are_listed_but_unreconstructable(client, tmp_path):
     (tmp_path / "gone.txt").unlink()
     out = client.get(f"/api/sessions/{sid}/changes").json()
     assert out["files"] == []
-    assert set(out["shellFiles"]) == {str(tmp_path / "out.txt"), str(tmp_path / "gone.txt")}
+    assert set(out["shell_files"]) == {str(tmp_path / "out.txt"), str(tmp_path / "gone.txt")}
 
 
 # -- 仓库改动 -----------------------------------------------------------------

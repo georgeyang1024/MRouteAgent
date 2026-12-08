@@ -339,9 +339,16 @@ class ChangesApplyIn(BaseModel):
     # 对记录已吸收（applied 状态）的文件是唯一可用的检测手段。
     base: str | None = None
 
+class ChangesRevertAction(BaseModel):
+    path: str
+    index: int
+
+class ChangesApplyAction(BaseModel):
+    path: str
+
 class ChangesCloseIn(BaseModel):
-    reverts: list[dict] = []  # [{path, index}]：逐条撤回（整文件撤回=该文件全部未撤序号）
-    applies: list[dict] = []  # [{path}]
+    reverts: list[ChangesRevertAction] = []  # 逐条撤回（整文件撤回=该文件全部未撤序号）
+    applies: list[ChangesApplyAction] = []
 
 
 # The settings fields of both bodies, everything but the working directory: what
@@ -834,7 +841,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
         # 状态在每步撤回/应用时已立即入库；这条只是人可读的汇总（ADR 0113）。
-        changes.log_action(db, session_id, {"summary": True, "reverts": body.reverts, "applies": body.applies})
+        changes.log_action(db, session_id, {"summary": True,
+                                            "reverts": [r.model_dump() for r in body.reverts],
+                                            "applies": [a.model_dump() for a in body.applies]})
         return {"ok": True}
 
     @api.get("/sessions/{session_id}/git-changes")

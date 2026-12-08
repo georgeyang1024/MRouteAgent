@@ -269,7 +269,7 @@ def session_changes(db, session_id: str) -> dict:
     files = [ _file_view(db, session_id, path, get_actions(db, session_id))
               for path in sorted(session_records(db, session_id)) ]
     known = {f["path"] for f in files}
-    return {"files": files, "shellFiles": shell_products(db, session_id, known)}
+    return {"files": files, "shell_files": shell_products(db, session_id, known)}
 
 
 # ---------------------------------------------------------------------------

@@ -21,9 +21,8 @@ const folded = ref((() => {
 const turn = reactive({ reverts: [], applies: [] })
 
 const tab = ref('sess')            // 'sess' | 'repo'
-const files = ref([])              // 会话改动的文件视图（GET /changes 的 files）
+const sess = ref({ files: [], shell_files: [] })  // GET /changes 的响应
 const git = ref(null)              // 仓库改动（GET /git-changes 的响应）
-const gitLoaded = ref(false)       // 是否拉过一次仓库改动（决定仓库 tab 显隐）
 const sel = ref('')                // 当前选中的文件路径
 const mode = ref('diff')           // 'diff' 审阅 | 'edit' 编辑全文
 const draft = ref('')              // 编辑全文的内容
@@ -31,9 +30,13 @@ const base = ref(null)             // 进入编辑时看到的磁盘内容（外
 const error = ref('')
 const loading = ref(false)
 
-const sessionFiles = computed(() => files.value)
+// 会话文件列表：重放出的记录文件 + 命令产物（不可重建，只展示禁操作）。
+const sessionFiles = computed(() => [
+  ...(sess.value.files || []),
+  ...(sess.value.shell_files || []).map((p) => ({ path: p, status: 'unrec', isNew: false, records: [] })),
+])
 const repoFiles = computed(() => git.value?.files || [])
-const showRepoTab = computed(() => gitLoaded.value && !!git.value?.repo)
+const showRepoTab = computed(() => !!git.value?.repo)   // 非 git 仓库时隐藏（spec 0113）
 const currentFiles = computed(() => (tab.value === 'sess' ? sessionFiles.value : repoFiles.value))
 const selected = computed(() => currentFiles.value.find((f) => f.path === sel.value) || null)
 
@@ -50,7 +53,7 @@ function gitHtml(f) {
   return diffHtml(parseDiffText(f.diff))
 }
 function recMeta(rec) {
-  const head = tab.value === 'sess' ? `#${rec.index + 1} · ${rec.tool} · ${fmtTime(rec.ts)}` : ''
+  const head = tab.value === 'sess' ? `#${rec.index + 1} · ${t('chat.changesTool_' + rec.tool)} · ${fmtTime(rec.ts)}` : ''
   if (rec.reverted) return t('chat.changesRecordReverted')
   if (rec.absorbed) return t('chat.changesRecordAbsorbed')
   if (rec.oversized) return t('chat.changesOversized')
@@ -62,15 +65,16 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    if (tab.value === 'sess') {
-      files.value = (await api.get(`/sessions/${props.sessionId}/changes`)).files
-    } else {
-      git.value = await api.get(`/sessions/${props.sessionId}/git-changes`)
-      gitLoaded.value = true
-      if (git.value.repo && tab.value === 'repo' && !repoFiles.value.some((f) => f.path === sel.value)) sel.value = ''
-    }
-    // 选中的文件在新数据里不在了（比如切了会话）就清掉
-    if (tab.value === 'sess' && sel.value && !sessionFiles.value.some((f) => f.path === sel.value)) sel.value = ''
+    // 两个 tab 的数据一起拉：仓库 tab 的显隐依赖 repo 结果，不能等用户点（spec 0113）。
+    const [s, r] = await Promise.all([
+      api.get(`/sessions/${props.sessionId}/changes`),
+      api.get(`/sessions/${props.sessionId}/git-changes`),
+    ])
+    sess.value = s
+    git.value = r
+    if (!git.value.repo && tab.value === 'repo') tab.value = 'sess'
+    if (sel.value && !sessionFiles.value.some((f) => f.path === sel.value)
+        && !repoFiles.value.some((f) => f.path === sel.value)) sel.value = ''
   } catch (e) {
     error.value = e.message
   } finally {
@@ -170,6 +174,7 @@ async function discardFile(f) {
 const rightNote = computed(() => {
   const f = selected.value
   if (!f) return ''
+  if (f.status === 'unrec') return t('chat.changesShellProduct')
   if (f.binary) return t('chat.changesBinary')
   if (f.oversized) return t('chat.changesOversized')
   if (tab.value === 'sess' && f.status === 'conflict') return t('chat.changesConflict')
@@ -180,7 +185,7 @@ const rightNote = computed(() => {
 // 撤回/应用是否可用：冲突、二进制、超大、已撤完一律禁用；服务端还会再验一遍。
 const opsDisabled = computed(() => {
   const f = selected.value
-  if (!f || f.binary || f.oversized) return true
+  if (!f || f.binary || f.oversized || f.status === 'unrec') return true
   if (tab.value === 'sess') {
     if (f.status === 'conflict' || f.status === 'gone' || f.status === 'applied') return true
     return f.records.every((r) => r.reverted)
