@@ -591,7 +591,10 @@ def memory_tools(memory: Memory) -> list[Tool]:
                 "content": {"type": "string", "description": f"The fact, one self-contained paragraph, at most {CONTENT_MAX} characters. Required when creating."},
                 "keywords": {"type": "string", "description": f"Synonyms, other-language names and key terms a search should hit, separated by spaces, at most {KEYWORDS_MAX} characters. Put short terms (abbreviations, two-character words) here: a search word shorter than {TRIGRAM_MIN} characters matches the keywords only. Required when creating."},
                 "folder_name": {"type": "string", "description": folder_desc},
-            }},
+            }, "anyOf": [
+                {"required": ["content", "keywords"]},  # a new entry
+                {"required": ["id"]},                    # an update changes only the fields given
+            ]},
             _write_memory,
         ),
         Tool(
