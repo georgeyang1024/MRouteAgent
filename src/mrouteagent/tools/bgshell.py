@@ -11,21 +11,31 @@ present WSL does not add a second background set.
 A background shell belongs to its session. A conversation keeps it across
 turns; a task session is one turn, so its shells die when the task ends;
 deleting the session kills everything, and nothing survives a restart.
+
+With `notify` the start tool registers a completion delivery (ADR 0114):
+when the command ends, the service sends a message into the session — the
+id, the exit state, the output since the last query — through the same
+ordinary path a scheduled task's prompt takes, so the conversation's next
+turn continues from it instead of the model polling.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 import subprocess
 import time
+from datetime import datetime
 
 from .base import Tool, ToolContext, ToolError
 from .shell import (
     IS_WINDOWS, _Output, _PS_PREFIX, find_bash, find_powershell, kill_tree,
     resolve_wait_s, shell_timeout_note, tail_text,
 )
+
+log = logging.getLogger(__name__)
 
 MAX_PER_SESSION = 10  # background shells running at once, per session
 MAX_TRACKED = 40  # entries kept per session: running + recently ended records
@@ -45,6 +55,42 @@ def _changed(session_id: str) -> None:
         on_change(session_id)
 
 
+# The caller name a delivery message carries in the task table: like a
+# scheduled task's prompt, it is not a person speaking, so it does not count
+# as an exchange (ADR 0063; ADR 0114).
+DELIVERY_CALLER = "delivery"
+
+# Set to TaskManager.send at wiring (app.py, ADR 0114): a notify shell that
+# ends sends its result into the session the ordinary way. It must not raise;
+# unset, nothing is delivered.
+deliver = None
+
+
+def _deliver(entry: "_Entry", body: str | None = None) -> None:
+    """Send one delivery for a notify shell that has just ended. One shell
+    delivers at most once; taking the output here is the delivery's own query,
+    so the next `*_output` reports from after it. A hook that is not wired, a
+    session already gone (LookupError from send) — nothing of it may break
+    the shell bookkeeping; anything else is logged, never raised."""
+    if deliver is None or not entry.notify or entry.delivered:
+        return
+    entry.delivered = True
+    if body is None:
+        body = entry.take()
+    out = body or "(没有新的输出)"
+    extra = ""
+    if entry.out.total > len(entry.out.tail) and entry.out.path:
+        extra = f"\n\n[full output: {entry.out.path}]"
+    when = datetime.fromtimestamp(entry.ended_at or time.time()).strftime("%Y-%m-%d %H:%M:%S")
+    text = (f"[后台命令完成 {entry.id}]\n状态：{entry.describe()}\n完成：{when}\n\n{out}{extra}")
+    try:
+        deliver(entry.session_id, text, caller=DELIVERY_CALLER)
+    except LookupError:
+        pass  # the session is gone; nobody is left to wake
+    except Exception:
+        log.warning("Delivery of %s failed", entry.id, exc_info=True)
+
+
 def reset() -> None:
     """Forget every entry (tests). Running processes are not killed: tests
     kill what they start themselves."""
@@ -57,10 +103,11 @@ class _Entry:
 
     __slots__ = ("id", "shell", "proc", "out", "pending", "pending_total",
                  "status", "returncode", "new_data", "pump", "stream_done",
-                 "session_id", "command", "started_at", "ended_at")
+                 "session_id", "command", "started_at", "ended_at",
+                 "notify", "delivered")
 
     def __init__(self, bg_id: str, shell: str, proc: asyncio.subprocess.Process,
-                 session_id: str = "", command: str = "") -> None:
+                 session_id: str = "", command: str = "", notify: bool = False) -> None:
         self.id = bg_id
         self.shell = shell
         self.proc = proc
@@ -76,6 +123,8 @@ class _Entry:
         self.new_data = asyncio.Event()
         self.pump: asyncio.Task | None = None
         self.stream_done = False  # the process closed its output (about to exit)
+        self.notify = notify  # a completion delivery was registered (ADR 0114)
+        self.delivered = False  # the delivery was sent; at most one per shell
 
     def describe(self) -> str:
         if self.status == "running":
@@ -124,9 +173,25 @@ async def _pump(entry: _Entry) -> None:
             entry.returncode = proc.returncode
             entry.ended_at = time.time()
             _changed(entry.session_id)
+            _deliver(entry)  # a notify shell that ran to its own end delivers here
         entry.new_data.set()
     except asyncio.CancelledError:
         raise
+
+
+async def _let_output_land(entry: "_Entry", seconds: float = 0.5) -> None:
+    """A moment for output the command has already written to land, so a kill
+    or a delivery carries what it actually printed rather than an empty tail."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while entry.status == "running" and not entry.pending and loop.time() < deadline:
+        entry.new_data.clear()
+        if entry.pending:
+            break
+        try:
+            await asyncio.wait_for(entry.new_data.wait(), 0.2)
+        except asyncio.TimeoutError:
+            break
 
 
 def _session_id(ctx: ToolContext) -> str:
@@ -148,7 +213,7 @@ def _entry(args: dict, ctx: ToolContext) -> _Entry:
 
 
 async def _start(argv: list[str], shell: str, query: str, stop: str, ctx: ToolContext,
-                 command: str = "") -> str:
+                 command: str = "", requested: bool = False, allowed: bool = False) -> str:
     sid = _session_id(ctx)
     if not os.path.isdir(ctx.cwd):
         raise ToolError(f"Working directory does not exist: {ctx.cwd}")
@@ -168,6 +233,11 @@ async def _start(argv: list[str], shell: str, query: str, stop: str, ctx: ToolCo
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
     else:
         kwargs["start_new_session"] = True
+    if requested and not allowed:
+        raise ToolError(
+            "This session does not take notify: the scheduled-tasks switch is off, "
+            "so nothing is sent back when a command ends. Start without it and "
+            "poll the " + query + " tool instead.")
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv, cwd=ctx.cwd, stdin=asyncio.subprocess.DEVNULL,
@@ -175,13 +245,17 @@ async def _start(argv: list[str], shell: str, query: str, stop: str, ctx: ToolCo
         )
     except OSError as e:
         raise ToolError(f"Could not start {argv[0]}: {e}") from e
-    entry = _Entry("bg_" + secrets.token_hex(6), shell, proc, sid, command or " ".join(argv))
+    entry = _Entry("bg_" + secrets.token_hex(6), shell, proc, sid, command or " ".join(argv),
+                   notify=requested)
     reg[entry.id] = entry
     entry.pump = asyncio.create_task(_pump(entry), name=f"bgshell:{entry.id}")
     _changed(sid)
+    back = ("\nWhen it ends, its state and new output are sent back into this "
+            "conversation as a message — you do not have to poll it."
+            if requested else "")
     return (f"{entry.id}\n"
             f"It runs on its own now; the {query} tool reports its new output and state, "
-            f"the {stop} tool stops it. It ends with this session.")
+            f"the {stop} tool stops it. It ends with this session.{back}")
 
 
 async def _settle(entry: _Entry) -> None:
@@ -233,18 +307,7 @@ async def _output(args: dict, ctx: ToolContext) -> str:
 async def _kill(args: dict, ctx: ToolContext) -> str:
     entry = _entry(args, ctx)
     if entry.status == "running":
-        # A moment for output it has already written to land, so the kill
-        # reports what the command actually printed.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 0.5
-        while entry.status == "running" and not entry.pending and loop.time() < deadline:
-            entry.new_data.clear()
-            if entry.pending:
-                break
-            try:
-                await asyncio.wait_for(entry.new_data.wait(), 0.2)
-            except asyncio.TimeoutError:
-                break
+        await _let_output_land(entry)  # so the kill reports what was actually printed
         entry.status = "killed"
         entry.ended_at = time.time()
         kill_tree(entry.proc)
@@ -255,9 +318,9 @@ async def _kill(args: dict, ctx: ToolContext) -> str:
         if entry.pump:
             entry.pump.cancel()
         _changed(entry.session_id)
-        text = entry.take()
-        if not text:
-            text = "(it printed nothing more)"
+        taken = entry.take()
+        _deliver(entry, taken)  # a notify shell the model stopped still delivers
+        text = taken or "(it printed nothing more)"
         return f"{text}\n\n[killed]"
     # Already over: report what is left and the real end, not a pretend kill.
     text = entry.take() or "(nothing since the last query)"
@@ -266,14 +329,18 @@ async def _kill(args: dict, ctx: ToolContext) -> str:
 
 # -- tool definitions ------------------------------------------------------
 
-def _start_params(what: str) -> dict:
-    return {
-        "type": "object",
-        "properties": {
-            "command": {"type": "string", "description": f"{what} command to run in the background"},
-        },
-        "required": ["command"],
+def _start_params(what: str, allowed: bool = False) -> dict:
+    properties: dict = {
+        "command": {"type": "string", "description": f"{what} command to run in the background"},
     }
+    if allowed:
+        properties["notify"] = {
+            "type": "boolean",
+            "description": "Set true to have the result sent back into this conversation as a "
+                           "message when the command ends: its id, exit state and the output "
+                           "since the last query — no polling needed. Default false.",
+        }
+    return {"type": "object", "properties": properties, "required": ["command"]}
 
 
 def _output_params(settings: dict | None = None) -> dict:
@@ -299,21 +366,24 @@ def _kill_params() -> dict:
     }
 
 
-def background_tools(settings: dict | None = None) -> list[Tool]:
+def background_tools(settings: dict | None = None, notify: bool = False) -> list[Tool]:
     """The background trio for this platform's own shell, mirroring
-    `shell_tools`: POSIX bash; Windows powershell. One set, never two."""
+    `shell_tools`: POSIX bash; Windows powershell. One set, never two.
+    `notify` says the session may declare completion deliveries (ADR 0114):
+    the start tool then carries the parameter, and a stray one is rejected."""
     tools: list[Tool] = []
 
-    def add(prefix: str, shell: str, what: str, starter, argv_of) -> None:
+    def add(prefix: str, shell: str, what: str, starter, argv_of, allowed: bool) -> None:
         start_name, query, stop = f"{prefix}_background", f"{prefix}_output", f"{prefix}_kill"
         tools.append(Tool(
             start_name,
             f"Start a {shell} command in the background and return at once with an id: long "
             f"servers, builds and tests do not hold the turn. Read what it prints with the "
             f"{query} tool, stop it with the {stop} tool. {what}.",
-            _start_params(what),
-            lambda args, ctx, s=starter, av=argv_of: s(av(args["command"]), shell, query, stop, ctx,
-                                                       str(args["command"])),
+            _start_params(what, allowed),
+            lambda args, ctx, s=starter, av=argv_of, a=allowed:
+                s(av(args["command"]), shell, query, stop, ctx, str(args["command"]),
+                  bool(args.get("notify")), a),
         ))
         tools.append(Tool(
             query,
@@ -332,7 +402,7 @@ def background_tools(settings: dict | None = None) -> list[Tool]:
 
     if not IS_WINDOWS:
         add("bash", "bash", "It starts in the task working directory, which every relative path and command resolves against",
-            _start, lambda cmd: [find_bash(), "-c", cmd])
+            _start, lambda cmd: [find_bash(), "-c", cmd], notify)
     else:
         # One background trio per platform, the platform's own shell: on
         # Windows that is powershell, even when WSL would offer a bash —
@@ -342,7 +412,7 @@ def background_tools(settings: dict | None = None) -> list[Tool]:
             def ps_argv(cmd: str, _exe: str = exe) -> list[str]:
                 return [_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _PS_PREFIX + cmd]
             add("powershell", "PowerShell", "It starts in the task working directory",
-                _start, ps_argv)
+                _start, ps_argv, notify)
     return tools
 
 
@@ -380,11 +450,14 @@ def peek(session_id: str, bg_id: str, lines: int = PEEK_LINES) -> dict | None:
 
 async def kill(session_id: str, bg_id: str) -> dict | None:
     """A person stops a shell. The model's unread output is left for its
-    next query, which also tells it the shell was killed."""
+    next query, which also tells it the shell was killed. A notify shell
+    still delivers: the model did not stop it, so it learns of the end and
+    of what was printed through the delivery message (ADR 0114)."""
     entry = _registry.get(session_id, {}).get(bg_id)
     if entry is None:
         return None
     if entry.status == "running":
+        await _let_output_land(entry)  # the delivery should carry what was printed
         entry.status = "killed"
         entry.ended_at = time.time()
         kill_tree(entry.proc)
@@ -393,6 +466,7 @@ async def kill(session_id: str, bg_id: str) -> dict | None:
         except (asyncio.TimeoutError, asyncio.CancelledError):
             pass
         _changed(session_id)
+        _deliver(entry)
     return _info(entry)
 
 
@@ -448,16 +522,24 @@ async def kill_all() -> None:
 
 # -- the prompt's {background_funs} ----------------------------------------
 
-def prompt_section(tool_names: list[str]) -> str:
+def prompt_section(tool_names: list[str], notify: bool = False) -> str:
     """The text for `{background_funs}`: what the background tools do. Empty
     when this turn has none, so the variable is removed from the prompt.
-    There is at most one trio per platform, so `start` names it."""
+    There is at most one trio per platform, so `start` names it. `notify`
+    adds the completion-delivery bullet (ADR 0114)."""
     trios = [n for n in ("bash_background", "powershell_background") if n in tool_names]
     if not trios:
         return ""
     start = trios[0]
     query = start[:-len("_background")] + "_output"
     stop = start[:-len("_background")] + "_kill"
+    delivery_bullet = (
+        "- `notify: true` on the start tool registers a delivery: when the command ends, its "
+        "id, exit state and the output since your last query are sent back into this "
+        "conversation as a message — end the turn and you will be woken to continue, no "
+        "polling needed. A delivery only happens while this session is alive: in a task, a "
+        "command still running when the task ends is stopped and delivers nothing.\n\n"
+        if notify else "")
     return f"""\
 <background_shells>
 You also have background shell tools: a long command does not have to hold the turn.
@@ -468,7 +550,7 @@ Use it for servers, builds, long tests — anything that would run past the comm
 exited with its code, or killed. `wait_s` makes it wait that long first; \
 with no `wait_s` it takes what is there at once.
 - The stop tool ({stop}) kills the whole process group and reports what it printed last.
-
+{delivery_bullet}
 A background shell lives as long as this conversation does: for a task, until the task ends. \
 At most {MAX_PER_SESSION} run at once. A non-zero exit code is reported, not an error — judge it yourself.
 </background_shells>"""
