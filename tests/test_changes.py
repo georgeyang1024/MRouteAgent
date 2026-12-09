@@ -351,6 +351,112 @@ def test_git_discard_refuses_outside_repo(client, tmp_path):
     assert r.status_code == 400
 
 
+def two_hunk_repo(tmp_path) -> Path:
+    """一个文件里隔开的两处改动（两个 hunk）：第 2 行和第 26 行。"""
+    git(tmp_path, "init")
+    lines = [f"line{i}" for i in range(1, 31)]
+    (tmp_path / "f.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    git(tmp_path, "add", "."), git(tmp_path, "commit", "-m", "init")
+    lines[1], lines[25] = "CHANGED1", "CHANGED2"
+    (tmp_path / "f.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return tmp_path / "f.txt"
+
+
+def hunk_headers(diff: str) -> list[str]:
+    return [line for line in diff.split("\n") if line.startswith("@@")]
+
+
+def hunk_body(diff: str, index: int) -> list[str]:
+    """前端会回传的那一块内容：@@ 行之后到下一块之前，带 +/- 前缀的行。"""
+    lines = diff.split("\n")
+    starts = [i for i, line in enumerate(lines) if line.startswith("@@")]
+    end = starts[index + 1] if index + 1 < len(starts) else len(lines)
+    return [line for line in lines[starts[index] + 1:end] if line[:1] in ("+", "-", " ")]
+
+
+def git_file(client, sid: str, name: str) -> dict:
+    out = client.get(f"/api/sessions/{sid}/git-changes").json()
+    return next(f for f in out["files"] if Path(f["path"]).name == name)
+
+
+def test_git_discard_hunk_reverts_only_that_hunk(client, tmp_path):
+    target = two_hunk_repo(tmp_path)
+    sid = new_session(client, tmp_path)
+    diff = git_file(client, sid, "f.txt")["diff"]
+    headers = hunk_headers(diff)
+    assert len(headers) == 2
+    r = client.post(f"/api/sessions/{sid}/git-changes/discard-hunk",
+                    json={"path": str(target), "index": 1, "header": headers[1], "body": hunk_body(diff, 1)})
+    assert r.status_code == 200, r.text
+    text = target.read_text(encoding="utf-8")
+    assert "CHANGED1" in text and "CHANGED2" not in text  # 另一处改动留着
+    assert text.splitlines()[25] == "line26"
+    # 剩下的 diff 只剩一块
+    assert len(hunk_headers(git_file(client, sid, "f.txt")["diff"])) == 1
+    # 再撤一次同一块（序号已越界）→ 409
+    r = client.post(f"/api/sessions/{sid}/git-changes/discard-hunk",
+                    json={"path": str(target), "index": 1, "header": headers[1]})
+    assert r.status_code == 409
+
+
+def test_git_discard_hunk_refuses_when_the_diff_moved(client, tmp_path):
+    target = two_hunk_repo(tmp_path)
+    sid = new_session(client, tmp_path)
+    # 前端看到的是旧 diff：@@ 头对不上、或序号越界都拒绝
+    r = client.post(f"/api/sessions/{sid}/git-changes/discard-hunk",
+                    json={"path": str(target), "index": 0, "header": "@@ -1,1 +1,1 @@"})
+    assert r.status_code == 409
+    r = client.post(f"/api/sessions/{sid}/git-changes/discard-hunk",
+                    json={"path": str(target), "index": 7})
+    assert r.status_code == 409
+    assert "CHANGED1" in target.read_text(encoding="utf-8")
+
+
+def test_git_discard_hunk_refuses_when_hunk_content_changed(client, tmp_path):
+    """@@ 头没变、内容变了（外部改动叠进同一块）：按前端看到的那一块拒绝，不会撤掉没看过的东西。"""
+    target = two_hunk_repo(tmp_path)
+    sid = new_session(client, tmp_path)
+    diff = git_file(client, sid, "f.txt")["diff"]
+    header, body = hunk_headers(diff)[0], hunk_body(diff, 0)
+    lines = target.read_text(encoding="utf-8").split("\n")
+    lines[0] = "EXTERNAL"
+    target.write_text("\n".join(lines), encoding="utf-8")
+    r = client.post(f"/api/sessions/{sid}/git-changes/discard-hunk",
+                    json={"path": str(target), "index": 0, "header": header, "body": body})
+    assert r.status_code == 409
+    text = target.read_text(encoding="utf-8")
+    assert "EXTERNAL" in text and "CHANGED1" in text
+
+
+def test_git_discard_hunk_refuses_untracked_file(client, tmp_path):
+    git(tmp_path, "init")
+    (tmp_path / "f.txt").write_text("v1\n", encoding="utf-8")
+    git(tmp_path, "add", "."), git(tmp_path, "commit", "-m", "init")
+    (tmp_path / "new.txt").write_text("u\n", encoding="utf-8")
+    sid = new_session(client, tmp_path)
+    r = client.post(f"/api/sessions/{sid}/git-changes/discard-hunk",
+                    json={"path": str(tmp_path / "new.txt"), "index": 0})
+    assert r.status_code == 409
+    assert (tmp_path / "new.txt").exists()
+
+
+def test_git_discard_hunk_keeps_other_hunks_of_a_staged_file(client, tmp_path):
+    """暂存区里有内容时也能只撤一块：反向应用到工作区，其余改动（含暂存的）留着。"""
+    target = two_hunk_repo(tmp_path)
+    git(tmp_path, "add", "f.txt")
+    lines = target.read_text(encoding="utf-8").split("\n")
+    lines[10] = "CHANGED3"
+    target.write_text("\n".join(lines), encoding="utf-8")
+    sid = new_session(client, tmp_path)
+    headers = hunk_headers(git_file(client, sid, "f.txt")["diff"])
+    assert len(headers) == 3
+    r = client.post(f"/api/sessions/{sid}/git-changes/discard-hunk",
+                    json={"path": str(target), "index": 0, "header": headers[0]})
+    assert r.status_code == 200, r.text
+    text = target.read_text(encoding="utf-8")
+    assert "CHANGED1" not in text and "CHANGED2" in text and "CHANGED3" in text
+
+
 def test_git_apply_writes_back(client, tmp_path):
     git(tmp_path, "init")
     (tmp_path / "f.txt").write_text("v1\n", encoding="utf-8")

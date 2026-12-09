@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { fileFlags, fileParts, gitDiffBlocks, gitFlags, recordLines } from '../src/changes.js'
+import { fileFlags, fileParts, gitDiffBlocks, gitFlags, recordLines, touchesFiles } from '../src/changes.js'
 
 test('fileParts splits name and dir; a bare name has no dir', () => {
   assert.deepEqual(fileParts('/a/b/c.py'), { name: 'c.py', dir: '/a/b' })
@@ -32,9 +32,15 @@ test('gitDiffBlocks: per-hunk lines with old/new start numbers, headers dropped'
   ].join('\n')
   const blocks = gitDiffBlocks(text)
   assert.equal(blocks.length, 2)
-  assert.deepEqual(blocks[0], { oldStart: 1, newStart: 1, lines: [
+  assert.deepEqual(blocks[0], { header: '@@ -1,2 +1,2 @@', oldStart: 1, newStart: 1, lines: [
     { sign: ' ', text: 'one' }, { sign: '-', text: 'two' }, { sign: '+', text: '2' } ] })
-  assert.deepEqual(blocks[1], { oldStart: 10, newStart: 10, lines: [{ sign: '+', text: 'ten' }] })
+  assert.deepEqual(blocks[1], { header: '@@ -10 +10,2 @@', oldStart: 10, newStart: 10, lines: [{ sign: '+', text: 'ten' }] })
+})
+
+test('gitDiffBlocks: a diff without @@ (an untracked file) is one block without line numbers', () => {
+  assert.deepEqual(gitDiffBlocks('+u\n+v\n'), [{ header: '', oldStart: null, newStart: null, lines: [
+    { sign: '+', text: 'u' }, { sign: '+', text: 'v' } ] }])
+  assert.deepEqual(gitDiffBlocks(''), [])
 })
 
 test('fileFlags of the backend file views', () => {
@@ -51,4 +57,36 @@ test('gitFlags: staged/untracked/binary/oversized in order', () => {
   assert.deepEqual(gitFlags({ staged: false, untracked: true, binary: false, oversized: false }), ['untracked'])
   assert.deepEqual(gitFlags({ staged: false, untracked: false, binary: true, oversized: true }), ['binary', 'oversized'])
   assert.deepEqual(gitFlags(null), [])
+})
+
+// -- 文件改动提醒：展开按钮闪 3 下 ---------------------------------------------
+const call = (name, args) => ({ id: 'c1', name, arguments: JSON.stringify(args) })
+const result = (name, isError = false) => ({ id: 'c1', name, output: '', is_error: isError })
+
+test('touchesFiles: a write or edit result counts, a failed one does not', () => {
+  assert.equal(touchesFiles(result('write'), null), true)
+  assert.equal(touchesFiles(result('edit'), null), true)
+  assert.equal(touchesFiles(result('edit', true), null), false)
+  assert.equal(touchesFiles(null, null), false)
+})
+
+test('touchesFiles: a shell command counts only when it changes a file', () => {
+  const shell = (command) => touchesFiles(result('bash'), call('bash', { command }))
+  assert.equal(shell('ls -la'), false)
+  assert.equal(shell('git status'), false)
+  assert.equal(shell('echo hi > out.txt'), true)
+  assert.equal(shell('cat a >> b.log'), true)
+  assert.equal(shell('make 2>&1 | tee build.log'), true)
+  assert.equal(shell('cp a.txt b.txt'), true)
+  assert.equal(shell('mv a.txt b.txt'), true)
+  assert.equal(shell('rm -rf build'), true)
+  assert.equal(shell('echo hi > /dev/null'), false)  // 伪文件不算
+})
+
+test('touchesFiles: a shell result without its call, or another tool, does not count', () => {
+  assert.equal(touchesFiles(result('bash'), null), false)
+  assert.equal(touchesFiles(result('bash'), { id: 'c1', name: 'bash', arguments: 'not json' }), false)
+  assert.equal(touchesFiles(result('bash'), call('bash', { path: 'a.txt' })), false)
+  assert.equal(touchesFiles(result('read'), call('read', { path: 'a.txt' })), false)
+  assert.equal(touchesFiles(result('powershell'), call('powershell', { command: 'Remove-Item a.txt' })), false)
 })

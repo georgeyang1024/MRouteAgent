@@ -3,23 +3,56 @@
 // 仓库改动」两个 tab，左侧改动文件列表，右侧统一 diff 流（多条记录逐块、逐条
 // 可撤回），「编辑全文」切换单栏编辑器，底部撤回/应用按钮。收起交互镜像左侧
 // 会话列表（chat.changesFolded）。跟随左侧选中的会话，切换会话即重建。
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
 import { askConfirm } from '../confirm'
 import { diffHtml, fmtTime } from '../util'
 import { fileFlags, fileParts, gitDiffBlocks, gitFlags, recordLines } from '../changes'
 
-const props = defineProps({ sessionId: { type: String, default: '' } })
+const props = defineProps({
+  sessionId: { type: String, default: '' },
+  // 会话中途每出现一次文件改动就加一（Chat.vue 数）：收起状态的展开按钮闪 3 下提醒。
+  flash: { type: Number, default: 0 },
+})
 
 // 默认收起（2026-12-09 调整）：首次使用不自动弹出挡住会话框；用户展开过（存了 '0'）则保持展开。
 const folded = ref((() => {
   try { return localStorage.getItem('chat.changesFolded') !== '0' } catch { return true }
 })())
 
+// 闪动：按钮按 flash 重新挂载，动画从头跑 3 下；抽屉开着时没有按钮，也就不闪。
+const flashing = ref(false)
+watch(() => props.flash, () => { if (folded.value) flashing.value = true })
+
 // 本次抽屉打开期间的动作，收起时合并记一条汇总（ADR 0113；状态本身在每步
 // 撤回/应用时已立即入库，这条只是人可读的汇总）。
 const turn = reactive({ reverts: [], applies: [] })
+
+// 宽度：左边缘可拖。下限是抽屉原来的宽度（min(1010px, 100vw - 170px)），上限是左边留 150px；
+// 拖出来的宽度记住（chat.changesWidth），窗口变窄时夹回范围内。
+const RIGHT_GAP = 12   // 抽屉右边缘离窗口右边的距离（.changes-drawer 的 right）
+const winW = ref(window.innerWidth)
+const storedW = ref((() => {
+  try { return Number(localStorage.getItem('chat.changesWidth')) || 0 } catch { return 0 }
+})())
+const minW = computed(() => Math.min(1010, winW.value - 170))
+const maxW = computed(() => Math.max(minW.value, winW.value - 150 - RIGHT_GAP))
+const drawerWidth = computed(() => Math.max(minW.value, Math.min(maxW.value, storedW.value || minW.value)))
+function startResize(e) {
+  e.preventDefault()
+  const move = (ev) => { storedW.value = window.innerWidth - ev.clientX - RIGHT_GAP }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    try { localStorage.setItem('chat.changesWidth', String(drawerWidth.value)) } catch {}
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+const onWinResize = () => { winW.value = window.innerWidth }
+onMounted(() => window.addEventListener('resize', onWinResize))
+onUnmounted(() => window.removeEventListener('resize', onWinResize))
 
 const tab = ref('sess')            // 'sess' | 'repo'
 const sess = ref({ files: [], shell_files: [] })  // GET /changes 的响应
@@ -51,10 +84,8 @@ function recordHtml(rec) {
   // rec.line 是工具结果报告的起始行号（write 从 1 起）；老会话没有结果时没有，不展示行号
   return diffHtml(recordLines(rec), rec.line)
 }
-function gitHtml(f) {
-  // 逐 hunk 渲染，行号取自 @@ 头的新旧起始行
-  return gitDiffBlocks(f.diff).map((b) => diffHtml(b.lines, b.oldStart, b.newStart)).join('')
-}
+// 仓库改动：逐 hunk 分块，行号取自 @@ 头的新旧起始行
+const gitBlocks = computed(() => (selected.value && tab.value === 'repo' ? gitDiffBlocks(selected.value.diff) : []))
 function recMeta(rec) {
   const head = tab.value === 'sess' ? `#${rec.index + 1} · ${t('chat.changesTool_' + rec.tool)} · ${fmtTime(rec.ts)}` : ''
   if (rec.reverted) return t('chat.changesRecordReverted')
@@ -183,6 +214,20 @@ async function discardFile(f) {
   } catch (e) { error.value = e.message }
 }
 
+// 丢弃某一个 hunk：序号、@@ 头与这一块的逐行内容都交给服务端重新核对，对不上就拒绝（不会撤错块）
+async function discardHunk(f, index, block) {
+  if (!(await askConfirm({
+    tone: 'danger', title: t('chat.changesDiscardHunkTitle'),
+    message: t('chat.changesDiscardHunkText', { path: f.path, hunk: block.header || `#${index + 1}` }),
+    confirmText: t('chat.changesDiscardHunk'),
+  }))) return
+  try {
+    await api.post(`/sessions/${props.sessionId}/git-changes/discard-hunk`,
+      { path: f.path, index, header: block.header || null, body: block.lines.map((l) => l.sign + l.text) })
+    await load()
+  } catch (e) { error.value = e.message }
+}
+
 const rightNote = computed(() => {
   const f = selected.value
   if (!f) return ''
@@ -208,8 +253,9 @@ const editDisabled = computed(() => !selected.value || selected.value.current ==
 </script>
 
 <template>
-  <button v-if="folded" type="button" class="changes-toggle changes-toggle-closed" :title="t('chat.changesOpen')" @click="toggleFold">⟨</button>
-  <div v-else class="changes-drawer">
+  <button v-if="folded" :key="flash" type="button" class="changes-toggle changes-toggle-closed" :class="{ flash: flashing }" :title="t('chat.changesOpen')" @click="toggleFold" @animationend="flashing = false">⟨</button>
+  <div v-else class="changes-drawer" :style="{ width: drawerWidth + 'px' }">
+    <div class="changes-resize" role="separator" aria-orientation="vertical" :aria-label="t('chat.changesResize')" :title="t('chat.changesResize')" @pointerdown="startResize"></div>
     <div class="changes-head">
       <b>{{ t('chat.changesTitle') }}</b>
       <button type="button" class="ghost changes-fold" :title="t('chat.changesClose')" @click="toggleFold">⟩</button>
@@ -271,15 +317,23 @@ const editDisabled = computed(() => !selected.value || selected.value.current ==
           </div>
           <p v-if="!selected.records.length" class="muted small" style="padding: 8px 12px">{{ t('chat.changesNoRecords') }}</p>
         </div>
-        <div v-else-if="selected" class="changes-flow changes-flow-full">
+        <div v-else-if="selected" class="changes-flow changes-flow-hunks">
           <div class="changes-block">
             <div class="changes-block-head">
               <span class="meta">{{ t('chat.changesWorktree') }}</span>
               <button type="button" class="danger" @click="discardFile(selected)">{{ t('chat.changesDiscard') }}</button>
             </div>
             <div v-if="selected.binary || selected.oversized" class="changes-empty-hint">{{ selected.binary ? t('chat.changesBinary') : t('chat.changesOversized') }}</div>
-            <div v-else-if="!selected.diff" class="changes-empty-hint">{{ t('chat.changesNoDiff') }}</div>
-            <div v-else class="diff-lines changes-lines" v-html="gitHtml(selected)"></div>
+            <div v-else-if="!gitBlocks.length" class="changes-empty-hint">{{ t('chat.changesNoDiff') }}</div>
+          </div>
+          <!-- 未跟踪文件整段都是新增，没有可单独丢弃的块：只留整文件丢弃 -->
+          <div v-for="(b, i) in gitBlocks" :key="i" class="changes-block">
+            <div class="changes-block-head">
+              <span class="tag">{{ b.header || t('chat.changesWholeFile') }}</span>
+              <span class="meta"></span>
+              <button v-if="!selected.untracked" type="button" class="danger" :disabled="loading" @click="discardHunk(selected, i, b)">{{ t('chat.changesDiscardHunk') }}</button>
+            </div>
+            <div class="diff-lines changes-lines" v-html="diffHtml(b.lines, b.oldStart, b.newStart)"></div>
           </div>
         </div>
         <div v-else class="changes-empty-hint" style="flex: 1">{{ t('chat.changesPickFile') }}</div>

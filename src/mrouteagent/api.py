@@ -332,6 +332,13 @@ class ChangesRevertIn(BaseModel):
     path: str
     index: int
 
+class ChangesHunkIn(BaseModel):
+    path: str
+    index: int
+    # 前端看到的那一块：@@ 行与逐行内容（带 +/- 前缀），服务端比对，确认 diff 没在两次请求之间变过
+    header: str | None = None
+    body: list[str] | None = None
+
 class ChangesApplyIn(BaseModel):
     path: str
     content: str
@@ -858,6 +865,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
         ok, detail, code = changes.git_discard(db, session_id, body.path)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/git-changes/discard-hunk")
+    def session_git_discard_hunk(session_id: str, body: ChangesHunkIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.git_discard_hunk(db, session_id, body.path, body.index, body.header, body.body)
         if not ok:
             raise HTTPException(code, detail)
         return {"ok": True}
