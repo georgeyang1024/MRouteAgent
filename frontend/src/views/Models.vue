@@ -159,10 +159,12 @@ const sortedModels = computed(() => {
   })
 })
 
+const PROTOCOL_BADGE = { chat_completions: 'Chat', responses: 'Responses', anthropic: 'Anthropic' }
+
 function editProvider(p) {
   providerForm.value = p
-    ? { ...p }
-    : { id: null, name: '', base_url: '', api_key: '', api_key_env: '', enabled: true }
+    ? { api_protocol: 'chat_completions', ...p }
+    : { id: null, name: '', base_url: '', api_key: '', api_key_env: '', api_protocol: 'chat_completions', enabled: true }
 }
 async function saveProvider() {
   const f = providerForm.value
@@ -328,6 +330,7 @@ async function test(m) {
         <thead>
           <tr>
             <th>{{ t('common.name') }}</th>
+            <th>{{ t('models.apiProtocol') }}</th>
             <th>{{ t('models.baseUrl') }}</th>
             <th>{{ t('models.apiKey') }}</th>
             <th>{{ t('models.state') }}</th>
@@ -337,6 +340,7 @@ async function test(m) {
         <tbody>
           <tr v-for="p in providers" :key="p.id">
             <td>{{ p.name }}</td>
+            <td><span class="badge">{{ PROTOCOL_BADGE[p.api_protocol] || 'Chat' }}</span></td>
             <td class="mono">{{ p.base_url }}</td>
             <td class="mono">{{ p.api_key || (p.api_key_env ? '$' + p.api_key_env : '—') }}</td>
             <td><span class="badge" :class="p.enabled ? 'available' : 'disabled'">{{ p.enabled ? t('common.enabled') : t('common.disabled') }}</span></td>
@@ -414,6 +418,15 @@ async function test(m) {
     <form class="modal" @submit.prevent="saveProvider">
       <h2>{{ providerForm.id ? t('common.edit') : t('models.addProvider') }}</h2>
       <label class="field"><span>{{ t('common.name') }}</span><input v-model="providerForm.name" required /></label>
+      <label class="field">
+        <span>{{ t('models.apiProtocol') }}</span>
+        <select v-model="providerForm.api_protocol">
+          <option value="chat_completions">{{ t('models.apiProtocolChat') }}</option>
+          <option value="responses">{{ t('models.apiProtocolResponses') }}</option>
+          <option value="anthropic">{{ t('models.apiProtocolAnthropic') }}</option>
+        </select>
+        <p class="hint">{{ t('models.apiProtocolHint') }}</p>
+      </label>
       <label class="field"><span>{{ t('models.baseUrl') }}</span><input v-model="providerForm.base_url" required placeholder="https://api.example.com/v1" /></label>
       <label class="field">
         <span>{{ t('models.apiKey') }}</span>
