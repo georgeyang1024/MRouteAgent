@@ -149,6 +149,7 @@ class ProviderIn(BaseModel):
     base_url: str
     api_key: str | None = None
     api_key_env: str = ""
+    api_protocol: str = "chat_completions"  # chat_completions | responses | anthropic (ADR 0115)
     enabled: bool = True
 
 
@@ -1493,9 +1494,16 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return _sse("*", [])
 
     # -- providers -----------------------------------------------------------
+    def _check_protocol(raw: str) -> str:
+        proto = (raw or "chat_completions").strip().lower()
+        if proto not in llm.API_PROTOCOLS:
+            raise HTTPException(400, f"api_protocol must be one of {', '.join(llm.API_PROTOCOLS)}")
+        return proto
+
     def _provider_out(p: dict) -> dict:
         p = dict(p)
         p["api_key"] = mask(p["api_key"])
+        p["api_protocol"] = p.get("api_protocol") or "chat_completions"
         p["enabled"] = bool(p["enabled"])
         return p
 
@@ -1505,10 +1513,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/providers")
     def create_provider(body: ProviderIn):
+        proto = _check_protocol(body.api_protocol)
         cur = db.execute(
-            "INSERT INTO providers(name, base_url, api_key, api_key_env, enabled) VALUES(?, ?, ?, ?, ?)",
+            "INSERT INTO providers(name, base_url, api_key, api_key_env, api_protocol, enabled) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
             (body.name.strip(), body.base_url.strip(), keep_or_replace(body.api_key, ""),
-             body.api_key_env.strip(), int(body.enabled)),
+             body.api_key_env.strip(), proto, int(body.enabled)),
         )
         return {"id": cur.lastrowid}
 
@@ -1517,10 +1527,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         old = db.one("SELECT * FROM providers WHERE id = ?", (pid,))
         if not old:
             raise HTTPException(404, "provider not found")
+        proto = _check_protocol(body.api_protocol)
         db.execute(
-            "UPDATE providers SET name = ?, base_url = ?, api_key = ?, api_key_env = ?, enabled = ? WHERE id = ?",
+            "UPDATE providers SET name = ?, base_url = ?, api_key = ?, api_key_env = ?, "
+            "api_protocol = ?, enabled = ? WHERE id = ?",
             (body.name.strip(), body.base_url.strip(), keep_or_replace(body.api_key, old["api_key"]),
-             body.api_key_env.strip(), int(body.enabled), pid),
+             body.api_key_env.strip(), proto, int(body.enabled), pid),
         )
         # A renamed provider renames its models' usage labels: their prices
         # follow from today (ADR 0105).
@@ -1549,10 +1561,19 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         key = llm.resolve_api_key(p)
         if key:
             headers["Authorization"] = f"Bearer {key}"
+            if (p.get("api_protocol") or "") == "anthropic":
+                headers["x-api-key"] = key
+                headers["anthropic-version"] = llm.ANTHROPIC_VERSION
         base = p["base_url"].rstrip("/")
         url = base + "/models"
         try:
             resp = await llm.get_through_outlets(url, headers)
+            # Anthropic SDK style base URLs omit /v1; retry /v1/models once on bare-host 404.
+            if resp.status_code == 404 and not urlsplit(base).path.rstrip("/"):
+                alt = base + "/v1/models"
+                alt_resp = await llm.get_through_outlets(alt, headers)
+                if alt_resp.status_code == 200:
+                    url, resp = alt, alt_resp
         except httpx.HTTPError as e:
             raise HTTPException(502, f"network error: {type(e).__name__}: {e} (GET {url})")
         if resp.status_code != 200:

@@ -371,6 +371,11 @@ const messages = {
     models: {
       providers: 'Providers', models: 'Models', addProvider: 'Add provider', addModel: 'Add model',
       baseUrl: 'Base URL', apiKey: 'API key', apiKeyEnv: 'API key environment variable',
+      apiProtocol: 'Protocol',
+      apiProtocolChat: 'OpenAI Chat Completions (/chat/completions)',
+      apiProtocolResponses: 'OpenAI Responses (/responses)',
+      apiProtocolAnthropic: 'Anthropic Messages (/messages)',
+      apiProtocolHint: 'Chat Completions for OpenAI-compatible gateways, Responses for Codex/Responses-only endpoints, Anthropic for Claude Messages endpoints.',
       apiKeyHint: 'Stored in plain text in the local database. Leave unchanged to keep the saved key.',
       apiKeyEnvHint: 'Alternative to storing the key: the name of an environment variable that holds it.',
       provider: 'Provider', modelId: 'Model ID', tier: 'Tier', contextWindow: 'Context window (tokens)',
@@ -968,6 +973,11 @@ const messages = {
     models: {
       providers: '供应商', models: '模型', addProvider: '添加供应商', addModel: '添加模型',
       baseUrl: 'Base URL', apiKey: 'API key', apiKeyEnv: '存放 API key 的环境变量名',
+      apiProtocol: '接口协议',
+      apiProtocolChat: 'OpenAI Chat Completions (/chat/completions)',
+      apiProtocolResponses: 'OpenAI Responses (/responses)',
+      apiProtocolAnthropic: 'Anthropic Messages (/messages)',
+      apiProtocolHint: 'OpenAI 兼容网关选 Chat Completions；Codex 专属渠道选 Responses；Claude 原生或中转选 Anthropic。',
       apiKeyHint: '以明文存在本地数据库里。不修改则保留已保存的 key。',
       apiKeyEnvHint: '不想保存 key 时用：填写存放 key 的环境变量名。',
       provider: '供应商', modelId: '模型 ID', tier: '档位', contextWindow: '上下文容量（token）',
