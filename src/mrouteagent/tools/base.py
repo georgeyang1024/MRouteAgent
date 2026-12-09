@@ -23,6 +23,8 @@ class ToolContext:
     # The service's Database, for the tools that keep records of their own (a
     # generation job, ADR 0091); a context built without one has None.
     db: Any = None
+    # Per-context file SHA-1 hashes recorded on read/write/edit to block stale overwrites (ADR 0116).
+    read_hashes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

@@ -163,6 +163,8 @@ class ModelIn(BaseModel):
     effort_param: str = ""  # thinking-strength request field; empty means not sent
     effort_value: str = ""
     vision: bool = False  # takes images, ticked by hand (ADR 0053)
+    first_token_timeout_s: float | None = None  # optional per-model override (ADR 0116)
+    idle_timeout_s: float | None = None
     enabled: bool = True
     # yuan per million tokens for the estimated bill (ADR 0105); input and
     # output both empty: not billed; cache empty: cached input at the input price
@@ -1689,6 +1691,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             "max_output_tokens": m["max_output_tokens"], "concurrency": m["concurrency"],
             "effort_param": m["effort_param"], "effort_value": m["effort_value"],
             "vision": bool(m.get("vision")),
+            "first_token_timeout_s": m.get("first_token_timeout_s"),
+            "idle_timeout_s": m.get("idle_timeout_s"),
             "enabled": bool(m["enabled"]),
             "provider_enabled": bool(m["provider_enabled"]),
             "cooldown_until": m["cooldown_until"] if m["cooldown_until"] > now else 0,
@@ -1719,6 +1723,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(400, f"effort_value must be one of {', '.join(EFFORT_PARAMS[param])}")
         if not param:
             body.effort_param, body.effort_value = "", ""
+        for key in ("first_token_timeout_s", "idle_timeout_s"):
+            val = getattr(body, key)
+            if val is not None and (not math.isfinite(val) or val <= 0):
+                raise HTTPException(400, f"{key} must be greater than 0")
         try:
             body.price_input, body.price_output, body.price_cache = prices.check(body.model_dump())
         except ValueError as e:
@@ -1737,11 +1745,13 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         _check_model(body)
         cur = db.execute(
             "INSERT INTO models(provider_id, model, label, tier, context_window, max_output_tokens, "
-            "concurrency, effort_param, effort_value, vision, enabled, price_input, price_output, price_cache) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "concurrency, effort_param, effort_value, vision, first_token_timeout_s, idle_timeout_s, "
+            "enabled, price_input, price_output, price_cache) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (body.provider_id, body.model.strip(), body.label.strip()[:40], body.tier, body.context_window,
              body.max_output_tokens or None, body.concurrency,
-             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), int(body.enabled),
+             body.effort_param.strip(), body.effort_value.strip(), int(body.vision),
+             body.first_token_timeout_s, body.idle_timeout_s, int(body.enabled),
              body.price_input, body.price_output, body.price_cache),
         )
         prices.sync(db, cur.lastrowid)  # the price of today, for the bill (ADR 0105)
@@ -1769,11 +1779,13 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 setattr(body, key, was)
         db.execute(
             "UPDATE models SET provider_id = ?, model = ?, label = ?, tier = ?, context_window = ?, "
-            "max_output_tokens = ?, concurrency = ?, effort_param = ?, effort_value = ?, vision = ?, enabled = ?, "
+            "max_output_tokens = ?, concurrency = ?, effort_param = ?, effort_value = ?, vision = ?, "
+            "first_token_timeout_s = ?, idle_timeout_s = ?, enabled = ?, "
             "price_input = ?, price_output = ?, price_cache = ? WHERE id = ?",
             (body.provider_id, body.model.strip(), body.label.strip()[:40], body.tier, body.context_window,
              body.max_output_tokens or None, body.concurrency,
-             body.effort_param.strip(), body.effort_value.strip(), int(body.vision), int(body.enabled),
+             body.effort_param.strip(), body.effort_value.strip(), int(body.vision),
+             body.first_token_timeout_s, body.idle_timeout_s, int(body.enabled),
              body.price_input, body.price_output, body.price_cache, mid),
         )
         prices.sync(db, mid)  # a changed price (or name) counts from today (ADR 0105)
@@ -1805,11 +1817,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             },
         }
         started = time.monotonic()
+        first_to, idle_to = llm.model_timeouts(model, {
+            "first_token_timeout_s": db.get_setting("first_token_timeout_s"),
+            "idle_timeout_s": db.get_setting("idle_timeout_s"),
+        })
         try:
             resp = await llm.chat(
                 model, [{"role": "user", "content": "Call the ping tool with text \"ok\"."}], [ping],
-                idle_timeout=float(db.get_setting("idle_timeout_s")),
-                first_token_timeout=float(db.get_setting("first_token_timeout_s")),
+                idle_timeout=idle_to,
+                first_token_timeout=first_to,
             )
         except llm.LLMError as e:
             return {"ok": False, "error": str(e), "latency_ms": int((time.monotonic() - started) * 1000)}

@@ -10,6 +10,7 @@ reply. The caller reacts to any LLMError by failing over to another model.
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import json
 import os
 import platform
@@ -87,10 +88,37 @@ class LLMError(Exception):
     same model (ADR 0102 revision). A timeout, a network error, an empty reply
     or an error inside the stream carries no status and stays retryable."""
 
-    def __init__(self, message: str, *, timeout: bool = False, status: int | None = None):
+    def __init__(self, message: str, *, timeout: bool = False, status: int | None = None,
+                 retry_after: float | None = None):
         super().__init__(message)
         self.timeout = timeout
         self.status = status
+        self.retry_after = retry_after
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or IMF-fixdate) into seconds."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        return secs if secs > 0 else None
+    except ValueError:
+        pass
+    try:
+        delta = email.utils.parsedate_to_datetime(raw).timestamp() - time.time()
+        return delta if delta > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def model_timeouts(model: dict, settings: dict) -> tuple[float, float]:
+    """Return (first_token_timeout_s, idle_timeout_s), honoring per-model overrides (ADR 0116)."""
+    ft, it = model.get("first_token_timeout_s"), model.get("idle_timeout_s")
+    first_to = float(ft) if ft is not None and float(ft) > 0 else float(settings["first_token_timeout_s"])
+    idle_to = float(it) if it is not None and float(it) > 0 else float(settings["idle_timeout_s"])
+    return first_to, idle_to
 
 
 def resolve_api_key(model: dict) -> str:
@@ -336,7 +364,9 @@ async def chat(
         async with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
             if resp.status_code != 200:
                 text = (await resp.aread()).decode("utf-8", "replace")
-                raise LLMError(f"HTTP {resp.status_code}: {text[:500]}", status=resp.status_code)
+                retry_after = parse_retry_after(resp.headers.get("retry-after"))
+                raise LLMError(f"HTTP {resp.status_code}: {text[:500]}", status=resp.status_code,
+                               retry_after=retry_after)
             lines = resp.aiter_lines().__aiter__()
             while True:
                 if first_token is None:

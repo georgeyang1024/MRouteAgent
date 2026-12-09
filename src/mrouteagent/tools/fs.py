@@ -6,6 +6,8 @@ cited as path:line.
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
 import os
 import unicodedata
 from pathlib import Path
@@ -36,6 +38,48 @@ def _fmt_size(n: int) -> str:
     return f"{n / 1024:.1f}KB" if n >= 1024 else f"{n}B"
 
 
+def _file_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _sha1(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def _check_not_stale(ctx: ToolContext, path: Path, raw: bytes) -> None:
+    """Reject write/edit if a previously read file changed externally on disk (ADR 0116)."""
+    prev = ctx.read_hashes.get(_file_key(path))
+    if prev is not None and _sha1(raw) != prev:
+        raise ToolError(
+            f"{path} has been modified on disk since you last read it. "
+            "Call read again to inspect the latest contents before editing."
+        )
+
+
+def _closest_match_hint(content: str, old: str) -> str:
+    """Return the closest matching line window (similarity >= 0.6) to help fix missed edits."""
+    hay_lines = content.splitlines()
+    old_lines = old.splitlines()
+    win = max(1, len(old_lines))
+    if not any(ln.strip() for ln in old_lines) or not hay_lines or len(hay_lines) > 2000 or win > 80:
+        return ""
+    target = "\n".join(ln.strip() for ln in old_lines)
+    best_ratio, best_idx = 0.0, 0
+    for i in range(max(1, len(hay_lines) - win + 1)):
+        candidate = "\n".join(ln.strip() for ln in hay_lines[i:i + win])
+        sm = difflib.SequenceMatcher(None, target, candidate)
+        if sm.quick_ratio() <= best_ratio:
+            continue
+        ratio = sm.ratio()
+        if ratio > best_ratio:
+            best_ratio, best_idx = ratio, i
+    if best_ratio < 0.6:
+        return ""
+    start, end = max(0, best_idx - 1), min(len(hay_lines), best_idx + win + 1)
+    snippet = "\n".join(f"{n}\t{hay_lines[n - 1]}" for n in range(start + 1, end + 1))
+    return f"\n\nClosest match ({best_ratio:.0%} similar, lines {start + 1}-{end}):\n{snippet}"
+
+
 # -- read ------------------------------------------------------------------
 async def read(args: dict, ctx: ToolContext) -> str:
     path = resolve_path(ctx.cwd, args["path"])
@@ -48,6 +92,7 @@ async def read(args: dict, ctx: ToolContext) -> str:
     if path.suffix.lower() in IMAGE_SUFFIXES:
         raise ToolError("Reading images is not supported.")
     raw = await asyncio.to_thread(path.read_bytes)
+    ctx.read_hashes[_file_key(path)] = _sha1(raw)
     if b"\0" in raw[:8192]:
         raise ToolError(f"{path} looks like a binary file ({_fmt_size(len(raw))}); read cannot show it.")
     text = raw.decode("utf-8-sig", "replace")
@@ -102,9 +147,12 @@ async def write(args: dict, ctx: ToolContext) -> str:
     content = args["content"]
     async with _lock_for(path):
         def _do() -> None:
+            if path.is_file():
+                _check_not_stale(ctx, path, path.read_bytes())
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
+            data = content.encode("utf-8")
+            path.write_bytes(data)
+            ctx.read_hashes[_file_key(path)] = _sha1(data)
         await asyncio.to_thread(_do)
     return f"Successfully wrote {len(content.encode('utf-8'))} bytes to {path}"
 
@@ -173,9 +221,10 @@ def apply_edits(content: str, edits: list[dict], path: str) -> tuple[str, int, l
             if hits and new.endswith("\n") and old.endswith("\n"):
                 new = new[:-1]  # the fuzzy span excludes the final newline
         if not hits:
+            hint = _closest_match_hint(content, old)
             raise ToolError(
                 f"Could not find {label} in {path}. The oldText must match exactly including all "
-                f"whitespace and newlines, and must not include the line-number prefix shown by read."
+                f"whitespace and newlines, and must not include the line-number prefix shown by read.{hint}"
             )
         if len(hits) > 1:
             raise ToolError(
@@ -239,14 +288,15 @@ async def edit(args: dict, ctx: ToolContext) -> str:
     async with _lock_for(path):
         def _do() -> tuple[int, list[int]]:
             raw = path.read_bytes()
+            _check_not_stale(ctx, path, raw)
             bom = raw.startswith(b"\xef\xbb\xbf")
             text = raw.decode("utf-8-sig")
             crlf = "\r\n" in text
             result, count, starts = apply_edits(text.replace("\r\n", "\n"), edits, str(path))
-            if crlf:
-                result = result.replace("\n", "\r\n")
-            data = result.encode("utf-8")
-            path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + data)
+            out_text = result.replace("\n", "\r\n") if crlf else result
+            payload = (b"\xef\xbb\xbf" if bom else b"") + out_text.encode("utf-8")
+            path.write_bytes(payload)
+            ctx.read_hashes[_file_key(path)] = _sha1(payload)
             return count, starts
         try:
             count, starts = await asyncio.to_thread(_do)

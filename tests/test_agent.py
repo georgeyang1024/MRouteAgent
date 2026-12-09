@@ -512,11 +512,18 @@ async def test_http_error_cools_at_once_and_rotates(db, tmp_path, failure):
     assert result == "answer"
     assert [r["model"] for r in fake.requests] == ["bad", "good"]
     failed = [d for t, d in events if t == "model_failed"]
-    assert len(failed) == 1 and failed[0]["cooldown_until"] > time.time() + 200
-    assert failed[0]["status"] == failure.status_code
+    assert len(failed) == 1 and failed[0]["status"] == failure.status_code
     assert "retry" not in types(events)
     assert [d for t, d in events if t == "failover"] == [{"from": "fake/bad", "to": "fake/good"}]
-    assert db.get_model(bad)["cooldown_until"] > time.time() + 200
+    rem = db.get_model(bad)["cooldown_until"] - time.time()
+    if failure.status_code == 400:
+        assert failed[0]["cooldown_until"] == 0 and db.get_model(bad)["cooldown_until"] == 0
+    elif failure.status_code == 429:
+        assert 20 <= rem <= 40
+    elif 500 <= failure.status_code < 600:
+        assert 50 <= rem <= 70
+    else:
+        assert rem > 200
 
 
 async def test_auto_model_retries_uses_the_setting(db, tmp_path):
@@ -1116,9 +1123,9 @@ async def test_pinned_model_is_retried_alone_until_the_setting_runs_out(db, tmp_
         {"model": "fake/chosen", "attempt": 2, "max": 2, "wait_s": 2 * agent_mod.RETRY_DELAY_S},
     ]
     assert "failover" not in types(events)
-    # the retries ran out on a 5xx: the model cools down for the next turn
+    # the retries ran out on a 5xx: the model cools down (first 5xx tier: ~60s, ADR 0116)
     assert [d["cooldown_until"] > 0 for t, d in events if t == "model_failed"] == [False, False, True]
-    assert db.get_model(chosen)["cooldown_until"] > time.time() + 200
+    assert 40 <= db.get_model(chosen)["cooldown_until"] - time.time() <= 75
 
 
 async def test_pinned_timeout_does_not_cool_the_model(db, tmp_path):
