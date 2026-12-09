@@ -466,8 +466,8 @@ def _command_targets(command: str) -> list[str]:
 # 仓库改动（git）
 # ---------------------------------------------------------------------------
 
-def _git(root: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=timeout)
+def _git(root: str, *args: str, timeout: int = 10, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=timeout, input=stdin)
 
 
 def repo_root(cwd: str) -> str | None:
@@ -550,6 +550,14 @@ def _git_file_view(root: str, path: str, staged: bool, untracked: bool) -> dict:
     return view
 
 
+def _repo_rel(root: str, path: str) -> Path | None:
+    """仓库内文件的相对路径；路径不是绝对路径或不在仓库里时 None。"""
+    full = Path(path)
+    if not full.is_absolute() or Path(root).resolve() not in full.resolve().parents:
+        return None
+    return full.relative_to(Path(root))
+
+
 def git_discard(db, session_id: str, path: str) -> tuple[bool, str, int]:
     """丢弃一个文件的工作区改动：已跟踪恢复到 HEAD（含暂存区），未跟踪删除。"""
     session = db.get_session(session_id)
@@ -558,11 +566,12 @@ def git_discard(db, session_id: str, path: str) -> tuple[bool, str, int]:
     root = repo_root(session["cwd"])
     if not root:
         return False, "不是 git 仓库", 400
-    full = Path(path)
-    if not full.is_absolute() or Path(root).resolve() not in full.resolve().parents:
+    rel = _repo_rel(root, path)
+    if rel is None:
         return False, "路径不在仓库里", 400
+    full = Path(path)
     try:
-        proc = _git(root, "status", "--porcelain=v1", "-z", "--", full.relative_to(Path(root)))
+        proc = _git(root, "status", "--porcelain=v1", "-z", "--", str(rel))
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False, "git 查询失败", 409
     token = proc.stdout.decode("utf-8", "replace").split("\0")[0]
@@ -575,12 +584,78 @@ def git_discard(db, session_id: str, path: str) -> tuple[bool, str, int]:
             return False, f"删除失败：{e}", 409
         return True, "", 200
     try:
-        proc = _git(root, "restore", "--source=HEAD", "--staged", "--worktree", "--",
-                    full.relative_to(Path(root)))
+        proc = _git(root, "restore", "--source=HEAD", "--staged", "--worktree", "--", str(rel))
     except (OSError, subprocess.TimeoutExpired):
         return False, "git restore 失败", 409
     if proc.returncode != 0:
         return False, proc.stderr.decode("utf-8", "replace").strip() or "git restore 失败", 409
+    return True, "", 200
+
+
+# 反向应用时不接的改动形态：新增/删除文件、改名、改权限——它们没有「这一块」可言，
+# 只能整文件丢弃（head 里带这些行会把整文件的形态一并反向掉）。
+_NOT_A_PLAIN_EDIT = ("new file mode", "deleted file mode", "old mode", "new mode",
+                     "rename ", "similarity index", "copy ")
+
+
+def _split_hunks(diff: str) -> tuple[list[str], list[list[str]]]:
+    """unified diff → (头部行, 各 hunk 行)：头部是第一个 @@ 之前的行，每个 hunk 含自己的 @@ 行。
+    只按 \\n 拆，内容里的 \\r、换页符之类原样留在行内（反向应用要逐字节对得上）。"""
+    lines = diff.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    head: list[str] = []
+    hunks: list[list[str]] = []
+    for line in lines:
+        if line.startswith("@@"):
+            hunks.append([line])
+        elif hunks:
+            hunks[-1].append(line)
+        else:
+            head.append(line)
+    return head, hunks
+
+
+def git_discard_hunk(db, session_id: str, path: str, index: int, header: str | None = None,
+                     body: list[str] | None = None) -> tuple[bool, str, int]:
+    """丢弃一个文件 diff 里的第 index 个 hunk：服务端重新取 diff，只把这一块反向应用到
+    工作区（不动暂存区），其余改动保留。diff 与盘面对不上时拒绝（409）。
+
+    header（@@ 行）与 body（这一块的逐行内容，带 +/- 前缀）是前端看到的那一块：两个都
+    要与当前 diff 一致。只比 @@ 头不够——外部改动叠进同一块后头不变，内容却变了。"""
+    session = db.get_session(session_id)
+    if not session:
+        return False, "session not found", 404
+    root = repo_root(session["cwd"])
+    if not root:
+        return False, "不是 git 仓库", 400
+    rel = _repo_rel(root, path)
+    if rel is None:
+        return False, "路径不在仓库里", 400
+    try:
+        proc = _git(root, "diff", "HEAD", "--", str(rel))
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "git 查询失败", 409
+    if proc.returncode != 0:
+        return False, proc.stderr.decode("utf-8", "replace").strip() or "git 查询失败", 409
+    head, hunks = _split_hunks(proc.stdout.decode("utf-8", "replace"))
+    stale = "diff 已经变了（文件在看过之后又被改过），请刷新后重试"
+    if index < 0 or index >= len(hunks):
+        return False, stale, 409
+    if header is not None and hunks[index][0] != header:
+        return False, stale, 409
+    if body is not None and [line for line in hunks[index][1:] if line[:1] in ("+", "-", " ")] != body:
+        return False, stale, 409
+    if any(line.startswith(_NOT_A_PLAIN_EDIT) for line in head):
+        return False, "这个文件是新增、删除、改名或改了权限，没有可单独丢弃的改动块；请整文件丢弃", 409
+    patch = ("\n".join(head + hunks[index]) + "\n").encode("utf-8")
+    try:
+        proc = _git(root, "apply", "--reverse", "-", stdin=patch)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "git apply 失败", 409
+    if proc.returncode != 0:
+        return False, ("这一块改动已经撤不回去（文件与 diff 对不上）："
+                       + (proc.stderr.decode("utf-8", "replace").strip() or "git apply 失败")), 409
     return True, "", 200
 
 
@@ -592,11 +667,12 @@ def git_apply(db, session_id: str, path: str, content: str) -> tuple[bool, str, 
     root = repo_root(session["cwd"])
     if not root:
         return False, "不是 git 仓库", 400
-    full = Path(path)
-    if not full.is_absolute() or Path(root).resolve() not in full.resolve().parents:
+    rel = _repo_rel(root, path)
+    if rel is None:
         return False, "路径不在仓库里", 400
+    full = Path(path)
     try:
-        proc = _git(root, "status", "--porcelain=v1", "-z", "--", full.relative_to(Path(root)))
+        proc = _git(root, "status", "--porcelain=v1", "-z", "--", str(rel))
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False, "git 查询失败", 409
     if not proc.stdout.decode("utf-8", "replace").split("\0")[0]:
