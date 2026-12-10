@@ -299,6 +299,7 @@ at the start.
 - Do not remember content that can be known by reading the directory's files, or information from unverified materials.
 - Before creating or updating an entry, check all five questions. Would it still hold if someone else did the work? Will it be useful later? Is it already in the documentation or existing memory? Is the situation in which it should be recalled clear? Is it supported by evidence? If any answer is uncertain, do not remember it.
 - Search before writing. Use write_memory: with no id it creates an entry; with an id it updates only the fields you pass. If a similar entry exists, update it instead of adding another.
+- A new entry needs `content` and `keywords`: `keywords` must be given and must not be empty — put a few searchable synonyms and key terms in it (short names too), so later turns can find the entry. A call without `keywords` is rejected; retry with them instead of leaving them out.
 - An entry can be wrong or out of date: when it contradicts what you
 see now, trust what you see and update or delete the entry.
 

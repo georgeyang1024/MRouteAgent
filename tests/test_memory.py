@@ -185,6 +185,10 @@ def test_the_tool_names_and_schemas(mem):
     assert TOOL_NAMES == ("memory_search", "write_memory", "memory_delete", "write_guidance")
     assert set(tools) == set(TOOL_NAMES)
     assert set(tools["write_memory"].parameters["properties"]) == {"id", "content", "keywords", "folder_name"}
+    # a new entry needs content + keywords; an update only needs an id (partial fields)
+    assert tools["write_memory"].parameters["anyOf"] == [
+        {"required": ["content", "keywords"]}, {"required": ["id"]},
+    ]
     assert set(tools["write_guidance"].parameters["properties"]) == {"text"}
     for t in tools.values():  # the tool descriptions name only these tools
         assert "execute_sql" not in t.description
@@ -208,6 +212,16 @@ async def test_write_memory_creates_or_updates_partially(mem):
         await tool.handler({"id": 99, "content": "x"}, ctx("/w/mrouteagent", "s_x"))
     with pytest.raises(ToolError, match="Nothing to change"):
         await tool.handler({"id": 1}, ctx("/w/mrouteagent", "s_x"))
+
+
+async def test_write_memory_still_requires_keywords_on_create(mem):
+    # glm-5.3-flash sent only content + folder_name 34 times across two turns and
+    # failed each time; keywords stay mandatory — no deriving them from content.
+    tool = next(t for t in memory_tools(mem) if t.name == "write_memory")
+    with pytest.raises(ToolError, match="keywords must not be empty"):
+        await tool.handler({"content": "用户用 uv 管理依赖，不用 pip", "folder_name": "repo"},
+                           ctx("/w/repo", "s_x"))
+    assert mem.get(1) is None
 
 
 def test_format_entry(mem):
@@ -275,6 +289,7 @@ def test_the_memory_section_covers_entries(db, tmp_path):
     prompt = system_prompt(db, "chat", str(tmp_path), ["read", "write_memory", "memory_search"], {},
                            "handoff-session")
     assert "write_memory" in prompt
+    assert "A new entry needs `content` and `keywords`" in prompt  # keywords are mandatory
     assert "handoff session id" not in prompt
 
 

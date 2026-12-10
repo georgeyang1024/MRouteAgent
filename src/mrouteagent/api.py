@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import SERVER_NAME, __version__, asr, attachments, assistant, files, integrations, llm, ocr, skills
+from . import SERVER_NAME, __version__, asr, attachments, assistant, changes, files, integrations, llm, ocr, skills
 from . import modelimport
 from . import project_mcp
 from . import schedules as sched
@@ -149,6 +149,7 @@ class ProviderIn(BaseModel):
     base_url: str
     api_key: str | None = None
     api_key_env: str = ""
+    api_protocol: str = "chat_completions"  # chat_completions | responses | anthropic (ADR 0115)
     enabled: bool = True
 
 
@@ -322,6 +323,40 @@ class SessionIn(SessionUpdateIn):
     # "last" pins the session to the last-used model (ADR 0027), a snapshot of
     # settings.last_chat_model_id taken when the conversation is created.
     last_model: bool | None = None
+
+
+# 改动抽屉的请求体（spec 0113）：路径必须给；逐条撤回带记录序号；应用带全文；收起带动作汇总。
+class ChangesPathIn(BaseModel):
+    path: str
+
+class ChangesRevertIn(BaseModel):
+    path: str
+    index: int
+
+class ChangesHunkIn(BaseModel):
+    path: str
+    index: int
+    # 前端看到的那一块：@@ 行与逐行内容（带 +/- 前缀），服务端比对，确认 diff 没在两次请求之间变过
+    header: str | None = None
+    body: list[str] | None = None
+
+class ChangesApplyIn(BaseModel):
+    path: str
+    content: str
+    # 编辑器打开时看到的磁盘内容：给了就多一道外部修改检测（磁盘 ≠ base → 409），
+    # 对记录已吸收（applied 状态）的文件是唯一可用的检测手段。
+    base: str | None = None
+
+class ChangesRevertAction(BaseModel):
+    path: str
+    index: int
+
+class ChangesApplyAction(BaseModel):
+    path: str
+
+class ChangesCloseIn(BaseModel):
+    reverts: list[ChangesRevertAction] = []  # 逐条撤回（整文件撤回=该文件全部未撤序号）
+    applies: list[ChangesApplyAction] = []
 
 
 # The settings fields of both bodies, everything but the working directory: what
@@ -772,6 +807,86 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             "mcp_json": mcp_json,
             "mcp_json_exists": os.path.isfile(mcp_json),
         }
+
+    # -- 改动抽屉（spec 0113）：会话改动的重放与撤回、仓库改动。读打开，写靠中间件的令牌 --
+    @api.get("/sessions/{session_id}/changes")
+    def session_changes_view(session_id: str):
+        session = db.get_session(session_id)
+        if not session:
+            raise HTTPException(404, "session not found")
+        return changes.session_changes(db, session_id)
+
+    @api.post("/sessions/{session_id}/changes/revert-record")
+    def session_revert_record(session_id: str, body: ChangesRevertIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.revert_record(db, session_id, body.path, body.index)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/changes/revert-file")
+    def session_revert_file(session_id: str, body: ChangesPathIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.revert_file(db, session_id, body.path)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/changes/apply")
+    def session_apply_edit(session_id: str, body: ChangesApplyIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.apply_edit(db, session_id, body.path, body.content, body.base)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/changes/close")
+    def session_changes_close(session_id: str, body: ChangesCloseIn):
+        """抽屉收起时把本次的逐条撤回与应用合并记一条动作（ADR 0113）。"""
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        # 状态在每步撤回/应用时已立即入库；这条只是人可读的汇总（ADR 0113）。
+        changes.log_action(db, session_id, {"summary": True,
+                                            "reverts": [r.model_dump() for r in body.reverts],
+                                            "applies": [a.model_dump() for a in body.applies]})
+        return {"ok": True}
+
+    @api.get("/sessions/{session_id}/git-changes")
+    def session_git_changes(session_id: str):
+        session = db.get_session(session_id)
+        if not session:
+            raise HTTPException(404, "session not found")
+        return changes.git_changes(db, session_id)
+
+    @api.post("/sessions/{session_id}/git-changes/discard")
+    def session_git_discard(session_id: str, body: ChangesPathIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.git_discard(db, session_id, body.path)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/git-changes/discard-hunk")
+    def session_git_discard_hunk(session_id: str, body: ChangesHunkIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.git_discard_hunk(db, session_id, body.path, body.index, body.header, body.body)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
+
+    @api.post("/sessions/{session_id}/git-changes/apply")
+    def session_git_apply(session_id: str, body: ChangesApplyIn):
+        if not db.get_session(session_id):
+            raise HTTPException(404, "session not found")
+        ok, detail, code = changes.git_apply(db, session_id, body.path, body.content)
+        if not ok:
+            raise HTTPException(code, detail)
+        return {"ok": True}
 
     @api.get("/sessions/{session_id}/skills")
     def session_skills(session_id: str):
@@ -1395,9 +1510,16 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return _sse("*", [])
 
     # -- providers -----------------------------------------------------------
+    def _check_protocol(raw: str) -> str:
+        proto = (raw or "chat_completions").strip().lower()
+        if proto not in llm.API_PROTOCOLS:
+            raise HTTPException(400, f"api_protocol must be one of {', '.join(llm.API_PROTOCOLS)}")
+        return proto
+
     def _provider_out(p: dict) -> dict:
         p = dict(p)
         p["api_key"] = mask(p["api_key"])
+        p["api_protocol"] = p.get("api_protocol") or "chat_completions"
         p["enabled"] = bool(p["enabled"])
         return p
 
@@ -1407,10 +1529,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/providers")
     def create_provider(body: ProviderIn):
+        proto = _check_protocol(body.api_protocol)
         cur = db.execute(
-            "INSERT INTO providers(name, base_url, api_key, api_key_env, enabled) VALUES(?, ?, ?, ?, ?)",
+            "INSERT INTO providers(name, base_url, api_key, api_key_env, api_protocol, enabled) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
             (body.name.strip(), body.base_url.strip(), keep_or_replace(body.api_key, ""),
-             body.api_key_env.strip(), int(body.enabled)),
+             body.api_key_env.strip(), proto, int(body.enabled)),
         )
         return {"id": cur.lastrowid}
 
@@ -1419,10 +1543,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         old = db.one("SELECT * FROM providers WHERE id = ?", (pid,))
         if not old:
             raise HTTPException(404, "provider not found")
+        proto = _check_protocol(body.api_protocol)
         db.execute(
-            "UPDATE providers SET name = ?, base_url = ?, api_key = ?, api_key_env = ?, enabled = ? WHERE id = ?",
+            "UPDATE providers SET name = ?, base_url = ?, api_key = ?, api_key_env = ?, "
+            "api_protocol = ?, enabled = ? WHERE id = ?",
             (body.name.strip(), body.base_url.strip(), keep_or_replace(body.api_key, old["api_key"]),
-             body.api_key_env.strip(), int(body.enabled), pid),
+             body.api_key_env.strip(), proto, int(body.enabled), pid),
         )
         # A renamed provider renames its models' usage labels: their prices
         # follow from today (ADR 0105).
@@ -1451,10 +1577,19 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         key = llm.resolve_api_key(p)
         if key:
             headers["Authorization"] = f"Bearer {key}"
+            if (p.get("api_protocol") or "") == "anthropic":
+                headers["x-api-key"] = key
+                headers["anthropic-version"] = llm.ANTHROPIC_VERSION
         base = p["base_url"].rstrip("/")
         url = base + "/models"
         try:
             resp = await llm.get_through_outlets(url, headers)
+            # Anthropic SDK style base URLs omit /v1; retry /v1/models once on bare-host 404.
+            if resp.status_code == 404 and not urlsplit(base).path.rstrip("/"):
+                alt = base + "/v1/models"
+                alt_resp = await llm.get_through_outlets(alt, headers)
+                if alt_resp.status_code == 200:
+                    url, resp = alt, alt_resp
         except httpx.HTTPError as e:
             raise HTTPException(502, f"network error: {type(e).__name__}: {e} (GET {url})")
         if resp.status_code != 200:

@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS providers (
   base_url TEXT NOT NULL,
   api_key TEXT NOT NULL DEFAULT '',
   api_key_env TEXT NOT NULL DEFAULT '',
+  api_protocol TEXT NOT NULL DEFAULT 'chat_completions',
   enabled INTEGER NOT NULL DEFAULT 1
 );
 -- Generation services (ADR 0091): one row per card, keyed by kind. The key is
@@ -198,6 +199,13 @@ CREATE TABLE IF NOT EXISTS tokens (
   webhook INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, id);
+-- Action records for the "changes drawer" (spec 0113 / ADR 0113): one row per revert (per record, per file, or edit apply) performed on a session. ts = time, data = JSON text.
+CREATE TABLE IF NOT EXISTS changes_actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  ts REAL NOT NULL,
+  data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS model_usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts REAL NOT NULL,
@@ -503,6 +511,12 @@ class Database:
         if session_cols and "ext_source" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN ext_source TEXT NOT NULL DEFAULT ''")
             self._conn.execute("ALTER TABLE sessions ADD COLUMN ext_conversation TEXT NOT NULL DEFAULT ''")
+        # Wire protocol per provider (ADR 0115): chat_completions | responses | anthropic.
+        provider_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(providers)")]
+        if provider_cols and "api_protocol" not in provider_cols:
+            self._conn.execute(
+                "ALTER TABLE providers ADD COLUMN api_protocol TEXT NOT NULL DEFAULT 'chat_completions'"
+            )
         # The per-model cap on calls in flight, added after the first release.
         model_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(models)")]
         if model_cols and "concurrency" not in model_cols:
@@ -847,7 +861,7 @@ class Database:
         order = "DESC" if saved == "high" else "ASC"
         return self.all(
             "SELECT m.*, p.name AS provider_name, p.base_url, p.api_key, p.api_key_env, "
-            "p.enabled AS provider_enabled "
+            "p.api_protocol, p.enabled AS provider_enabled "
             f"FROM models m JOIN providers p ON p.id = m.provider_id ORDER BY m.tier {order}, m.id"
         )
 
