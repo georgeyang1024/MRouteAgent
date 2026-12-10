@@ -10,7 +10,7 @@ from conftest import FakeLLM, add_model, sse
 from mrouteagent.agent import Agent, system_prompt
 from mrouteagent.app import State, create_app
 from mrouteagent.memory import (FOLDER_MAX, Memory, MemoryInputError, TOOL_NAMES,
-                            format_entry, memory_tools)
+                            expand_cjk_words, format_entry, memory_tools, split_query_words)
 from mrouteagent.scheduler import Scheduler
 from mrouteagent.tasks import TaskManager
 from mrouteagent.tools.base import ToolContext, ToolError
@@ -432,3 +432,59 @@ def test_api_settings_and_session_switch(client, tmp_path):
     preview = client.get("/api/tasks/prompt-preview").json()  # task_memory is off now
     assert "<memory>" not in preview["system_prompt"]
     assert "{session_id}" in preview["variables"]  # an environment fact either way
+
+
+# -- Two-stage CJK fallback and joint folder/general recall (ADR 0116) -------------------
+def test_split_and_expand_cjk_words_preserve_ascii_and_balance_multi_word():
+    # Stage 1 splits whitespace + Chinese full-width punctuation without breaking ASCII punctuation.
+    assert split_query_words("127.0.0.1:8730 deploy") == ["127.0.0.1:8730", "deploy"]
+    assert split_query_words("部署，代理；偏好") == ["部署", "代理", "偏好"]
+    assert split_query_words("AI") == ["AI"]
+
+    # Stage 2 does not expand short or pure-ASCII tokens.
+    assert expand_cjk_words(["AI", "缓存", "词缓存", "deploy"]) == ["AI", "缓存", "词缓存", "deploy"]
+
+    # Mixed CJK/ASCII tokens split on script boundaries.
+    mixed = expand_cjk_words(["部署Docker代理"])
+    assert mixed[0] == "部署Docker代理" and {"部署", "Docker", "代理"} <= set(mixed)
+
+    # Multi-word queries preserve EVERY original token and distribute expansion budget fairly.
+    multi = expand_cjk_words(["提示词缓存失效原因", "用户部署架构偏好"])
+    assert multi[:2] == ["提示词缓存失效原因", "用户部署架构偏好"]
+    assert any("部署" in w or "用户" in w for w in multi[2:])
+    assert any("提示" in w or "缓存" in w for w in multi[2:])
+    assert len(multi) <= 16
+
+
+async def test_two_stage_cjk_fallback_preserves_exact_precision_and_rescues_zero_hits(mem):
+    exact = mem.create("提示词缓存在系统提示词变化时失效", "提示词缓存 prompt cache")
+    unrelated_cache = mem.create("Redis 缓存默认 TTL 设为 300 秒", "Redis 缓存 TTL")
+    general = mem.create("服务部署偏好使用 Docker Compose 与反向代理", "部署 架构 偏好", folder_name=None)
+    project = mem.create("该项目后端采用 FastAPI 架构与 SQLite", "架构 FastAPI", folder_name="MRouteAgent")
+    other = mem.create("其他项目的无关记录", "架构 部署", folder_name="OtherRepo")
+
+    # Stage 1 hit: exact 5-char Chinese query does NOT expand or pull in unrelated "Redis 缓存".
+    total, items = mem.search("提示词缓存")
+    assert total == 1 and [i["id"] for i in items] == [exact["id"]]
+    assert unrelated_cache["id"] not in [i["id"] for i in items]
+
+    # Stage 2 fallback (0 hits in Stage 1): unspaced Chinese and mixed CJK/ASCII queries are rescued.
+    assert {i["id"] for i in mem.search("用户部署架构偏好")[1]} >= {general["id"], project["id"]}
+    assert general["id"] in [i["id"] for i in mem.search("部署Docker代理")[1]]
+
+    # Memory.search default (include_general=False) stays strict for the panel API.
+    total_strict, items_strict = mem.search("部署架构", folder_name="MRouteAgent")
+    assert total_strict == 1 and [i["id"] for i in items_strict] == [project["id"]]
+
+    # Joint recall includes general entries and ranks exact folder ahead of general on equal relevance.
+    total_joint, items_joint = mem.search("架构", folder_name="MRouteAgent", include_general=True)
+    assert total_joint == 2 and [i["id"] for i in items_joint] == [project["id"], general["id"]]
+    assert other["id"] not in [i["id"] for i in items_joint]
+
+    # LLM memory_search tool uses joint recall and still converts invalid folder_name to ToolError.
+    tool = next(t for t in memory_tools(mem) if t.name == "memory_search")
+    joint_out = await tool.handler({"query": "用户部署架构偏好", "folder_name": "MRouteAgent"}, ctx("/w/MRouteAgent"))
+    assert f"#{project['id']}" in joint_out and f"#{general['id']}" in joint_out and f"#{other['id']}" not in joint_out
+
+    with pytest.raises(ToolError, match="folder_name"):
+        await tool.handler({"query": "架构", "folder_name": "a" * (FOLDER_MAX + 1)}, ctx("/w/MRouteAgent"))

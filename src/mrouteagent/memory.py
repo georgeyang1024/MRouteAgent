@@ -164,6 +164,59 @@ def folder_of(value: Any) -> str | None:
 
 
 _ASCII_WORD = re.compile(r"[A-Za-z0-9]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+# Split on whitespace and Chinese full-width punctuation only (keep ASCII punctuation like host:port intact).
+_QUERY_SPLIT = re.compile(r"[\s，。、；：！？]+")
+_MIXED_RUN = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z0-9_.-]+")
+MAX_EXPANDED_WORDS = 16
+
+
+def split_query_words(query: str) -> list[str]:
+    """Split a search query on whitespace and Chinese full-width punctuation (ADR 0116)."""
+    return list(dict.fromkeys(w for w in _QUERY_SPLIT.split((query or "").strip()) if w))
+
+
+def _cjk_subterms(tok: str) -> list[str]:
+    """Candidate subterms for a long token (>= 4 chars) containing CJK characters."""
+    if len(tok) < 4 or not _CJK_RE.search(tok):
+        return []
+    out: list[str] = []
+    for run in _MIXED_RUN.findall(tok):
+        if run != tok:
+            out.append(run)
+        if _CJK_RE.fullmatch(run) and len(run) >= 4:
+            for n in (3, 2):
+                out.extend(run[i:i + n] for i in range(len(run) - n + 1))
+    return list(dict.fromkeys(out))
+
+
+def expand_cjk_words(words: list[str]) -> list[str]:
+    """Fallback expansion used only when an exact-token search returns 0 hits (ADR 0116).
+
+    Preserves every original token first, then allocates subterms round-robin
+    across eligible CJK tokens up to MAX_EXPANDED_WORDS so no trailing query
+    word is ever dropped.
+    """
+    out = list(dict.fromkeys(words))
+    seen = set(out)
+    budget = max(MAX_EXPANDED_WORDS, len(out))
+    queues = [sub for w in out if (sub := _cjk_subterms(w))]
+    idx = 0
+    while queues and len(out) < budget:
+        progressed = False
+        for q in queues:
+            if idx < len(q):
+                progressed = True
+                term = q[idx]
+                if term not in seen:
+                    seen.add(term)
+                    out.append(term)
+                    if len(out) >= budget:
+                        break
+        if not progressed:
+            break
+        idx += 1
+    return out
 
 
 def _like(word: str) -> str:
@@ -297,66 +350,78 @@ class Memory:
                     gone.append(i)
         return gone
 
+    def _search_words(self, words: list[str], base_where: list[str], base_params: list,
+                      folder_rank: str, limit: int, offset: int) -> tuple[int, list[sqlite3.Row]]:
+        where, params = list(base_where), list(base_params)
+        tests = [word_condition(w) for w in words]
+        hits = " + ".join(f"({sql})" for sql, _ in tests)
+        hit_params = [v for _, ps in tests for v in ps]
+        prefilters = [word_prefilter(w) for w in words]
+        if (all(p is not None for p in prefilters)
+                and any(len(w) < TRIGRAM_MIN for w in words)):
+            # every word can be narrowed by an index, and at least one
+            # word would otherwise scan with the whole-word GLOB: hand
+            # the planner their union as a superset of the matches, so
+            # the per-row tests run on candidates only.
+            where.append("(" + " OR ".join(sql for sql, _ in prefilters) + ")")
+            params.extend(v for _, ps in prefilters for v in ps)
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        inner = f"SELECT m.*, {hits} AS hits FROM memories m {clause}"
+        total = self._conn.execute(f"SELECT COUNT(*) FROM ({inner}) WHERE hits > 0",
+                                   (*hit_params, *params)).fetchone()[0]
+        if total == 0:
+            return 0, []
+        long_words = [w for w in words if len(w) >= TRIGRAM_MIN]
+        if long_words:
+            score = ("LEFT JOIN (SELECT rowid, bm25(memories_fts, 1.0, 2.0) AS score FROM memories_fts "
+                     "WHERE memories_fts MATCH ?) f ON f.rowid = m.id")
+            score_params = [" OR ".join('"' + w.replace('"', '""') + '"' for w in long_words)]
+            order = f"m.hits DESC, f.score IS NULL, f.score, {folder_rank}m.updated_at DESC, m.id DESC"
+        else:
+            score, score_params = "", []
+            order = f"m.hits DESC, {folder_rank}m.updated_at DESC, m.id DESC"
+        rows = self._conn.execute(
+            f"SELECT {', '.join('m.' + c for c in ENTRY_COLUMNS.split(', '))} FROM ({inner}) m {score} "
+            f"WHERE m.hits > 0 ORDER BY {order} LIMIT ? OFFSET ?",
+            (*hit_params, *params, *score_params, limit, offset)).fetchall()
+        return total, rows
+
     def search(self, query: str = "", folder_name: str | None = None, session_id: str | None = None,
-               limit: int = 20, offset: int = 0) -> tuple[int, list[dict]]:
+               limit: int = 20, offset: int = 0, *, include_general: bool = False) -> tuple[int, list[dict]]:
         """(how many entries match, this page of them). With a query, an entry
         matches when any of its words does (see word_condition); the entries
         that hit the most words come first, then by bm25 over the words of
         three characters or more (keywords weigh double; an entry only short
-        words hit has no score and comes after), then newest first. When every
-        word has an index prefilter (see word_prefilter) the scan is narrowed
-        to their union first. Without a query: only the filters apply, newest
-        first."""
+        words hit has no score and comes after), then exact-folder boost when
+        `include_general` is set, then newest first. When an exact-token search
+        finds nothing and the query contains long CJK tokens, falls back once to
+        `expand_cjk_words` (ADR 0116). Without a query: only the filters apply,
+        newest first."""
         where, params = [], []
-        if folder_of(folder_name):  # the column compares without case, like the file systems that matter
-            where.append("m.folder_name = ?")
-            params.append(folder_of(folder_name))
+        folder = folder_of(folder_name)
+        if folder:  # the column compares without case, like the file systems that matter
+            where.append("(m.folder_name = ? OR m.folder_name IS NULL)" if include_general else "m.folder_name = ?")
+            params.append(folder)
         if (session_id or "").strip():
             where.append("m.session_id = ?")
             params.append(session_id.strip())
         limit, offset = max(1, int(limit)), max(0, int(offset))
-        words = list(dict.fromkeys((query or "").split()))
+        words = split_query_words(query)
+        folder_rank = "(CASE WHEN m.folder_name IS NULL THEN 1 ELSE 0 END), " if (folder and include_general) else ""
         with self._lock:
             if words:
-                tests = [word_condition(w) for w in words]
-                hits = " + ".join(f"({sql})" for sql, _ in tests)
-                hit_params = [v for _, ps in tests for v in ps]
-                prefilters = [word_prefilter(w) for w in words]
-                if (all(p is not None for p in prefilters)
-                        and any(len(w) < TRIGRAM_MIN for w in words)):
-                    # every word can be narrowed by an index, and at least one
-                    # word would otherwise scan with the whole-word GLOB: hand
-                    # the planner their union as a superset of the matches, so
-                    # the per-row tests run on candidates only. Rows that no
-                    # prefilter takes would be misses of every word's test
-                    # anyway. Long words alone keep the plain shape: their
-                    # tests are index lookups already, and the extra OR chain
-                    # only costs a second materialization.
-                    where.append("(" + " OR ".join(sql for sql, _ in prefilters) + ")")
-                    params.extend(v for _, ps in prefilters for v in ps)
-                clause = ("WHERE " + " AND ".join(where)) if where else ""
-                inner = f"SELECT m.*, {hits} AS hits FROM memories m {clause}"
-                total = self._conn.execute(f"SELECT COUNT(*) FROM ({inner}) WHERE hits > 0",
-                                           (*hit_params, *params)).fetchone()[0]
-                long_words = [w for w in words if len(w) >= TRIGRAM_MIN]
-                if long_words:
-                    score = ("LEFT JOIN (SELECT rowid, bm25(memories_fts, 1.0, 2.0) AS score FROM memories_fts "
-                             "WHERE memories_fts MATCH ?) f ON f.rowid = m.id")
-                    score_params = [" OR ".join('"' + w.replace('"', '""') + '"' for w in long_words)]
-                    order = "m.hits DESC, f.score IS NULL, f.score, m.updated_at DESC, m.id DESC"
-                else:
-                    score, score_params = "", []
-                    order = "m.hits DESC, m.updated_at DESC, m.id DESC"
-                rows = self._conn.execute(
-                    f"SELECT {', '.join('m.' + c for c in ENTRY_COLUMNS.split(', '))} FROM ({inner}) m {score} "
-                    f"WHERE m.hits > 0 ORDER BY {order} LIMIT ? OFFSET ?",
-                    (*hit_params, *params, *score_params, limit, offset)).fetchall()
+                total, rows = self._search_words(words, where, params, folder_rank, limit, offset)
+                if total == 0:
+                    expanded = expand_cjk_words(words)
+                    if len(expanded) > len(words):
+                        total, rows = self._search_words(expanded, where, params, folder_rank, limit, offset)
             else:
                 clause = ("WHERE " + " AND ".join(where)) if where else ""
                 total = self._conn.execute(f"SELECT COUNT(*) FROM memories m {clause}", params).fetchone()[0]
                 rows = self._conn.execute(
-                    f"SELECT {ENTRY_COLUMNS} FROM memories m {clause} ORDER BY m.updated_at DESC, m.id DESC "
-                    f"LIMIT ? OFFSET ?", (*params, limit, offset)).fetchall()
+                    f"SELECT {ENTRY_COLUMNS} FROM memories m {clause} "
+                    f"ORDER BY {folder_rank}m.updated_at DESC, m.id DESC LIMIT ? OFFSET ?",
+                    (*params, limit, offset)).fetchall()
         return total, [dict(r) for r in rows]
 
     def folder_names(self) -> list[str]:
@@ -503,7 +568,8 @@ def memory_tools(memory: Memory) -> list[Tool]:
         offset = max(0, _int(args.get("offset", 0) or 0, "offset"))
         query = str(args.get("query") or "")
         try:
-            total, items = memory.search(query, args.get("folder_name"), args.get("session_id"), limit, offset)
+            total, items = memory.search(query, args.get("folder_name"), args.get("session_id"), limit, offset,
+                                         include_general=True)
         except MemoryInputError as e:
             raise ToolError(str(e))
         if not items:
@@ -570,7 +636,7 @@ def memory_tools(memory: Memory) -> list[Tool]:
             "the filters leave, newest first.",
             {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Words to look for, separated by spaces."},
-                "folder_name": {"type": "string", "description": "Only entries filed under this folder name."},
+                "folder_name": {"type": "string", "description": "Prefer entries filed under this folder name (general entries are also included, ranked after exact folder matches)."},
                 "session_id": {"type": "string", "description": "Only entries written in this session."},
                 "limit": {"type": "integer", "description": f"Entries to return, default 20, at most {SEARCH_LIMIT_MAX}."},
                 "offset": {"type": "integer", "description": "Entries to skip, for the next page."},
