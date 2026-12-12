@@ -2931,7 +2931,7 @@ async function confirmPurge() {
                 @change="setModel"
               />
             </div>
-            <!-- 顺序（2026-12-12 对换）：agent 胶囊、模型（自适应填满/收缩，上限 480px）、
+            <!-- 顺序（2026-12-12 对换）：agent 胶囊、模型（自适应填满/收缩，上限 550px）、
                  上下文用量，缓存命中率垫后 -->
             <div v-if="context" class="ctx" :title="t('detail.context')">
               <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
@@ -2940,7 +2940,8 @@ async function confirmPurge() {
             <span class="cache-hit small muted" :title="cacheHit ? t('chat.cacheHitHint', { cached: cacheHit.cached.toLocaleString(), prompt: cacheHit.prompt.toLocaleString() }) : t('chat.cacheHitNoData')">
               {{ t('chat.cacheHitLabel') }} {{ cacheHit ? cacheHit.rate.toFixed(1) + '%' : '—' }}
             </span>
-            <span class="spacer"></span>
+            <!-- 不放 spacer：它会和模型选框平分剩余空间，命中率后面永远悬一块空白，
+                 选框也到不了 550px；删掉后剩余空间全归选框，按钮紧跟命中率（2026-12-12） -->
             <button v-if="busy" type="button" class="danger" @click="stop">{{ t('chat.stop') }}</button>
             <button type="submit" :disabled="!draft.trim() && !attached.length">{{ busy ? t('chat.queueSend') : t('chat.send') }}</button>
           </div>

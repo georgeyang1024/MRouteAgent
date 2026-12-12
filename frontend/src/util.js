@@ -139,10 +139,20 @@ export function fmtSpeed(tokens, ms, estimated = false) {
   return `${estimated ? '~' : ''}${v >= 100 ? Math.round(v) : v.toFixed(1)} tok/s`
 }
 
-/** Context use such as "4,350 / 50,000 (8.7%)". */
+/** Token count short form: "999"、"4.3K"、"12K"、"3.2M"。最多 1 位小数，四舍五入，
+    整数倍省掉小数点（12,000 → 12K 而不是 12.0K），composer 上下文块窄时不再截断。 */
+export function fmtTokens(n) {
+  if (n == null || !isFinite(n)) return ''
+  if (n < 1000) return String(n)
+  const k = n < 1000000 ? 1000 : 1000000
+  const s = (n / k).toFixed(1)
+  return `${s.endsWith('.0') ? s.slice(0, -2) : s}${k === 1000 ? 'K' : 'M'}`
+}
+
+/** Context use such as "4.4K / 50K (8.7%)". */
 export function fmtContext(tokens, window) {
   if (!tokens || !window) return ''
-  return `${tokens.toLocaleString()} / ${window.toLocaleString()} (${((tokens / window) * 100).toFixed(1)}%)`
+  return `${fmtTokens(tokens)} / ${fmtTokens(window)} (${((tokens / window) * 100).toFixed(1)}%)`
 }
 
 // -- diff preview of edit tool calls ---------------------------------------------
