@@ -17,7 +17,7 @@ from mcp.server.lowlevel import NotificationOptions, Server
 from . import SERVER_NAME, __version__
 from .db import Database
 from .tasks import TaskManager
-from .tasktools import INPUT_SCHEMAS, input_schemas, tool_descriptions, tool_settings
+from .tasktools import INPUT_SCHEMAS, advertised_descriptions, input_schemas, tool_settings
 
 
 class _Server(Server):
@@ -62,7 +62,7 @@ class McpFace:
 
     async def _list_tools(self, ctx: Any, params: Any) -> types.ListToolsResult:
         self._remember(ctx)
-        descriptions = tool_descriptions(self.db)
+        descriptions = advertised_descriptions(self.db)
         schemas = input_schemas(self.db)
         return types.ListToolsResult(tools=[
             types.Tool(name=name, description=descriptions[name], input_schema=schemas[name])

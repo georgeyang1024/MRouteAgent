@@ -1,0 +1,75 @@
+// node --test: 任务界面 agent 的纯函数（ADR 0116 票 05），不依赖浏览器。
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+
+import { agentOptions, MAIN_AGENT, taskAgentView, taskCreateBody, taskFilterQuery } from '../src/taskAgent.js'
+
+test('taskFilterQuery: all five params, agent trimmed, q trimmed', () => {
+  const q = new URLSearchParams(taskFilterQuery({ status: 'running', q: '  review  ', agent: ' code-reviewer ', limit: 20, offset: 40 }))
+  assert.equal(q.get('status'), 'running')
+  assert.equal(q.get('q'), 'review')
+  assert.equal(q.get('agent'), 'code-reviewer')
+  assert.equal(q.get('limit'), '20')
+  assert.equal(q.get('offset'), '40')
+})
+
+test('taskFilterQuery: empty agent sends an empty filter (all tasks), main sentinel kept', () => {
+  const all = new URLSearchParams(taskFilterQuery({ agent: '', limit: 20, offset: 0 }))
+  assert.equal(all.get('agent'), '')
+  const main = new URLSearchParams(taskFilterQuery({ agent: MAIN_AGENT, limit: 20, offset: 0 }))
+  assert.equal(main.get('agent'), 'main')
+})
+
+test('agentOptions: all + main first, then agents with icon and source', () => {
+  const opts = agentOptions([
+    { name: 'reviewer', icon: '🔍', source: 'system', status: 'ok', description: 'read-only' },
+    { name: 'tester', icon: '🧪', source: 'project', status: 'ok', description: 'smoke tests' },
+  ], { all: 'All agents', main: '🤖 Main agent', project: 'Project', system: 'System' })
+  assert.deepEqual(opts.slice(0, 2).map((o) => o.value), ['', 'main'])
+  assert.equal(opts[0].label, 'All agents')
+  assert.equal(opts[1].label, '🤖 Main agent')
+  assert.equal(opts[2].label, '🔍 reviewer')
+  assert.match(opts[2].title, /read-only.*System/)
+  assert.equal(opts[3].label, '🧪 tester')
+  assert.match(opts[3].title, /Project/)
+})
+
+test('agentOptions: missing or invalid agents are marked, not shown as normal', () => {
+  const opts = agentOptions([
+    { name: 'broken', source: 'system', status: 'error', errors: ['model type wrong'] },
+    { name: 'gone', source: 'system', ok: false, status: 'missing' },
+  ], { broken: '⚠' })
+  assert.equal(opts[2].label, '⚠ broken')
+  assert.equal(opts[2].title, 'model type wrong')
+  assert.equal(opts[3].label, '⚠ gone')
+})
+
+test('taskAgentView: main agent is explicit and muted, never mixed with broken', () => {
+  const main = taskAgentView({ agent: '' }, { main: '🤖 Main agent', mainHint: 'no agent' })
+  assert.deepEqual(main, { text: '🤖 Main agent', cls: 'muted', title: 'no agent' })
+  const ok = taskAgentView({ agent: 'reviewer', agent_brief: { status: 'ok', icon: '🔍', description: 'read-only' } })
+  assert.deepEqual(ok, { text: '🔍 reviewer', cls: '', title: 'read-only' })
+})
+
+test('taskAgentView: missing or invalid agent shows red ⚠ name', () => {
+  const missing = taskAgentView({ agent: 'gone', agent_brief: { status: 'missing', error: 'not found' } }, { broken: '⚠ {name}' })
+  assert.deepEqual(missing, { text: '⚠ gone', cls: 'error-text', title: 'not found' })
+  const invalid = taskAgentView({ agent: 'bad', agent_brief: { status: 'error', error: 'bad yaml' } }, { broken: '⚠ {name}' })
+  assert.equal(invalid.text, '⚠ bad')
+  assert.equal(invalid.cls, 'error-text')
+})
+
+test('taskCreateBody: with agent, timeout_s is not sent; without it, minutes become seconds', () => {
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', agent: 'reviewer' }),
+    { instruction: 'go', cwd: '/repo', agent: 'reviewer' },
+  )
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', agent: '' }),
+    { instruction: 'go', cwd: '/repo', timeout_s: 600 },
+  )
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '', agent: MAIN_AGENT }),
+    { instruction: 'go', cwd: '/repo' },
+  )
+})

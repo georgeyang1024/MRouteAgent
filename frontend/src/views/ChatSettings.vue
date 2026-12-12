@@ -43,7 +43,7 @@ async function load() {
     promptDefault.value = s.defaults.mode_prompts.chat
     try {
       const cards = await getGenerationConfigs()
-      generation.value = { image: !!cards.find((x) => x.kind === 'image' && x.configured), video: !!cards.find((x) => x.kind === 'video' && x.configured) }
+      generation.value = { image: !!cards.find((x) => x.kind === 'image' && x.available), video: !!cards.find((x) => x.kind === 'video' && x.available) }
     } catch {}
   } catch (e) {
     error.value = e.message

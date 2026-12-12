@@ -215,11 +215,13 @@ class TaskManager:
 
     # -- caller-facing operations --------------------------------------------
     def submit(self, instruction: str, cwd: str, caller: str = "", timeout_s: float | None = None,
-               source: str = "mcp") -> str:
+               source: str = "mcp", agent: str | None = None) -> str:
         """A stand-alone task, from MCP or from the panel: a new session with this one turn.
-        `timeout_s` overrides the default time limit for this task only."""
+        `timeout_s` overrides the default time limit for this task only. An
+        `agent` names the agent this turn runs under (ADR 0116): a selected
+        agent owns the time limit, so callers pass no `timeout_s` with it."""
         session_id = self.create_session(cwd, source=source, title=_title(instruction), caller=caller)
-        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s)
+        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s, agent=agent)
 
     def new_session_switches(self, cwd: str = "", source: str = "chat") -> dict:
         """The switches a new conversation starts with: the panel's system
@@ -375,10 +377,10 @@ class TaskManager:
 
     def _enqueue(self, session_id: str, instruction: str, cwd: str, caller: str, mode: str,
                  timeout_s: float | None = None, attachments: list[str] | None = None, on_created=None,
-                 meta: dict | None = None) -> str:
+                 meta: dict | None = None, agent: str | None = None) -> str:
         receipt = "rcpt_" + secrets.token_hex(8)
         self.db.insert_task(receipt, instruction, cwd, caller, session_id, mode, timeout_s,
-                            attachments=attachments, meta=meta)
+                            attachments=attachments, meta=meta, agent=agent)
         if on_created is not None:
             on_created(receipt)
         self._session_of[receipt] = session_id
@@ -480,8 +482,8 @@ class TaskManager:
         receipts in batch order.
 
         `parent` is the turn that started the batch, absent for an MCP caller.
-        The tasks run in task mode in a delegated session, so they do not get
-        the task tools themselves: delegation stops at one level."""
+        The tasks run in task mode in a delegated session. Delegation can
+        continue if the selected agent has `subagents: true` (ADR 0116)."""
         receipts = ["rcpt_" + secrets.token_hex(8) for _ in specs]
         source = "subtask" if parent else "mcp"
         # Every AgentTask works under the task settings (ADR 0035): the switches
@@ -490,8 +492,9 @@ class TaskManager:
             session_id = self.create_session(cwd, source=source, caller=caller,
                                              title=_title(spec["description"] or spec["prompt"]))
             depends_on = [{"index": d, "id": receipts[d]} for d in spec["depends_on"]]
+            agent = spec.get("agent", "")  # empty string = main agent (not inherited from parent)
             self.db.insert_task(receipt, spec["prompt"], cwd, caller, session_id, "task",
-                                None, depends_on)
+                                None, depends_on, agent=agent)
             self._session_of[receipt] = session_id
             self._publish(self.db.add_event(receipt, "status", {"status": "queued"}))
             if parent:
@@ -852,12 +855,24 @@ class TaskManager:
         """Seconds the task may run, 0 for no limit (ADR 0047). A task's own
         `timeout_s` comes first. A chat turn or compaction then follows its
         session's own limit, else the chat setting `chat_timeout_s`; every
-        other AgentTask the setting `task_timeout_s`."""
+        other AgentTask the setting `task_timeout_s`. A turn that selected an
+        agent takes the agent's assembled limit instead, assembled for its
+        position; none of the session's own single-turn limits apply then
+        (ADR 0116)."""
         if task.get("timeout_s"):
             return float(task["timeout_s"])
+        session = self.db.get_session(task["session_id"])
         if task["mode"] in TURN_MODES:
-            own = session_options(self.db.get_session(task["session_id"])).get("timeout_s")
+            if session and (session.get("agent") or ""):
+                limit = self.agent.agent_timeout(session, task.get("cwd") or session["cwd"], task)
+                if limit is not None:  # an agent is selected: its limit, or the chat setting behind it
+                    return limit
+            own = session_options(session).get("timeout_s")
             return float(own if own is not None else self.db.get_setting("chat_timeout_s") or 0)
+        if session and (task.get("agent") or (session.get("agent") or "")):
+            limit = self.agent.agent_timeout(session, task.get("cwd") or session["cwd"], task)
+            if limit is not None:  # the task-position agent's own limit
+                return limit
         return float(self.db.get_setting("task_timeout_s") or 0)
 
     def _finish(self, receipt: str, status: str, result: str | None = None, error: str | None = None) -> None:

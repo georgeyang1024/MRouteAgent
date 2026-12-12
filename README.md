@@ -1,4 +1,4 @@
-# MRouteAgent 0.3.1
+# MRouteAgent 0.4.0
 
 English | [简体中文](README.zh-CN.md)
 
@@ -222,7 +222,7 @@ Besides the mode sections, one general editable section — **parallel tool call
 | `execute_sql` | Runs SQL on a SQLite file named by path (`path`, `sql`, optional `params`). A relative path resolves against the working directory; the file must exist — it is never created, and its journal mode is left alone. Nothing is refused: any database can be opened, ATTACH and DETACH run as written. Several statements, the whole call one transaction, at most 200 rows shown per statement, 30-second time limit. |
 | `bash_background`, `bash_output`, `bash_kill` (named `powershell_*` on Windows) | The background trio: start a command and get a `bg_<id>` back at once without waiting; the query tool reports the output since the last call plus the state (running / exited with its code / killed), `wait_s`: omit it to take what is there at once, a positive value waits capped by the system's max command timeout; the kill tool stops the whole process group and reports what it printed last. One set per platform, following the platform's own shell (bash on Linux/macOS, powershell on Windows — a present WSL does not add a second background set), so a dev server, a build or a long test run does not hold the turn or hit the command timeout. A background shell belongs to its session: it lives across turns in a conversation, dies when a task session's task ends, dies with a deleted session, and nothing survives a restart. At most 10 run at once per session. A non-zero exit code is reported, not an error. Conversations gate them with a session switch (a new one starts from the chat settings' "Background shell tools"), tasks with their own switch on the task settings page. See [ADR 0026](docs/adr/0026-后台shell工具.md). |
 | `web_search`, `web_fetch` | Always offered. With a Tavily or Firecrawl API key they use that service; without one, a built-in way that needs no key: search reads the Bing result page, then DuckDuckGo's; fetch downloads the page (5MB at most) and converts the HTML to Markdown, keeping `<main>` when the page marks its content. No JavaScript runs and PDFs are not read; a key fixes both. |
-| `mcp__mrouteagent__submit_tasks`, `mcp__mrouteagent__wait`, `mcp__mrouteagent__status`, `mcp__mrouteagent__cancel`, `mcp__mrouteagent__generate_conclusion` | The task tools of this service: the same definitions as `submit_tasks`, `wait`, `status`, `cancel` and `generate_conclusion` on the MCP endpoint, named the way a connected agent sees them; edit the descriptions on the panel's **MCP service** page. Offered to chat messages and to tasks created in the panel only; tasks started by `submit_tasks` do not have them, so delegation is one level deep. |
+| `mcp__mrouteagent__submit_tasks`, `mcp__mrouteagent__wait`, `mcp__mrouteagent__status`, `mcp__mrouteagent__cancel`, `mcp__mrouteagent__generate_conclusion` | The task tools of this service: the same definitions as `submit_tasks`, `wait`, `status`, `cancel` and `generate_conclusion` on the MCP endpoint, named the way a connected agent sees them; edit the descriptions on the panel's **MCP service** page. Offered to chat messages, tasks created in the panel, and agents whose `subagents` switch is on — those agents can delegate again, with no limit on levels. |
 | `mcp__<server>__<tool>` | Tools of the servers configured on the **System MCP** page (paste a Claude Code style `mcpServers` JSON; **Edit** changes one server's name and config in place, and masked secrets in `env`/`headers` are kept unless replaced; unfolding a server's tools also shows what the server says about itself in the handshake: title, version, description and instructions), and of the project servers declared in the repository root's `.mcp.json`; on a name clash the project wins. Project servers are not managed by the panel, only loaded and refreshed. |
 | `view_image` | Opens an image of the conversation by its attachment id, or a local image by path (which registers it as an attachment): a model that can see images gets the image back, any other model the text OCR finds in it on this machine (text only; needs `pip install 'mrouteagent[ocr]'`). Calls no model. Only in turns with the "Images" switch on. See [ADR 0053](docs/adr/0053-图片输入.md) and [ADR 0091](docs/adr/0091-生成图片与视频.md). |
 | `generate_image`, `image_status`, `generate_video`, `video_status` | Two generation pairs: submit with `generate_image(prompt, path)` / `generate_video(prompt, path)` and get a `gen_<id>` immediately; the matching status tool reports queued / running / done / failed / lost plus the paths of the files (`wait_s`: omit it to take the current state at once, a positive value waits up to the max command timeout (600 s); no id lists the session's last ten jobs). `generate_image` also accepts `reference`: an attachment id or a local image path. Results go to the path the model gives (relative to the task working directory), overwrite an existing file with a note of its old size, and are ordinary files, not attachments. Each pair is offered only when its service card has an address and the matching switch is on — off by default in chats, on by default for AgentTasks. See [ADR 0091](docs/adr/0091-生成图片与视频.md). |
@@ -231,7 +231,7 @@ Besides the mode sections, one general editable section — **parallel tool call
 
 Shell output keeps the last 2000 lines or 50KB; the full output is saved to a temp file.
 
-Two guards stop delegation from looping: a downstream server that identifies itself as `mrouteagent` is refused, and a task started by `submit_tasks` gets no task tools, so it cannot delegate further.
+One guard stops delegation from looping back into this service: a downstream server that identifies itself as `mrouteagent` is refused. Chain depth is not capped: an agent without `subagents` gets no task tools and is the end of the chain, each level has its own step and time limits, and a runaway batch can be cancelled by a person.
 
 ## Step limit
 
@@ -254,6 +254,63 @@ Skills in this service's data directory (`skills/`, imported on the **System ski
 A new conversation is configured before it exists: **New chat** at the top of the sidebar and the **＋** on a folder both open a dialog first — working directory (typed, or picked in the browser), title, model, and the switches below — and the session comes into being only when you press Create. The switches start out as what the service would have chosen on its own (`GET /api/sessions/defaults?cwd=`: the chat settings' defaults, then the skill switches the folder kept); the call sends back only the ones you changed, so clicking through the dialog does not rewrite the folder.
 
 "Settings" at the top of a conversation holds its name and, per conversation: project MCP tools on or off (servers from the repository root's `.mcp.json`), system MCP tools on or off (servers from the System MCP page), sub-agents on or off (whether this conversation can start AgentTasks: the five task tools and the parallel-AgentTasks prompt section follow this switch alone, not the MCP switches), project skills on or off, the system Skills on or off, each skill on its own, and scheduled tasks on or off (off takes the scheduled-task tools away; tasks that already exist keep firing). The skill switches are saved for the folder as well: a new conversation there starts with them, the MCP switch starts on again, and a change applies from that conversation's next message on. Tasks started by a conversation do not follow these switches: every task follows the task settings (see above).
+
+## Agents
+
+An agent is a YAML file defining a set of configuration keys. Select one at a position — chat, AgentTask, integration or sentinel — and it replaces the main agent there: defined keys override that position's system settings and are locked; undefined keys follow the system settings, showing the current system value greyed out. `main` is reserved for the built-in main agent; with no agent selected, behaviour is unchanged. See [ADR 0116](docs/adr/0116-用YAML定义可替换主agent的Agent.md).
+
+### Define an agent
+
+Put the file in `<data dir>/agents/<name>.yaml` (system agents, managed in **Settings → Agent settings**) or in `.agents/agents/<name>.yaml` from the working directory up to the repository root (project agents, read-only in the panel); the project copy wins on a name clash. Names use lowercase letters, digits, `-` and `_`, start with a letter or digit, and are at most 64 characters; `.yaml` and `.yml` both work. `prompt_file` is resolved relative to the agent file, not the working directory. A defined `skills` list puts each `SKILL.md` in full into `<agent_skills>` (40,000 chars per file, 120,000 in total) instead of loading skills on demand.
+
+```yaml
+# .agents/agents/code-reviewer.yaml   只写要定义的 key，其余走系统配置
+description: 只读评审改动，输出问题清单      # 必填，选择列表和委派清单里显示
+icon: 🔍                                   # 可选，不写是 🤖
+
+prompt: |                                  # 替换模板里的「角色 + <rules>」整段；也可以用 prompt_file
+  你是代码评审者。只读不改……
+model: {auto: high}                        # 或 {pin: 供应商名/模型ID}
+
+modify_exec: true                          # write、edit、bash/powershell、execute_sql
+bash_bg: false
+schedules: false
+subagents: false                           # 能否委派其它 agent（智能体任务工具）
+tools_deny: [write, edit, execute_sql]     # 只留 bash 跑 git、grep
+
+skills: [code-review]                      # 只用这几个，全文进提示词；[] 表示不用 Skill
+mcp: [codegraph, jenkins-pack]             # 只用这几个服务器；[] 表示不用 MCP
+memory: false
+
+compaction_threshold: 0.6
+max_steps: 40
+timeout_s: 900                             # 对话、任务、接入、值守每一轮的时限
+```
+
+For a read-only reviewer, do not turn `modify_exec` off: that also removes `bash`, leaving no way to run `git` or `grep`. Define `modify_exec: true` and subtract the write tools with `tools_deny: [write, edit, execute_sql]`, as above. System switches remain the ceiling: system skills switched off in the panel and disabled MCP servers are unavailable to every agent.
+
+### Pick a position
+
+- **Chat** — type `@` at the start of a message (or after whitespace), or open the agent chip to the left of the model dropdown in the composer; both use the same list, starting with the main agent. **New chat** and a conversation's **Settings** show the chosen agent's effective configuration read-only. In the terminal, `/agent` lists and switches (`/agent main` goes back). The choice is stored on the session (`sessions.agent`) and applies from the next turn; switching silently sets the model to the agent's (you can still change it from the composer dropdown), and the history is untouched.
+- **AgentTask** — the new-task dialog has an Agent dropdown; selecting one replaces the time-limit field with the agent's effective limit. Over MCP, each item of `submit_tasks` takes an optional `agent`; leaving it out uses the main agent, never the agent of the turn that submitted the batch. The name is resolved against the task's `cwd`, project agents first; an unknown or broken name rejects the whole batch.
+- **Integration and sentinel** — choose an agent in **Integration settings** (`integration_agent`) or **Sentinel settings** (`assistant_agent`). The list covers system agents plus project agents under each fixed working directory; the change applies from the next turn.
+
+### Delegation
+
+`subagents: true` gives an agent the task tools. With the switch off (or absent while the system switch is off) the agent is the end of the chain: no task tools and no delegation prompt section. With it on, the agent can call `submit_tasks` again, with no limit on levels; each level converges on its own step and time limits, and a person can cancel a runaway batch.
+
+```json
+{
+  "cwd": "/work/repo",
+  "tasks": [
+    {"prompt": "Review the diff and list findings", "agent": "code-reviewer"},
+    {"prompt": "Fix the findings", "agent": "build-fixer", "dependsOn": [0]},
+    {"prompt": "Summarise the batch"}
+  ]
+}
+```
+
+The last item has no `agent`, so it runs with the main agent. The panel records the actual agent on each turn and filters the task list by agent.
 
 ## Security
 

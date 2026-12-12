@@ -59,8 +59,8 @@ class State:
         # 语音输入的本机识别器（ADR 0060）：模型下载由 `mrouteagent serve` 在启动时触发，测试里不下载。
         self.asr = asr.Engine(str(self.db.path))
         self.tasks = TaskManager(self.db, self.agent)
-        # A notify shell's result goes through the ordinary send path, like a
-        # scheduled task's prompt does (ADR 0114).
+        # A run_then shell's result goes through the ordinary send path, like a
+        # scheduled task's prompt does (ADR 0117).
         bgshell.deliver = self.tasks.send
         self.schedules = ScheduleManager(self.db, self.tasks)
         self.integrations = Integrations(self.db, self.tasks)

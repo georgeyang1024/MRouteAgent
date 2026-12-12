@@ -117,6 +117,8 @@ export const api = {
 export const getGenerationConfigs = () => api.get('/generation')
 export const saveGenerationConfig = (kind, config) => api.put('/generation/' + kind, config)
 export const testGenerationConfig = (kind, config) => api.post('/generation/' + kind + '/test', config)
+// 恢复默认：服务端删掉这张卡片和密钥，并清掉依赖它的生成开关。
+export const deleteGenerationConfig = (kind) => api.del('/generation/' + kind)
 
 /** Upload one image (ADR 0053): a multipart form with a single `file` field,
  * sent with the access token like any write. XMLHttpRequest rather than fetch

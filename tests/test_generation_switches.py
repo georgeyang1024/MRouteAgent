@@ -33,8 +33,8 @@ def names(agent, session, settings, tmp_path):
 
 def test_generation_switches_and_card_gate(db, tmp_path):
     agent = make_agent(db)
-    db.save_generation_service('image', {'base_url': 'http://image'})
-    db.save_generation_service('video', {'base_url': 'http://video'})
+    db.save_generation_service('image', {'protocol': 'openai', 'base_url': 'http://image', 'api_key': 'sk-image'})
+    db.save_generation_service('video', {'protocol': 'openai', 'base_url': 'http://video', 'api_key': 'sk-video'})
     session = {'source': 'chat', 'options': json.dumps({'image_gen': True, 'video_gen': True})}
     handlers, schemas = names(agent, session, {}, tmp_path)
     assert {'generate_image', 'image_status', 'generate_video', 'video_status'} <= handlers
@@ -52,8 +52,8 @@ def test_generation_switches_and_card_gate(db, tmp_path):
 
 def test_task_generation_switches(db, tmp_path):
     agent = make_agent(db)
-    db.save_generation_service('image', {'base_url': 'http://image'})
-    db.save_generation_service('video', {'base_url': 'http://video'})
+    db.save_generation_service('image', {'protocol': 'openai', 'base_url': 'http://image', 'api_key': 'sk-image'})
+    db.save_generation_service('video', {'protocol': 'openai', 'base_url': 'http://video', 'api_key': 'sk-video'})
     settings = {'task_generate_image': True, 'task_generate_video': True}
     handlers, _ = names(agent, {'source': 'mcp', 'options': '{}'}, settings, tmp_path)
     assert {'generate_image', 'image_status', 'generate_video', 'video_status'} <= handlers
@@ -61,6 +61,39 @@ def test_task_generation_switches(db, tmp_path):
     handlers, _ = names(agent, {'source': 'mcp', 'options': '{}'}, settings, tmp_path)
     assert not {'generate_image', 'image_status'} & handlers
     assert {'generate_video', 'video_status'} <= handlers
+
+
+def test_tool_gate_needs_a_key_except_for_comfyui(db, tmp_path):
+    """已填写不等于可用：没密钥的 OpenAI 卡片不再装上注定失败的工具。"""
+    agent = make_agent(db)
+    db.save_generation_service('image', {'protocol': 'openai', 'base_url': 'http://image'})
+    db.save_generation_service('video', {'protocol': 'comfyui', 'base_url': 'http://video'})
+    session = {'source': 'chat', 'options': json.dumps({'image_gen': True, 'video_gen': True})}
+    handlers, schemas = names(agent, session, {}, tmp_path)
+    assert not {'generate_image', 'image_status'} & handlers
+    assert not {'generate_image', 'image_status'} & schemas
+    assert {'generate_video', 'video_status'} <= handlers
+    assert {'generate_video', 'video_status'} <= schemas
+
+    db.save_generation_service('image', {'api_key': 'sk-image-key'})
+    handlers, _ = names(agent, session, {}, tmp_path)
+    assert {'generate_image', 'image_status'} <= handlers
+
+
+def test_comfy_router_without_key_does_not_install_tools(db, tmp_path):
+    """镜像 OpenAI 兼容的用例：Comfy Router 只填地址仍是已填写，不是可用。"""
+    agent = make_agent(db)
+    db.save_generation_service('image', {
+        'protocol': 'comfy_router', 'base_url': 'http://router', 'model': 'provider/model',
+    })
+    session = {'source': 'chat', 'options': json.dumps({'image_gen': True})}
+    handlers, schemas = names(agent, session, {}, tmp_path)
+    assert not {'generate_image', 'image_status'} & handlers
+    assert not {'generate_image', 'image_status'} & schemas
+
+    db.save_generation_service('image', {'api_key': 'router-key'})
+    handlers, _ = names(agent, session, {}, tmp_path)
+    assert {'generate_image', 'image_status'} <= handlers
 
 
 def test_generation_defaults_and_project_switch_writeback(db, tmp_path):

@@ -295,7 +295,7 @@ def test_toolset_and_prompt_offer_video_only_when_its_card_is_filled(env, tmp_pa
 
     # A configured image card alone must not bring the video pair along.
     db.save_generation_service("video", {"base_url": ""})
-    db.save_generation_service("image", {"base_url": f"http://127.0.0.1:1"})
+    db.save_generation_service("image", {"base_url": f"http://127.0.0.1:1", "api_key": "sk-image-key"})
     handlers, schemas = agent.toolset(session, settings, ctx)
     names = [schema["function"]["name"] for schema in schemas]
     assert "generate_image" in names and "image_status" in names

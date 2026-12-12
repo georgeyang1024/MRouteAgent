@@ -6,6 +6,7 @@ import { findCall } from '../turnRows'
 import { t } from '../i18n'
 import { FINAL, fmtContext, fmtDuration, fmtSpeed, fmtTime, groupModelEvents, hasDiff, modelSwitchSummary, prettyArgs, taskDuration } from '../util'
 import { taskImages } from '../images'
+import { taskAgentView } from '../taskAgent'
 import DiffModal from '../components/DiffModal.vue'
 import ImageThumb from '../components/ImageThumb.vue'
 import MarkdownView from '../components/MarkdownView.vue'
@@ -74,6 +75,10 @@ onUnmounted(() => {
 })
 
 const live = computed(() => task.value && !FINAL.includes(task.value.status))
+// ADR 0116: the agent the turn actually used, after 「调用方」 in the facts table.
+const taskAgent = computed(() => taskAgentView(task.value, {
+  main: t('tasks.agentMain'), mainHint: t('tasks.agentMainHint'), broken: t('tasks.agentBroken'),
+}))
 // A result is the answer of a succeeded task, the conclusion of one over its
 // limit, or else a conclusion generated for it afterwards (ADR 0103).
 const resultTitle = computed(() => {
@@ -130,6 +135,7 @@ async function cancel() {
             <tr>
               <th>{{ t('tasks.created') }}</th>
               <th>{{ t('tasks.caller') }}</th>
+              <th>{{ t('tasks.agent') }}</th>
               <th>{{ t('tasks.model') }}</th>
               <th>{{ t('tasks.duration') }}</th>
               <th>{{ t('detail.timeout') }}</th>
@@ -144,6 +150,7 @@ async function cancel() {
             <tr>
               <td class="nowrap">{{ fmtTime(task.created_at) }}</td>
               <td>{{ task.caller || '—' }}</td>
+              <td :class="taskAgent.cls" :title="taskAgent.title">{{ taskAgent.text }}</td>
               <td>{{ task.models.join(' → ') || '—' }}</td>
               <td class="nowrap">{{ taskDuration(task, now) || '—' }}</td>
               <td class="nowrap">{{ task.timeout_s ? fmtDuration(task.timeout_s) : t('tasks.defaultLimit') }}</td>

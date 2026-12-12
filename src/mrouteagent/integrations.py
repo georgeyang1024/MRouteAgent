@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import skills
+from . import agents, skills
 from .db import FINAL_STATUSES, Database
 
 log = logging.getLogger(__name__)
@@ -101,7 +101,14 @@ def session_fields(db: Database) -> dict:
     out["max_steps"] = max(0, int(db.get_setting("integration_max_steps") or 0))
     out["timeout_s"] = max(0, int(db.get_setting("integration_timeout_s") or 0))
     out["compaction_threshold"] = float(db.get_setting("integration_compaction_threshold"))
-    fields: dict[str, Any] = {"options": json.dumps(out, ensure_ascii=False)}
+    fields: dict[str, Any] = {"options": json.dumps(out, ensure_ascii=False),
+                              # 选中的 agent 记在会话上：Agent.run 据此按接入位置装配每一轮
+                              "agent": str(db.get_setting("integration_agent") or "")}
+    # agent 定义了 model 时它说了算；没定义（或 pin 失效）继续走接入设置的模型选择
+    chosen = agents.model_fields(db, fields["agent"], str(root(db)))
+    if chosen is not None:
+        fields.update(chosen)
+        return fields
     model_id = int(db.get_setting("integration_model_id") or 0)
     if model_id > 0 and db.get_model(model_id) is not None:
         fields.update(model_id=model_id, auto_order=None)
@@ -207,6 +214,17 @@ class Integrations:
                         "WHERE session_id IN (SELECT id FROM sessions WHERE ext_source != '')")
         return n
 
+    def _sync_agent(self, session: dict) -> None:
+        """把设置里选中的 agent（和它定义的模型）带到这一轮：设置页已经在保存时
+        同步过全部会话，这里再兜住直接改设置的调用方与 agent 文件的改动。改了
+        配置来源就让提示词快照失效，下一轮重新合成（ADR 0110/0116）。"""
+        fields = session_fields(self.db)
+        want = {key: fields[key] for key in ("agent", "model_id", "auto_order")}
+        if all(session.get(key) == want[key] for key in want):
+            return
+        self.db.update_session(session["id"], **want)
+        self.db.mark_prompt_snapshot_stale(session["id"])
+
     def forget_session(self, session_id: str) -> None:
         """A deleted session is no conversation's current one any more."""
         self.db.execute("UPDATE integration_conversations SET session_id = NULL, updated_at = ? "
@@ -255,6 +273,9 @@ class Integrations:
         conv = self._conversation(source, conversation)
         Path(conv["cwd"]).mkdir(parents=True, exist_ok=True)  # removed by hand since: made again
         session = self._current(conv)
+        if session is not None:
+            self._sync_agent(session)
+            session = self.db.get_session(session["id"])
         session_id = session["id"] if session else self._new_session(conv)
 
         place = name if kind == "group" and name else ("单聊" if kind == "direct" else "群聊")

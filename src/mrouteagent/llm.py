@@ -767,6 +767,10 @@ async def chat(
     # from the first token on. A provider that sends the whole reply in one
     # burst leaves no usable generation time, so the whole call is used instead.
     basis_ms = gen_ms if gen_ms >= 200 else total_ms
+    # A sub-millisecond basis truncates to 0, and 0 means "not timed" in the
+    # stats (db.stats: only gen_ms > 0 counts toward the pace). The call did
+    # finish, so floor it at 1 ms to keep it timed (test_stats 的偶发).
+    basis_ms = max(basis_ms, 1.0)
     if st.usage and st.usage.get("completion_tokens"):
         out_tokens, estimated = int(st.usage["completion_tokens"]), False
     else:

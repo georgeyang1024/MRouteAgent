@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import attachments, llm, memory, runclock, scratch, skills
+from . import agents, assistant, attachments, generation, integrations, llm, memory, runclock, scratch, skills
 from .assistant import ASSISTANT_CALLER, prompt_section as assistant_prompt_section
 from .schedules import schedule_tools
 from .db import Database, exchange_model, voids_delivery
@@ -188,15 +188,18 @@ def session_options(session: dict | None) -> dict:
         return skills.options(None)
 
 
-def compaction_threshold(session: dict | None, mode: str, settings: dict) -> float:
+def compaction_threshold(session: dict | None, mode: str, settings: dict,
+                         assembled: dict | None = None) -> float:
     """The fraction of the context window at which a turn compacts in place
     with the current model (ADR 0059, 0102). An AgentTask has a fixed one. A
     chat turn (or compaction) of a conversation
     takes the conversation's own, else the default of its kind: the
     integration setting for an integration session, the chat setting for
-    any other."""
+    any other. A selected agent's assembled threshold wins over both (ADR 0116)."""
     if mode not in ("chat", "compact") or not session or session.get("source") != "chat":
         return TASK_COMPACTION_THRESHOLD
+    if assembled is not None:
+        return float(assembled["compaction_threshold"])
     own = session_options(session).get("compaction_threshold")
     if own is not None:
         return float(own)
@@ -208,14 +211,19 @@ def compaction_threshold(session: dict | None, mode: str, settings: dict) -> flo
     return min(COMPACTION_THRESHOLD_MAX, max(COMPACTION_THRESHOLD_MIN, value))
 
 
-def turn_options(db: Database, session: dict | None, settings: dict) -> dict:
+def turn_options(db: Database, session: dict | None, settings: dict, assembled: dict | None = None) -> dict:
     """The switches a turn of this session works under. A conversation follows
     its own. An AgentTask (MCP, subtask, panel-created) follows the task
     settings and nothing else (ADR 0035): nothing of the project is loaded —
     no `.mcp.json`, no project skills, no AGENTS.md / CLAUDE.md — and the
     system's MCP servers, skills and instruction file are each given only
     when their task setting is on (all off by default). Whatever switches an
-    older task session stored are not read."""
+    older task session stored are not read. With a selected agent, `assembled`
+    (from agents.resolve) is this turn's switches instead (ADR 0116)."""
+    if assembled is not None:
+        opts = skills.options(dict(assembled["switches"]))
+        opts["skills_full"] = bool(assembled["switches"].get("skills_full"))
+        return opts
     if session and session["source"] == "chat":
         return session_options(session)
     system_skills = bool(settings.get("task_system_skills", False))
@@ -236,9 +244,12 @@ def turn_options(db: Database, session: dict | None, settings: dict) -> dict:
     })
 
 
-def images_switch(session: dict | None, settings: dict) -> bool:
+def images_switch(session: dict | None, settings: dict, assembled: dict | None = None) -> bool:
     """The image switch of a turn (ADR 0053): a conversation's own, or the task
-    setting — what `turn_options` says, without scanning any skills."""
+    setting — what `turn_options` says, without scanning any skills. A selected
+    agent's switch wins (ADR 0116)."""
+    if assembled is not None:
+        return bool(assembled["switches"].get("vision"))
     if session and session["source"] == "chat":
         return bool(session_options(session).get("vision"))
     return bool(settings.get("task_vision", False))
@@ -268,8 +279,32 @@ def prompt_hash(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def agent_signature(assembled: dict | None) -> str:
+    """The fingerprint of a selected agent's assembled configuration, stored
+    with the prompt snapshot (ADR 0116): editing the agent file or one of its
+    skills changes it, so the next turn stores a new version instead of holding
+    the old snapshot."""
+    if assembled is None:
+        return ""
+    stamp = {"name": assembled["name"], "path": assembled["path"],
+             "prompt": assembled.get("prompt") or "",
+             "skills": assembled.get("agent_skills") or "",
+             "switches": assembled.get("switches") or {},
+             "allow": assembled.get("tools_allow") or [],
+             "deny": assembled.get("tools_deny") or []}
+    return prompt_hash(json.dumps(stamp, ensure_ascii=False, sort_keys=True))
+
+
+def with_agent_skills(content: str, assembled: dict | None) -> str:
+    """The agent's <agent_skills> section goes into the stored version, so the
+    full text of its skills lives in the snapshot (ADR 0116)."""
+    section = (assembled or {}).get("agent_skills") or ""
+    return content.rstrip() + "\n\n" + section.strip() + "\n" if section.strip() else content
+
+
 def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
-                          guidance: list[dict] | None = None, fill_mode: bool = True) -> str:
+                          guidance: list[dict] | None = None, fill_mode: bool = True,
+                          template: str | None = None, cwd: str | None = None) -> str:
     """The shared prompt with its sections filled in, kept the way a stored
     version keeps it (ADR 0110): everything the configuration decides is in —
     the mode section, the general tool discipline, the delegation, background,
@@ -282,8 +317,10 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
     stay literal (ADR 0084). `guidance` lists the operation guidance entries
     the standing_guidance section is rendered with, newest first (ADR 0110);
     a turn without the memory tools loses that section and the memory one
-    either way."""
-    template = db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT
+    either way. `template` is the optional agent-composed template: an agent's
+    ``prompt`` replaces the head of the configured one, the rest stays the
+    same (ADR 0116); existing callers leave it out."""
+    template = template if template is not None else (db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT)
     section = db.get_setting(f"mode_prompt_{mode}") or DEFAULT_MODE_PROMPTS.get(mode, "")
     if "{mode}" not in template:
         template = template.rstrip() + "\n\n{mode}\n"
@@ -363,12 +400,9 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
             template = template.replace(chunk, "")
     # The background shell section goes where {background_funs} is, or the
     # variable goes altogether: a turn without the tools must not advertise them.
-    # The delivery bullet follows the toolset (ADR 0114): a task turn with the
-    # background tools may always declare notify; a chat turn needs the
-    # scheduled-task tools too — their switch governs the notify parameter.
-    bg_notify = (("bash_background" in tool_names or "powershell_background" in tool_names)
-                 and (mode == "task" or "schedule_create" in tool_names))
-    bg_section = bgshell.prompt_section(tool_names, notify=bg_notify)
+    # The run_then bullet follows the toolset (ADR 0117): only a turn that is
+    # offered the tool is told about it.
+    bg_section = bgshell.prompt_section(tool_names)
     if bg_section:
         template = template.replace("{background_funs}", bg_section)
     else:
@@ -434,12 +468,18 @@ def system_prompt(db: Database, mode: str, cwd: str, tool_names: list[str], opti
 
 
 def finish_system_prompt(db: Database, prompt: str, cwd: str, tool_names: list[str],
-                         options: dict | None = None, extra: str = "") -> str:
+                         options: dict | None = None, extra: str = "",
+                         agent_skills: str = "") -> str:
     """The parts read per turn, appended after the render: the instruction
     files the switches leave on — the system's own first, then the project's,
     the more specific rules sitting closer to the work (ADR 0030) — and the
-    skills list, scanned in the working directory. `extra` goes last of all."""
+    skills list, scanned in the working directory. `extra` goes last of all.
+    `agent_skills` is the agent's full-text Skill section (ADR 0116): appended
+    after the instruction files, replacing the on-demand list when the agent
+    defined `skills`."""
     opts = options if options is not None else {}
+    if agent_skills.strip():
+        prompt = prompt.rstrip() + "\n\n" + agent_skills.strip() + "\n"
     if opts.get("system_instructions", True):
         instructions = system_instructions()
         if instructions:
@@ -448,9 +488,10 @@ def finish_system_prompt(db: Database, prompt: str, cwd: str, tool_names: list[s
         instructions = project_instructions(cwd)
         if instructions:
             prompt = prompt.rstrip() + "\n\n" + instructions + "\n"
-    listed = skills.prompt_section(skills.enabled(cwd, options, skills.system_off(db)))
-    if listed:
-        prompt = prompt.rstrip() + "\n\n" + listed + "\n"
+    if not agent_skills.strip() and not opts.get("skills_full"):
+        listed = skills.prompt_section(skills.enabled(cwd, options, skills.system_off(db)))
+        if listed:
+            prompt = prompt.rstrip() + "\n\n" + listed + "\n"
     if extra.strip():
         prompt = prompt.rstrip() + "\n\n" + extra.strip() + "\n"
     return prompt
@@ -567,8 +608,78 @@ class Agent:
         self.store = attachments.Store(db)  # the image files and rows (ADR 0053)
         self.memory = memory.Memory(db.path)  # memory entries (ADR 0054)
 
-    def toolset(self, session: dict | None, settings: dict, ctx: ToolContext) -> tuple[dict, list[dict]]:
-        """The tools a turn of this session gets: (handlers by name, schemas)."""
+    @staticmethod
+    def _selected_agent(session: dict | None, task: dict | None) -> tuple[str, str]:
+        """The position and name of the agent this turn runs under (ADR 0116):
+        a conversation's turn uses the session's agent, an AgentTask uses the
+        agent captured on its task row (falling back to the session's). An
+        empty name means the main agent."""
+        if session is None:
+            return "", ""
+        name = session.get("agent") or ""
+        # 接入与值守都是普通 chat 会话，但对它们选的 agent 要按各自位置装配：
+        # 工作目录是两个固定目录，硬限制也不同（ADR 0116 §5）。
+        if session.get("ext_source"):
+            return "integration", name
+        if (session.get("caller") or "") == ASSISTANT_CALLER:
+            return "assistant", name
+        if task is None or (task.get("mode") or "task") in ("chat", "compact"):
+            return "chat", name
+        return "task", task.get("agent") or name
+
+    def agent_config(self, session: dict | None, settings: dict, cwd: str | None = None,
+                     task: dict | None = None) -> dict | None:
+        """The agent selected for this turn, assembled for its position (ADR
+        0116): the chat position for a conversation, the task position for an
+        AgentTask. None means the main agent. Raises agents.AgentError when
+        the selected agent is missing or invalid: the turn then fails instead
+        of quietly falling back to the main agent."""
+        slot, name = self._selected_agent(session, task)
+        if not name:
+            return None
+        # 两个后台位置在固定工作目录里找项目 agent，不在每条接入对话自己的
+        # 子目录里找（ADR 0116 §6）。
+        if slot == "integration":
+            cwd = str(integrations.root(self.db))
+        elif slot == "assistant":
+            cwd = str(assistant.root(self.db))
+        outbound = bool(self.assistant.has_outbound()) if slot == "assistant" and self.assistant else False
+        return agents.resolve(slot, name, cwd or session["cwd"], settings,
+                              system_prompt=self.db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT,
+                              outbound=outbound, **self.system_limits())
+
+    def system_limits(self) -> dict:
+        """The system ceilings an agent's assembly closes over: the system MCP
+        servers and the stopped ones, and whether the generation services are
+        usable (ADR 0116 §5)."""
+        try:
+            status = self.downstream.status() if self.downstream else []
+        except Exception:
+            status = []
+        known = [s["name"] for s in status]
+        disabled = [s["name"] for s in status if s["state"] == "disabled"]
+        return {"system_mcp": known, "system_mcp_disabled": disabled,
+                "image_gen_ready": generation.service_available(self.db.get_generation_service("image")),
+                "video_gen_ready": generation.service_available(self.db.get_generation_service("video"))}
+
+    def agent_timeout(self, session: dict, cwd: str | None = None, task: dict | None = None) -> float | None:
+        """The time limit the selected agent assembles for this turn (ADR 0116),
+        for either the chat or the task position, or None when no agent is
+        selected. A broken agent reports None here — the turn itself fails
+        with the real reason."""
+        if not self._selected_agent(session, task)[1]:
+            return None
+        try:
+            assembled = self.agent_config(session, load_settings(self.db), cwd, task)
+        except agents.AgentError:
+            return None
+        return float((assembled or {}).get("timeout_s") or 0)
+
+    def toolset(self, session: dict | None, settings: dict, ctx: ToolContext,
+                assembled: dict | None = None) -> tuple[dict, list[dict]]:
+        """The tools a turn of this session gets: (handlers by name, schemas).
+        `assembled` is the selected agent's configuration (ADR 0116): its
+        switches, tools_allow/tools_deny and MCP list replace the session's."""
         handlers: dict[str, Callable[[dict], Any]] = {}
         schemas: list[dict] = []
         # The common modify-and-execute switch: whether the turn gets the tools
@@ -577,7 +688,8 @@ class Agent:
         # its own switch, a task (MCP, subtask, panel-created) the task setting
         # — task sessions carry no switches of their own. Off: the prompt's
         # Available-tools line and shell notes lose them along with the tools.
-        modify_exec = (session_options(session).get("modify_exec", True) if session and session["source"] == "chat"
+        modify_exec = (bool(assembled["switches"].get("modify_exec")) if assembled is not None
+                       else session_options(session).get("modify_exec", True) if session and session["source"] == "chat"
                        else bool(settings.get("task_modify_exec", True)))
         tools = builtin_tools(settings)
         if not modify_exec:
@@ -587,24 +699,31 @@ class Agent:
             schemas.append(tool.schema())
         # The switches of this turn: a conversation's own, or the task settings
         # (ADR 0035: a task gets nothing of the project, and the system's MCP
-        # servers and skills only when the task settings say so).
-        opts = turn_options(self.db, session, settings)
+        # servers and skills only when the task settings say so). A selected
+        # agent's assembled switches win in either position (ADR 0116).
+        if assembled is None and session and session["source"] == "chat":
+            try:
+                assembled = self.agent_config(session, settings, ctx.cwd)
+            except agents.AgentError:
+                assembled = None  # the caller of run() reports the real error
+        opts = turn_options(self.db, session, settings, assembled)
         # view_image comes with the image switch, whatever model is in use, so
         # the tool list stays the same when the turn changes models (ADR 0053).
         if opts.get("vision"):
             tool = image_tools.VIEW_IMAGE
             handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
             schemas.append(tool.schema())
-        # Generation (ADR 0091): a pair appears once its own service card has
-        # an address — a tool with no service behind it would only fail. The
-        # two cards are independent; the session switches come with ticket 05.
+        # Generation (ADR 0091, spec 0117): a pair appears only when its card
+        # is actually usable — an address alone is not enough for protocols
+        # that send a key. This is the same predicate the panel reports, so a
+        # hidden switch can never leave an old session with dead tools.
         image_enabled = opts.get("image_gen", False)
-        if image_enabled and (self.db.get_generation_service("image").get("base_url") or "").strip():
+        if image_enabled and generation.service_available(self.db.get_generation_service("image")):
             for tool in generate_tools.image_tools(settings):
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
         video_enabled = opts.get("video_gen", False)
-        if video_enabled and (self.db.get_generation_service("video").get("base_url") or "").strip():
+        if video_enabled and generation.service_available(self.db.get_generation_service("video")):
             for tool in generate_tools.video_tools(settings):
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
@@ -612,7 +731,7 @@ class Agent:
         # through a tool, when their description fits the work (the prompt
         # lists them: skills.prompt_section).
         available = skills.enabled(ctx.cwd, opts, skills.system_off(self.db))
-        if available:
+        if available and not opts.get("skills_full"):  # an agent that defines skills has them in full (ADR 0116)
             async def load_skill(args: dict, found=available) -> tuple[str, bool]:
                 return skills.run_tool(args, found)
             handlers[skills.SKILL_TOOL] = load_skill
@@ -638,11 +757,11 @@ class Agent:
         # sessions carry no switches of their own.
         if (opts.get("bash_bg", True) if session and session["source"] == "chat"
                 else bool(settings.get("task_bash_background", True))):
-            # The notify parameter rides the same tools (ADR 0114): a chat turn
-            # has it when its scheduled-task switch is on, a task turn always —
-            # the task setting above already gated the whole trio.
-            bg_notify = opts.get("schedules", True) if session and session["source"] == "chat" else True
-            for tool in bgshell.background_tools(settings, notify=bg_notify):
+            # The run_then tool rides the same gate (ADR 0117): a chat turn has
+            # it when its scheduled-task switch is on, a task turn always — the
+            # task setting above already gated the whole set.
+            run_then = opts.get("schedules", True) if session and session["source"] == "chat" else True
+            for tool in bgshell.background_tools(settings, run_then=run_then):
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
         # The memory tools (ADR 0054): a conversation follows its own memory
@@ -652,21 +771,34 @@ class Agent:
             for tool in memory.memory_tools(self.memory):
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
-        # The task tools go to top-level turns — chat messages only: no AgentTask
-        # may start AgentTasks of its own (ADR 0035) — whose sub-agents switch
-        # (`tasks`) is on. Nothing else decides it: not the MCP switches, which
-        # are about downstream servers alone (ADR 0014, revised).
-        top_level = bool(self.manager is not None and session and session["source"] == "chat"
-                         and opts.get("tasks", True))
+        # The task tools go to turns whose sub-agents switch (`tasks`) is on.
+        # For chat sessions, this is the session's own switch.
+        # For task sessions (delegated tasks), the switch comes from the agent's
+        # assembled configuration (ADR 0116): if the agent has `subagents: true`,
+        # it gets the task tools and can continue delegating.
+        # ADR 0035 originally said tasks cannot recurse, but ADR 0116 revises this:
+        # delegation is controlled solely by the agent's `subagents` switch.
+        # A switch inherited from a chat session only applies to that
+        # conversation's own turns; an AgentTask in the same session needs its
+        # own agent with `subagents: true` to get the tools (ADR 0116).
+        mode = (ctx.task or {}).get("mode") or ("chat" if session and session["source"] == "chat" else "task")
+        top_level_turn = mode in ("chat", "compact")
+        has_task_tools = opts.get("tasks", False) and (assembled is not None or top_level_turn)
+        top_level = bool(self.manager is not None and has_task_tools)
         # A downstream server configured under this service's own name would
         # produce the task tools' names; those stay with the task tools.
         reserved = {model_tool_name(name) for name in INPUT_SCHEMAS} if top_level else set()
         seen_mcp: set[str] = set()
         # Project MCP tools first: a project server of the same name wins over a
-        # system one, matching the skill rule.
+        # system one, matching the skill rule. An agent that defines `mcp` keeps
+        # only the servers it lists (ADR 0116).
+        allowed_servers = (None if assembled is None or "mcp" not in assembled["keys"]
+                           else {s["name"] for s in assembled["mcp"] if s["ok"]})
         if opts.get("project_mcp", True) and self.project_mcp is not None:
             for name, schema, conn, original in self.project_mcp.tools_for(ctx.cwd):
                 if name in handlers or name in reserved or name in seen_mcp:
+                    continue
+                if allowed_servers is not None and conn.name not in allowed_servers:
                     continue
                 seen_mcp.add(name)
                 handlers[name] = lambda args, c=conn, o=original: self.project_mcp.call(c, o, args)
@@ -675,19 +807,26 @@ class Agent:
             for name, schema, conn, original in self.downstream.tools():
                 if name in handlers or name in reserved or name in seen_mcp:
                     continue
+                if allowed_servers is not None and conn.name not in allowed_servers:
+                    continue
                 seen_mcp.add(name)
                 handlers[name] = lambda args, c=conn, o=original: self.downstream.call(c, o, args)
                 schemas.append(schema)
         # The task tools are this service's own, dispatched in process: the
-        # sub-agents switch and the top-level rule alone decide them.
-        if top_level:
-            for tool in task_tools(self.db):
+        # sub-agents switch alone decides them (ADR 0116).
+        if has_task_tools:
+            for tool in task_tools(self.db, ctx.cwd):
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
+        if assembled is not None:  # the agent's tools_allow / tools_deny (ADR 0116)
+            keep = set(agents.filter_tools(list(handlers), assembled["tools_allow"], assembled["tools_deny"]))
+            handlers = {n: h for n, h in handlers.items() if n in keep}
+            schemas = [s for s in schemas if s["function"]["name"] in keep]
         return handlers, schemas
 
     def _snapshot_content(self, session: dict | None, mode: str, tool_names: list[str],
-                          refresh: bool = False, fill_mode: bool = True) -> str:
+                          refresh: bool = False, fill_mode: bool = True,
+                          assembled: dict | None = None) -> str:
         """The version text this turn's system prompt is rendered from, the
         session's stored snapshot of the composed prompt (ADR 0110). It is
         recomposed from the configuration of right now — and stored — when
@@ -702,26 +841,37 @@ class Agent:
         changes — the prompts, the guidance entries — reach the session there.
         In between the snapshot holds, so no edit ever breaks a warm cache. A
         session of None composes without storing, for the previews and the
-        estimates."""
+        estimates. A selected agent's composed prompt and its full-text skills
+        are part of the version (ADR 0116), so switching agents or editing the
+        agent file gives a new version instead of holding the old snapshot."""
         if session is None:
             entries = self.memory.guidance_entries() if "memory_search" in tool_names else None
-            return compose_system_prompt(self.db, mode, tool_names, guidance=entries,
-                                         fill_mode=fill_mode)
+            content = compose_system_prompt(self.db, mode, tool_names, guidance=entries,
+                                            fill_mode=fill_mode,
+                                            template=assembled["prompt"] if assembled else None)
+            return with_agent_skills(content, assembled)
         snap = None if refresh else self.db.get_prompt_snapshot(session["id"])
         if (snap is not None and not snap["stale"] and session_started(session)
-                and time.localtime(snap["updated_at"])[:3] == time.localtime()[:3]):
+                and time.localtime(snap["updated_at"])[:3] == time.localtime()[:3]
+                and (snap.get("agent_sig") or "") == agent_signature(assembled)):
             version = self.db.get_system_prompt(snap["prompt_id"])
             if version:
                 return version["content"]
         entries = self.memory.guidance_entries() if "memory_search" in tool_names else None
+        task_cwd = session.get("cwd") if session else None
         content = compose_system_prompt(self.db, mode, tool_names, guidance=entries,
-                                        fill_mode=fill_mode)
+                                        fill_mode=fill_mode,
+                                        template=assembled["prompt"] if assembled else None,
+                                        cwd=task_cwd)
+        content = with_agent_skills(content, assembled)
         self.db.save_prompt_snapshot(session["id"],
-                                     self.db.save_system_prompt(content, prompt_hash(content)))
+                                     self.db.save_system_prompt(content, prompt_hash(content)),
+                                     agent_signature(assembled))
         return content
 
     def session_system_prompt(self, session: dict | None, mode: str, cwd: str, tool_names: list[str],
-                              options: dict, task: dict | None = None, refresh: bool = False) -> str:
+                              options: dict, task: dict | None = None, refresh: bool = False,
+                              assembled: dict | None = None) -> str:
         """The system prompt of a turn, rendered from the session's stored
         snapshot of the composed prompt (ADR 0110, `_snapshot_content`). The
         session-level variables render per turn, so the date rolls over by
@@ -731,7 +881,8 @@ class Agent:
         own template variables literal (ADR 0084)."""
         extra = extra_section(self.db, session, task) if session is not None else ""
         content = self._snapshot_content(session, mode, tool_names, refresh=refresh,
-                                         fill_mode=not extra.lstrip().startswith("<mode>"))
+                                         fill_mode=not extra.lstrip().startswith("<mode>"),
+                                         assembled=assembled)
         prompt = render_system_prompt(content, cwd, tool_names,
                                       session_id=(task or {}).get("session_id") or (session or {}).get("id") or "")
         if extra.lstrip().startswith("<mode>"):
@@ -739,26 +890,35 @@ class Agent:
             extra = ""
         return finish_system_prompt(self.db, prompt, cwd, tool_names, options, extra)
 
-    def refresh_session_prompt(self, session: dict, mode: str, tool_names: list[str]) -> None:
+    def refresh_session_prompt(self, session: dict, mode: str, tool_names: list[str],
+                               assembled: dict | None = None) -> None:
         """Recompose and store the session's prompt snapshot now (ADR 0110):
         manual compaction replaces the whole history, so the prompt cache is
         gone anyway — the newest configuration rides along for free."""
         extra = extra_section(self.db, session)
         self._snapshot_content(session, mode, tool_names, refresh=True,
-                               fill_mode=not extra.lstrip().startswith("<mode>"))
+                               fill_mode=not extra.lstrip().startswith("<mode>"), assembled=assembled)
 
-    def describe(self, session: dict, mode: str) -> dict:
+    def describe(self, session: dict, mode: str, assembled: dict | None = None) -> dict:
         """What the next turn of this session would be given: the system prompt
         the tool names, the tool definitions as text, and a token estimate of
         prompt plus definitions (ADR 0033). The prompt comes from the session's
         stored snapshot, refreshed by the same rules a turn applies (ADR 0110),
         so this is the prompt the next turn would really send — and a session
         that has not started yet composes from the configuration of right now,
-        so entries and settings saved after it was created show up here."""
+        so entries and settings saved after it was created show up here.
+        `assembled` is the selected agent's configuration, already resolved by
+        the caller when the info dialog lists the agent (ADR 0116)."""
         settings = load_settings(self.db)
-        handlers, schemas = self.toolset(session, settings, ToolContext(cwd=session["cwd"], settings=settings, db=self.db))
+        if assembled is None:
+            try:
+                assembled = self.agent_config(session, settings)
+            except agents.AgentError:
+                assembled = None  # the dialog reports the agent's own error beside this
+        handlers, schemas = self.toolset(session, settings, ToolContext(cwd=session["cwd"], settings=settings, db=self.db),
+                                         assembled)
         prompt = self.session_system_prompt(session, mode, session["cwd"], list(handlers),
-                                            turn_options(self.db, session, settings))
+                                            turn_options(self.db, session, settings, assembled), assembled=assembled)
         return {"system_prompt": prompt, "tools": list(handlers),
                 "tool_definitions": json.dumps(schemas, ensure_ascii=False, indent=2),
                 "preview_tokens": llm.estimate_tokens(prompt + json.dumps(schemas, ensure_ascii=False))}
@@ -844,17 +1004,38 @@ class Agent:
         settings = load_settings(self.db)
         ctx = ToolContext(cwd=task["cwd"], settings=settings, manager=self.manager, task=task, db=self.db)
         session = self.db.get_session(task["session_id"])
+        # The agent selected for this conversation (ADR 0116): its assembled
+        # configuration replaces the session's switches, tools, prompt and
+        # limits for this turn. A missing or invalid agent fails the turn — the
+        # main agent is never taken as a quiet fallback.
+        try:
+            assembled = self.agent_config(session, settings, task["cwd"], task)
+        except agents.AgentError as e:
+            raise TaskFailed(str(e)) from None
+        if session and (task.get("mode") or "task") in ("chat", "compact"):
+            # The turn records the agent it actually runs under ('' = main).
+            self.db.update_task(task["id"], agent=(assembled["name"] if assembled else ""))
         # The turn's images (ADR 0053): whether its image switch is on, and the
         # model in use, which the loop keeps up to date.
-        images = attachments.TurnImages(self.store, images_switch(session, settings), task.get("id"))
+        images = attachments.TurnImages(self.store, images_switch(session, settings, assembled), task.get("id"))
         ctx.images = images
-        # The project's .mcp.json servers serve conversations only (ADR 0035).
-        if self.project_mcp is not None and session and session["source"] == "chat":
+        # The project's .mcp.json servers serve conversations only (ADR 0035) —
+        # plus, since ADR 0116, a task turn whose agent defines `mcp` with
+        # project servers that resolved: only those get connected, so the
+        # agent's picks never start a command it did not name.
+        if self.project_mcp is not None and session and (
+                session["source"] == "chat" or (assembled is not None and assembled["switches"].get("project_mcp"))):
+            only = None
+            if assembled is not None and "mcp" in assembled["keys"]:
+                only = {s["name"] for s in assembled["mcp"] if s["ok"] and s["source"] == "project"} or None
             try:
-                await self.project_mcp.ensure(task["cwd"])
+                if only is None:
+                    await self.project_mcp.ensure(task["cwd"])
+                else:
+                    await self.project_mcp.ensure(task["cwd"], only=only)
             except Exception:
                 pass
-        handlers, schemas = self.toolset(session, settings, ctx)
+        handlers, schemas = self.toolset(session, settings, ctx, assembled)
 
         # A task is one turn of a session: it continues from the session's history
         # and leaves the history behind for the next turn. The system prompt is
@@ -864,9 +1045,10 @@ class Agent:
         mode = task.get("mode") or "task"
         if mode == "compact":
             return await self._compact_session(task, emit, settings, session, history, schemas, list(handlers),
-                                               images)
+                                               images, assembled)
+        options = turn_options(self.db, session, settings, assembled)
         system = {"role": "system", "content": self.session_system_prompt(
-            session, mode, task["cwd"], list(handlers), turn_options(self.db, session, settings), task=task)}
+            session, mode, task["cwd"], list(handlers), options, task=task, assembled=assembled)}
         if scratch.WRITING_TOOLS.intersection(handlers):  # the prompt names it, so it must exist (ADR 0045)
             try:
                 scratch.ensure(self.db.path)
@@ -892,7 +1074,7 @@ class Agent:
         try:
             return await self._loop(task, emit, settings, box, system, schemas, handlers, tools_tokens, session,
                                     images, images.on and bool(carried), time_limit=time_limit, over=over,
-                                    since=since)
+                                    since=since, assembled=assembled)
         except TaskFailed as e:
             if over.get("reason"):  # the wrap-up call itself failed: still over the limit
                 # Text written next to refused tool calls is all the conclusion there is.
@@ -928,7 +1110,7 @@ class Agent:
 
     async def _compact_session(self, task: dict, emit: Emit, settings: dict, session: dict | None,
                                history: list[dict], schemas: list[dict], tool_names: list[str],
-                               images: Any = None) -> str:
+                               images: Any = None, assembled: dict | None = None) -> str:
         """Compaction asked for by the user: one turn that makes no step of
         its own and replaces the session's history by a progress summary. The
         task's instruction is what the user added for the summary, if anything.
@@ -971,7 +1153,8 @@ class Agent:
 
         # What the next turn would send: the system prompt, the tool schemas, the history.
         fixed = llm.estimate_tokens(system_prompt(self.db, "chat", task["cwd"], tool_names,
-                                                  session_options(session), task.get("session_id") or "",
+                                                  turn_options(self.db, session, settings, assembled),
+                                                  task.get("session_id") or "",
                                                   extra=extra_section(self.db, session),
                                                   guidance=self.memory.guidance_entries())) \
             + llm.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
@@ -988,7 +1171,7 @@ class Agent:
             raise TaskFailed(f"The history is already short ({before} tokens): a summary would not be "
                              "smaller, so it was left as it was.")
         self.db.update_session(session["id"], messages=json.dumps(messages, ensure_ascii=False))
-        self.refresh_session_prompt(session, "chat", tool_names)  # the history swap broke the cache anyway (ADR 0110)
+        self.refresh_session_prompt(session, "chat", tool_names, assembled)  # the history swap broke the cache anyway (ADR 0110)
         label = model_label(summarizer)
         if label not in stats["models"]:
             stats["models"].append(label)
@@ -1001,7 +1184,8 @@ class Agent:
     async def _loop(self, task: dict, emit: Emit, settings: dict, box: list, system: dict,
                     schemas: list[dict], handlers: dict, tools_tokens: int, session: dict | None,
                     images: Any = None, vision: bool = False, time_limit: float = 0,
-                    over: dict | None = None, since: float | None = None) -> str:
+                    over: dict | None = None, since: float | None = None,
+                    assembled: dict | None = None) -> str:
         """`vision`: the message carries images, so every model of this turn
         is a vision model — the first one, failover, a busy model's stand-in,
         the compaction summarizer, retries (ADR 0053).
@@ -1090,8 +1274,11 @@ class Agent:
         just_compacted = False
         mode = task.get("mode") or "task"
         # The step limit: a conversation may carry its own max_steps in its
-        # switches (None = the system default of its mode applies).
-        session_limit = session_options(session).get("max_steps") if session and session["source"] == "chat" else None
+        # switches (None = the system default of its mode applies). A selected
+        # agent carries its assembled limit instead — the single-turn session
+        # limits do not apply to it (ADR 0116).
+        session_limit = (int(assembled["max_steps"]) if assembled is not None
+                         else session_options(session).get("max_steps") if session and session["source"] == "chat" else None)
         # A session limit of 0 lifts the cap; otherwise None or 0 falls back to
         # the system default for the mode.
         limit_steps = int(session_limit) if isinstance(session_limit, int) and session_limit > 0 or session_limit == 0 else int(settings["max_steps_chat" if mode == "chat" else "max_steps_task"] or 0)
@@ -1101,7 +1288,7 @@ class Agent:
         wrap_up_text = ""  # text a wrap-up call wrote next to tool calls, kept in case the next one writes none
         timed = bool(time_limit and time_limit > 0)
         # Where this turn escalates or compacts, fixed for the turn (ADR 0059).
-        threshold = compaction_threshold(session, mode, settings)
+        threshold = compaction_threshold(session, mode, settings, assembled)
 
         def switch(new: dict) -> None:
             nonlocal model
@@ -1124,8 +1311,8 @@ class Agent:
                 # The history swap breaks the prompt cache anyway, so the system
                 # prompt is refreshed around the newest configuration (ADR 0110).
                 system = {"role": "system", "content": self.session_system_prompt(
-                    session, mode, task["cwd"], list(handlers), turn_options(self.db, session, settings),
-                    task=task, refresh=True)}
+                    session, mode, task["cwd"], list(handlers), turn_options(self.db, session, settings, assembled),
+                    task=task, refresh=True, assembled=assembled)}
                 messages = [system, {"role": "user", "content": COMPACTION_RESUME.format(summary=summary)}]
                 if wrap_up_prompt:  # compacted while wrapping up: the summary must not drop the order to stop
                     messages.append({"role": "user", "content": wrap_up_prompt})

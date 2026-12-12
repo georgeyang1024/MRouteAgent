@@ -220,6 +220,17 @@ class SessionView:
         return [("add", block)]
 
     @property
+    def agent(self) -> str:
+        """The conversation's agent (spec 0116): '' is the main agent."""
+        return str((self.session or {}).get("agent") or "")
+
+    @agent.setter
+    def agent(self, name: str) -> None:
+        if self.session is None:
+            self.session = {}
+        self.session["agent"] = str(name or "")
+
+    @property
     def vision(self) -> bool:
         """The session's image switch (ADR 0053), as last read or set."""
         return bool(((self.session or {}).get("options") or {}).get("vision"))
@@ -244,6 +255,9 @@ class SessionView:
 
     def status_text(self, connected: bool) -> str:
         bits: list[str] = []
+        # The agent comes before the model: the model may silently follow the
+        # agent, so it is the agent that explains what the model is doing.
+        bits.append(f"Agent {self.agent or '主 agent'}")
         if self.model:
             bits.append(f"模型 {self.model}")
         if self.context_window:
@@ -388,6 +402,42 @@ def activity_status(item: dict) -> str:
 def _one_line(text: str, width: int = 70) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def agent_model_text(model) -> str:
+    """The model of an agent in /agent's list, or '' when it follows the system."""
+    if not model:
+        return ""
+    if isinstance(model, str):
+        return f"模型 {model}"
+    if model.get("pin"):
+        return f"模型 {model['pin']}"
+    auto = model.get("auto")
+    if auto == "random":
+        return "模型 随机"
+    return f"模型 自动：{auto}" if auto else ""
+
+
+def agent_overview(items: list[dict], current: str = "") -> str:
+    """/agent's list: one line per available agent, '*' marking the current
+    one (an empty `current` is the main agent)."""
+    lines = ["Agent（* 为当前会话，下一轮生效；/agent <名字> 切换，/agent main 切回主 agent）：",
+             f"{'*' if not current else ' '} 主 agent"]
+    for item in items or []:
+        name = str(item.get("name") or "")
+        if not name or name == "main":  # 'main' is reserved for the main agent
+            continue
+        if item.get("ok") is False:
+            bits = [(item.get("errors") or ["文件缺失或定义有误"])[0]]
+        else:
+            bits = [agent_model_text(item.get("model"))]
+            if item.get("source") == "project":
+                bits.append("项目 agent")
+            if item.get("subagents"):
+                bits.append("可委派")
+            bits = [b for b in bits if b]
+        lines.append(f"{'*' if name == current else ' '} {name}" + (f" · {'、'.join(bits)}" if bits else ""))
+    return "\n".join(lines)
 
 
 def activity_overview(items: list[dict], now: float | None = None) -> str:

@@ -9,6 +9,7 @@ import TaskSettings from './TaskSettings.vue'
 import Prompts from './Prompts.vue'
 import Downstream from './Downstream.vue'
 import SystemSkills from './SystemSkills.vue'
+import AgentSettings from './AgentSettings.vue'
 import AgentsMdSettings from './AgentsMdSettings.vue'
 import SystemSettings from './SystemSettings.vue'
 // xterm is big: the terminal page loads only when it is opened (ADR 0062)
@@ -18,11 +19,12 @@ import { permissions } from '../api'
 // The settings page holds one section per concern; the sub-tab is the second
 // hash part (#/settings/chat, …), the first one by default. Models live at #/models.
 const props = defineProps({ sub: { type: String, default: '' } })
-// Prompt, chat, sub-agent and integration settings first (ADR 0058); the
-// first one is what the page opens on. The terminal is there only for a token
-// ticked for it (ADR 0062): without it there is no tab, and its address opens
-// the first one.
+// Multi-agent settings first, then prompt, chat, sub-agent and integration
+// settings (ADR 0058); the first one is what the page opens on. The terminal
+// is there only for a token ticked for it (ADR 0062): without it there is no
+// tab, and its address opens the first one.
 const sections = computed(() => [
+  ['agents', AgentSettings],
   ['prompts', Prompts],
   ['chat', ChatSettings],
   ['task', TaskSettings],

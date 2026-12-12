@@ -10,6 +10,7 @@ import UiSelect from '../components/UiSelect.vue'
 import { api, assistantOn } from '../api'
 import { t } from '../i18n'
 import { copyText } from '../clipboard'
+import { coveredName, isCovered, modelChoice, slotAgentOptions } from '../slotAgent'
 
 // The server's cap on the inspection list (assistant.INSPECTION_ITEMS_MAX).
 const INSPECTION_MAX = 20
@@ -27,6 +28,27 @@ const SWITCHES = [
 
 const form = ref(null)
 const models = ref([])
+// 值守选的 agent：列表来自固定工作目录 <数据目录>/assistant，详情按 slot=assistant 取
+const agentCwd = ref('')
+const agentItems = ref([])
+const agentInfo = ref(null)
+const agentOptions = computed(() => slotAgentOptions(agentItems.value, {
+  main: t('chat.agentMain'), project: t('chat.agentSrcProject'), system: t('chat.agentSrcSystem'),
+}))
+const chosenAgent = computed(() => agentOptions.value.find((a) => a.name === (form.value?.agent || '')))
+const agentError = computed(() => {
+  if (!chosenAgent.value?.name) return ''
+  if (!chosenAgent.value.ok) return chosenAgent.value.description || t('chat.agentInvalid')
+  const status = agentInfo.value?.brief?.status
+  return status && status !== 'ok' ? (agentInfo.value.brief.error || t('chat.agentInvalid')) : ''
+})
+const agentWarnings = computed(() => agentInfo.value?.config?.warnings || [])
+const covered = (key) => isCovered(agentInfo.value?.config, key)
+const coveredTitle = () => t('assistants.agentCovered', {
+  name: coveredName(agentInfo.value?.brief, t('chat.agentMain')),
+})
+// 选了 agent 的会话不接受会话级单次调整（会话接口已有的锁）：整块只读
+const sessionLocked = computed(() => !!form.value?.agent)
 // A closed provider's models are not selectable here (the model settings
 // page still lists them), and a saved pin to one falls back to an order.
 const selectable = computed(() => models.value.filter((m) => m.provider_enabled))
@@ -115,13 +137,51 @@ function toggleDay(d) {
   form.value.active_days = days.sort((a, b) => a - b)
 }
 
+// agent 定义了的项显示它在值守位置的实际配置；没定义的项仍显示会话/系统当前值。
+function showAgentConfig() {
+  const cfg = agentInfo.value?.config
+  if (!cfg) return
+  const keys = cfg.keys || {}
+  const choice = modelChoice(keys.model?.value, models.value)
+  if (choice) form.value.model = choice
+  if (!session.value) return
+  for (const key of ['max_steps', 'timeout_s']) {
+    if (isCovered(cfg, key)) session.value[key] = keys[key].value
+  }
+  if (isCovered(cfg, 'compaction_threshold')) {
+    session.value.compaction_pct = pct(keys.compaction_threshold.value)
+  }
+  for (const [key] of SWITCHES) {
+    if (isCovered(cfg, key)) session.value[key] = !!keys[key].value
+  }
+}
+
+async function loadAgentConfig() {
+  agentInfo.value = null
+  const name = form.value?.agent || ''
+  if (!name) return
+  try {
+    agentInfo.value = await api.get(`/agents/${encodeURIComponent(name)}?` +
+      `cwd=${encodeURIComponent(agentCwd.value)}&slot=assistant`)
+    showAgentConfig()
+  } catch (e) {
+    agentInfo.value = { brief: { name, status: 'error', error: e.message }, config: null }
+  }
+}
+
 async function load() {
   try {
-    const [s, ms] = await Promise.all([api.get('/assistant'), api.get('/models')])
+    const s = await api.get('/assistant')
+    agentCwd.value = String(s.agent_cwd || '')
+    const [ms, ags] = await Promise.all([
+      api.get('/models'), api.get('/agents?cwd=' + encodeURIComponent(agentCwd.value)),
+    ])
     models.value = ms
+    agentItems.value = ags.items || []
     const pinned = Number(s.model_id) || 0
     form.value = {
       enabled: !!s.enabled,
+      agent: s.agent || '',
       idle_mode: String(s.idle_mode || ''),
       idle_mode_template: String(s.idle_mode_template || ''),
       input_mode: String(s.input_mode || ''),
@@ -145,6 +205,7 @@ async function load() {
     error.value = ''
     await loadSession()
     await loadConversations()
+    await loadAgentConfig()
   } catch (e) {
     error.value = e.message
   }
@@ -199,7 +260,8 @@ async function createSession() {
 // The session switches save through the ordinary session endpoint, one field
 // set at a time is not needed: the dialog sends the whole draft (ADR 0025).
 async function saveSession() {
-  if (!session.value) return
+  // 选了 agent 的会话由 agent 装配，会话级开关与单次限额一律不接受修改
+  if (!session.value || sessionLocked.value) return
   try {
     await api.put('/sessions/' + form.value.session_id, {
       ...Object.fromEntries(SWITCHES.map(([key]) => [key, session.value[key]])),
@@ -263,6 +325,7 @@ async function save() { // the prompt preview lives on the assistant page now (A
     const [kind, value] = f.model.split(':')
     await api.put('/assistant', {
       assistant_enabled: f.enabled,
+      assistant_agent: f.agent || '',
       assistant_idle_mode: f.idle_mode,
       assistant_input_mode: f.input_mode,
       assistant_inspection_items: f.inspection_items.map((e) => ({ text: e.text, enabled: e.enabled })),
@@ -273,8 +336,10 @@ async function save() { // the prompt preview lives on the assistant page now (A
       assistant_debounce_s: Number(f.debounce_s),
       assistant_instruction_max: Number(f.instruction_max),
       assistant_event_max: Number(f.event_max),
-      assistant_model_id: kind === 'model' ? Number(value) : 0,
-      ...(kind === 'auto' ? { assistant_model_sort: value } : {}),
+      ...(covered('model') ? {} : {
+        assistant_model_id: kind === 'model' ? Number(value) : 0,
+        ...(kind === 'auto' ? { assistant_model_sort: value } : {}),
+      }),
       assistant_outbound: f.outbound,
     })
     error.value = ''
@@ -299,9 +364,21 @@ onMounted(load)
     <label class="row"><input v-model="form.enabled" type="checkbox" /> <strong>{{ t('assistants.enabled') }}</strong></label>
     <p class="hint">{{ t('assistants.enabledHint') }}</p>
     <label class="field" style="max-width: 480px">
-      <span>{{ t('assistants.model') }}</span>
+      <span>{{ t('assistants.agent') }}</span>
+      <select v-model="form.agent" @change="loadAgentConfig">
+        <option v-for="a in agentOptions" :key="a.name" :value="a.name">
+          {{ a.icon }} {{ a.label }}<template v-if="a.name"> · {{ a.sourceLabel }}</template>
+        </option>
+      </select>
+      <p v-if="agentError" class="error-text">{{ t('integrations.agentBroken', { name: chosenAgent.label, error: agentError }) }}</p>
+      <p v-for="(w, i) in agentWarnings" :key="i" class="warn-text small">⚠ {{ w }}</p>
+      <p class="hint">{{ t('assistants.agentHint') }}</p>
+    </label>
+    <label class="field" style="max-width: 480px">
+      <span>{{ t('assistants.model') }} <span v-if="covered('model')" class="small muted" style="cursor: help" :title="coveredTitle()">🚫</span></span>
       <UiSelect
         v-model="form.model"
+        :disabled="covered('model')"
         :options="[
           ...SORTS.map((order) => ({ value: 'auto:' + order, label: t(SORT_LABELS[order]) })),
           ...selectable.map((m) => ({ value: 'model:' + m.id, label: t('integrations.pinned', { model: m.label || m.model }) })),
@@ -312,13 +389,13 @@ onMounted(load)
     <!-- the per-message limits of the sentinel session, saved with the session's switches -->
     <template v-if="session">
       <label class="field" style="max-width: 480px">
-        <span>{{ t('settings.stepsChat') }}</span>
-        <input v-model="session.max_steps" type="number" min="0" :placeholder="t('tasks.followDefaultPlaceholder')" />
+        <span>{{ t('settings.stepsChat') }} <span v-if="covered('max_steps')" class="small muted" style="cursor: help" :title="coveredTitle()">🚫</span></span>
+        <input v-model="session.max_steps" type="number" min="0" :placeholder="t('tasks.followDefaultPlaceholder')" :disabled="sessionLocked" />
         <p class="hint">{{ t('settings.stepsChatHint') }}</p>
       </label>
       <label class="field" style="max-width: 480px">
-        <span>{{ t('settings.chatTimeout') }}</span>
-        <input v-model="session.timeout_s" type="number" min="0" step="any" :placeholder="t('tasks.followDefaultPlaceholder')" />
+        <span>{{ t('settings.chatTimeout') }} <span v-if="covered('timeout_s')" class="small muted" style="cursor: help" :title="coveredTitle()">🚫</span></span>
+        <input v-model="session.timeout_s" type="number" min="0" step="any" :placeholder="t('tasks.followDefaultPlaceholder')" :disabled="sessionLocked" />
         <p class="hint">{{ t('settings.chatTimeoutHint') }}</p>
       </label>
     </template>
@@ -457,19 +534,20 @@ onMounted(load)
 
     <p style="margin: 14px 0 4px"><strong>{{ t('assistants.sessionSwitches') }}</strong></p>
     <p class="hint" style="margin-top: 0">{{ t('assistants.sessionSwitchesHint') }}</p>
+    <p v-if="sessionLocked" class="hint" style="margin-top: 0">{{ t('assistants.agentLocksSession') }}</p>
     <p v-if="!form.session_id" class="hint">{{ t('assistants.sessionMissing') }}
       <button type="button" class="ghost" :disabled="creating" @click="createSession">{{ t('assistants.createSession') }}</button>
     </p>
     <template v-if="session">
       <p v-if="sessionError" class="error-text">{{ sessionError }}</p>
       <template v-for="[key, label] in SWITCHES" :key="key">
-        <label class="row"><input v-model="session[key]" type="checkbox" /> {{ t('settings.' + label) }}</label>
+        <label class="row"><input v-model="session[key]" type="checkbox" :disabled="sessionLocked" /> {{ t('settings.' + label) }}<span v-if="covered(key)" class="small muted" style="cursor: help" :title="coveredTitle()">🚫</span></label>
         <p class="hint">{{ t('settings.' + label + 'Hint') }}</p>
       </template>
       <label class="field" style="max-width: 480px">
         <span>{{ t('settings.compaction') }}</span>
         <div class="row">
-          <input v-model.number="session.compaction_pct" type="range" min="20" max="95" step="1" style="flex: 1" />
+          <input v-model.number="session.compaction_pct" type="range" min="20" max="95" step="1" style="flex: 1" :disabled="sessionLocked" />
           <output>{{ session.compaction_pct }}%</output>
         </div>
         <p class="hint">{{ t('settings.compactionAssistantHint') }}</p>
