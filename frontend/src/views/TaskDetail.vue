@@ -12,6 +12,7 @@ import ImageThumb from '../components/ImageThumb.vue'
 import MarkdownView from '../components/MarkdownView.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import ToolBrief from '../components/ToolBrief.vue'
+import UiIcon from '../components/UiIcon.vue'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current rows (DiffModal.vue).
@@ -187,7 +188,7 @@ async function cancel() {
       <div class="row" style="margin-bottom: 12px">
         <h3 style="margin: 0">{{ t('detail.trace') }}</h3>
         <span v-if="live" class="badge running">{{ t('detail.live') }}</span>
-        <span v-if="streamDown" class="conn-down">⚠ {{ t('common.reconnecting') }}</span>
+        <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
       </div>
       <div class="trace">
         <template v-for="ev in groupModelEvents(rows)" :key="ev.id">
@@ -254,15 +255,15 @@ async function cancel() {
               <span class="when">{{ fmtTime(ev.ts) }}</span>
               <strong>{{ t('detail.round', { n: ev.round }) }}</strong>
               <span class="note stats">
-                <span class="stat">🤖 <span class="mono">{{ ev.data.model }}</span></span>
-                <span v-if="ev.data.effort" class="stat">🧠 <span class="mono">{{ ev.data.effort }}</span></span>
-                <span class="stat">⏱ {{ fmtDuration(ev.data.duration_ms / 1000) }}</span>
+                <span class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ ev.data.model }}</span></span>
+                <span v-if="ev.data.effort" class="stat"><UiIcon name="brain" :size="13" /> <span class="mono">{{ ev.data.effort }}</span></span>
+                <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(ev.data.duration_ms / 1000) }}</span>
                 <template v-if="ev.data.usage?.prompt_tokens">
-                  <span class="stat">📥 {{ t('detail.tokIn') }} {{ ev.data.usage.prompt_tokens.toLocaleString() }} / 📤 {{ t('detail.tokOut') }} {{ (ev.data.usage.completion_tokens || 0).toLocaleString() }} tok</span>
+                  <span class="stat"><UiIcon name="arrow-down" :size="12" /> {{ t('detail.tokIn') }} {{ ev.data.usage.prompt_tokens.toLocaleString() }} / <UiIcon name="arrow-up" :size="12" /> {{ t('detail.tokOut') }} {{ (ev.data.usage.completion_tokens || 0).toLocaleString() }} tok</span>
                 </template>
-                <span v-if="ev.data.tokens_per_s" class="stat">⚡ {{ fmtSpeed(ev.data.out_tokens, ev.data.gen_ms, ev.data.speed_estimated) }}</span>
-                <span v-if="ev.data.ttft_ms != null" class="stat">🚀 {{ t('detail.firstToken') }} {{ fmtDuration(ev.data.ttft_ms / 1000) }}</span>
-                <span v-if="ev.data.context_window" class="stat">🧮 {{ t('detail.context') }} {{ fmtContext(ev.data.context_tokens, ev.data.context_window) }}</span>
+                <span v-if="ev.data.tokens_per_s" class="stat"><UiIcon name="zap" :size="13" /> {{ fmtSpeed(ev.data.out_tokens, ev.data.gen_ms, ev.data.speed_estimated) }}</span>
+                <span v-if="ev.data.ttft_ms != null" class="stat"><UiIcon name="gauge" :size="13" /> {{ t('detail.firstToken') }} {{ fmtDuration(ev.data.ttft_ms / 1000) }}</span>
+                <span v-if="ev.data.context_window" class="stat"><UiIcon name="layers" :size="13" /> {{ t('detail.context') }} {{ fmtContext(ev.data.context_tokens, ev.data.context_window) }}</span>
               </span>
             </div>
             <details v-if="ev.data.reasoning" class="fold">

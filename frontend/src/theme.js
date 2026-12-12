@@ -33,4 +33,5 @@ export function cycleTheme() {
   setTheme(ORDER[(ORDER.indexOf(theme.value) + 1) % ORDER.length])
 }
 
+export const THEME_MODES = ORDER
 export const THEME_ICON = { auto: '🖥️', light: '☀️', dark: '🌙' }

@@ -6,6 +6,7 @@ import '@xterm/xterm/css/xterm.css'
 import { t } from '../i18n'
 import { getToken, refreshPermissions } from '../api'
 import { copyText } from '../clipboard'
+import UiSelect from '../components/UiSelect.vue'
 import { theme } from '../theme'
 import { closeIsFinal, keyAction, retryDelay, socketUrl, terminalTheme } from '../terminal'
 
@@ -184,9 +185,14 @@ onBeforeUnmount(() => {
 <template>
   <div class="terminal-page">
     <div class="row terminal-bar">
-      <select v-model="shell" :disabled="connection !== 'open' || !shells.length" :title="t('terminal.shellHint')" @change="start">
-        <option v-for="s in shells" :key="s.id" :value="s.id">{{ s.label }}</option>
-      </select>
+      <UiSelect
+        v-model="shell"
+        style="width: auto; min-width: 140px"
+        :disabled="connection !== 'open' || !shells.length"
+        :title="t('terminal.shellHint')"
+        :options="shells.map((s) => ({ value: s.id, label: s.label }))"
+        @change="start"
+      />
       <button :disabled="connection !== 'open'" @click="start">{{ t('terminal.reopen') }}</button>
       <button class="ghost" :disabled="connection !== 'open' || !running" @click="stop">{{ t('terminal.stop') }}</button>
       <span v-if="connection !== 'open'" class="small muted">{{ t('terminal.' + connection) }}</span>

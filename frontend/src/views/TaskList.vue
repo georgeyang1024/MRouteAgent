@@ -8,6 +8,7 @@ import DirPicker from '../components/DirPicker.vue'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
+import UiSelect from '../components/UiSelect.vue'
 import { copyText } from '../clipboard'
 
 // Rows per page: 20 unless the viewer picked another size, which is remembered.
@@ -265,9 +266,12 @@ async function copyPreview() {
       <span class="muted small">{{ page * size + 1 }}–{{ Math.min((page + 1) * size, data.total) }} / {{ data.total }}</span>
       <label class="small muted pager-size">
         {{ t('tasks.perPage') }}
-        <select v-model.number="size">
-          <option v-for="n in SIZES" :key="n" :value="n">{{ n }}</option>
-        </select>
+        <UiSelect
+          :model-value="size"
+          style="width: auto; min-width: 72px"
+          :options="SIZES.map((n) => ({ value: n, label: String(n) }))"
+          @update:model-value="size = Number($event)"
+        />
       </label>
     </div>
   </div>

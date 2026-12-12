@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
 import { askConfirm } from '../confirm'
+import UiSelect from '../components/UiSelect.vue'
 
 // The system skills: imported into this service's own skills directory and
 // offered in every project. Three ways in: a git repository URL, a zip file
@@ -78,9 +79,11 @@ const sources = ['dir', 'git', 'zip']
       <!-- width: auto: the global input/select rule sets width: 100%, which as a
            no-shrink flex item lets the select fill the whole row and squeeze
            the path/URL input next to it down to nothing. -->
-      <select v-model="source" style="flex: 0 0 auto; width: auto">
-        <option v-for="s in sources" :key="s" :value="s">{{ t('syskills.sources.' + s) }}</option>
-      </select>
+      <UiSelect
+        v-model="source"
+        style="flex: 0 0 auto; width: auto; min-width: 120px"
+        :options="sources.map((s) => ({ value: s, label: t('syskills.sources.' + s) }))"
+      />
       <input v-model="value" type="text" class="mono" spellcheck="false" style="flex: 1"
              :placeholder="t('syskills.placeholder.' + source)"
              @keydown.enter="importSkill" />

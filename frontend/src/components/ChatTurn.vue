@@ -15,6 +15,7 @@ import MarkdownView from './MarkdownView.vue'
 import RelTime from './RelTime.vue'
 import StatusBadge from './StatusBadge.vue'
 import ToolBrief from './ToolBrief.vue'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps({
   turn: Object, // { task, rows, running }
@@ -87,7 +88,7 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
         <div v-else-if="ev.type === 'step_limit'" class="note warn">{{ t('detail.stepLimit', ev.data) }}</div>
         <div v-else-if="ev.type === 'over_limit'" class="note warn">{{ t(ev.data.kind === 'steps' ? 'detail.overLimitSteps' : 'detail.overLimitTime', ev.data) }}</div>
         <div v-else-if="ev.type === 'skills_attached'" class="note" :title="ev.data.skills.map((x) => x.path).join('\n')">
-          🧩 {{ t('detail.skillsAttached', { names: ev.data.skills.map((x) => '/' + x.name).join(' ') }) }}
+          <UiIcon name="puzzle" :size="13" /> {{ t('detail.skillsAttached', { names: ev.data.skills.map((x) => '/' + x.name).join(' ') }) }}
         </div>
         <div v-else-if="ev.type === 'compaction'" class="note warn compaction">
           {{ t('detail.compaction', { model: ev.data.model, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}
@@ -129,14 +130,14 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
           </div>
           </template>
           <div class="note stats">
-            <span class="stat">🤖 <span class="mono">{{ ev.data.model }}</span></span>
-            <span v-if="ev.data.effort" class="stat">🧠 <span class="mono">{{ ev.data.effort }}</span></span>
-            <span class="stat">⏱ {{ fmtDuration(ev.data.duration_ms / 1000) }}</span>
+            <span class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ ev.data.model }}</span></span>
+            <span v-if="ev.data.effort" class="stat"><UiIcon name="brain" :size="13" /> <span class="mono">{{ ev.data.effort }}</span></span>
+            <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(ev.data.duration_ms / 1000) }}</span>
             <template v-if="ev.data.usage?.prompt_tokens">
-              <span class="stat">📥 {{ t('detail.tokIn') }} {{ ev.data.usage.prompt_tokens.toLocaleString() }} / 📤 {{ t('detail.tokOut') }} {{ (ev.data.usage.completion_tokens || 0).toLocaleString() }} tok</span>
+              <span class="stat"><UiIcon name="arrow-down" :size="12" /> {{ t('detail.tokIn') }} {{ ev.data.usage.prompt_tokens.toLocaleString() }} / <UiIcon name="arrow-up" :size="12" /> {{ t('detail.tokOut') }} {{ (ev.data.usage.completion_tokens || 0).toLocaleString() }} tok</span>
             </template>
-            <span v-if="ev.data.tokens_per_s" class="stat">⚡ {{ fmtSpeed(ev.data.out_tokens, ev.data.gen_ms, ev.data.speed_estimated) }}</span>
-            <span v-if="ev.data.ttft_ms != null" class="stat">🚀 {{ t('detail.firstToken') }} {{ fmtDuration(ev.data.ttft_ms / 1000) }}</span>
+            <span v-if="ev.data.tokens_per_s" class="stat"><UiIcon name="zap" :size="13" /> {{ fmtSpeed(ev.data.out_tokens, ev.data.gen_ms, ev.data.speed_estimated) }}</span>
+            <span v-if="ev.data.ttft_ms != null" class="stat"><UiIcon name="gauge" :size="13" /> {{ t('detail.firstToken') }} {{ fmtDuration(ev.data.ttft_ms / 1000) }}</span>
           </div>
         </div>
       </template>
@@ -144,12 +145,12 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
     </div>
     <div v-if="!turn.running" class="turn-foot" :class="{ bad: turn.task.status === 'failed' || (['over_limit', 'timeout'].includes(turn.task.status) && !turn.task.result) }">
       <StatusBadge v-if="turn.task.status !== 'succeeded'" :status="turn.task.status" />
-      <span class="stat">🕐 <RelTime :ts="turn.task.finished_at" /></span>
-      <span class="stat">⏱ {{ doneDuration(turn.task) }}</span>
-      <span class="stat">🔁 {{ t('detail.rounds') }} {{ turn.task.rounds }}</span>
-      <span class="stat">🔧 {{ t('detail.toolCalls') }} {{ turn.task.tool_calls }}</span>
-      <span v-if="turn.task.context_window" class="stat">🧮 {{ t('detail.context') }} {{ fmtContext(turn.task.context_tokens, turn.task.context_window) }}</span>
-      <span class="stat mono">🆔 {{ turn.task.id }}</span>
+      <span class="stat"><UiIcon name="clock" :size="13" /> <RelTime :ts="turn.task.finished_at" /></span>
+      <span class="stat"><UiIcon name="timer" :size="13" /> {{ doneDuration(turn.task) }}</span>
+      <span class="stat"><UiIcon name="repeat" :size="13" /> {{ t('detail.rounds') }} {{ turn.task.rounds }}</span>
+      <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('detail.toolCalls') }} {{ turn.task.tool_calls }}</span>
+      <span v-if="turn.task.context_window" class="stat"><UiIcon name="layers" :size="13" /> {{ t('detail.context') }} {{ fmtContext(turn.task.context_tokens, turn.task.context_window) }}</span>
+      <span class="stat mono">#{{ turn.task.id }}</span>
       <div v-if="turn.task.error" class="markdown error-text" style="flex-basis: 100%">{{ turn.task.error }}</div>
     </div>
   </div>

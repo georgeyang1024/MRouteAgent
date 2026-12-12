@@ -6,6 +6,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { t } from '../i18n'
 import { confirmState, settleConfirm } from '../confirm'
+import UiIcon from './UiIcon.vue'
 
 const cancelBtn = ref(null)
 
@@ -32,7 +33,7 @@ const title = computed(() => confirmState.title || t(danger.value ? 'common.conf
 <template>
   <div v-if="confirmState.open" class="modal-mask fit confirm-mask" @click.self="settleConfirm(false)">
     <div class="modal confirm-modal" role="dialog" aria-modal="true">
-      <h2 class="confirm-title" :class="danger ? 'danger' : 'warn'">⚠ {{ title }}</h2>
+      <h2 class="confirm-title" :class="danger ? 'danger' : 'warn'"><UiIcon name="alert" :size="16" /> {{ title }}</h2>
       <p v-if="confirmState.message" class="confirm-text">{{ confirmState.message }}</p>
       <div class="row" style="justify-content: flex-end">
         <button ref="cancelBtn" type="button" class="ghost" @click="settleConfirm(false)">{{ t('common.cancel') }}</button>

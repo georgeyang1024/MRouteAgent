@@ -4,6 +4,7 @@
 // 0-based; both it and `size` are v-models.
 import { computed } from 'vue'
 import { t } from '../i18n'
+import UiSelect from './UiSelect.vue'
 
 const props = defineProps({
   page: { type: Number, required: true },
@@ -28,9 +29,11 @@ function goto(n) {
     <span class="muted small">{{ page * size + 1 }}–{{ Math.min((page + 1) * size, total) }} / {{ total }}</span>
     <label class="small muted pager-size">
       {{ t('tasks.perPage') }}
-      <select :value="size" @change="emit('update:size', Number($event.target.value))">
-        <option v-for="n in sizes" :key="n" :value="n">{{ n }}</option>
-      </select>
+      <UiSelect
+        :model-value="size"
+        :options="sizes.map((n) => ({ value: n, label: String(n) }))"
+        @update:model-value="emit('update:size', Number($event))"
+      />
     </label>
   </div>
 </template>

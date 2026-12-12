@@ -6,6 +6,7 @@
 // through the ordinary session endpoint, so they need the session to exist —
 // one button creates it now.
 import { computed, onMounted, ref, watch } from 'vue'
+import UiSelect from '../components/UiSelect.vue'
 import { api, assistantOn } from '../api'
 import { t } from '../i18n'
 import { copyText } from '../clipboard'
@@ -375,10 +376,14 @@ onMounted(load)
     </label>
     <label class="field" style="max-width: 480px">
       <span>{{ t('assistants.model') }} <span v-if="covered('model')" class="small muted" style="cursor: help" :title="coveredTitle()">🚫</span></span>
-      <select v-model="form.model" :disabled="covered('model')">
-        <option v-for="order in SORTS" :key="order" :value="'auto:' + order">{{ t(SORT_LABELS[order]) }}</option>
-        <option v-for="m in selectable" :key="m.id" :value="'model:' + m.id">{{ t('integrations.pinned', { model: m.label || m.model }) }}</option>
-      </select>
+      <UiSelect
+        v-model="form.model"
+        :disabled="covered('model')"
+        :options="[
+          ...SORTS.map((order) => ({ value: 'auto:' + order, label: t(SORT_LABELS[order]) })),
+          ...selectable.map((m) => ({ value: 'model:' + m.id, label: t('integrations.pinned', { model: m.label || m.model }) })),
+        ]"
+      />
       <p class="hint">{{ t('assistants.modelHint') }}</p>
     </label>
     <!-- the per-message limits of the sentinel session, saved with the session's switches -->
@@ -442,21 +447,31 @@ onMounted(load)
       </div>
       <div class="row">
         <span class="small muted">{{ t('assistants.windowStart') }}</span>
-        <select v-model="startHour" style="max-width: 96px" :title="t('assistants.allDay')">
-          <option value="">{{ t('assistants.allDay') }}</option>
-          <option v-for="h in HOURS" :key="h" :value="h">{{ h }}</option>
-        </select>
-        <select v-model="startMin" :disabled="!startHour" style="max-width: 72px">
-          <option v-for="m in MINUTES" :key="m" :value="m">{{ m }}</option>
-        </select>
+        <UiSelect
+          v-model="startHour"
+          style="max-width: 108px"
+          :title="t('assistants.allDay')"
+          :options="[{ value: '', label: t('assistants.allDay') }, ...HOURS.map((h) => ({ value: h, label: h }))]"
+        />
+        <UiSelect
+          v-model="startMin"
+          :disabled="!startHour"
+          style="max-width: 76px"
+          :options="MINUTES.map((m) => ({ value: m, label: m }))"
+        />
         <span class="small muted">{{ t('assistants.windowEnd') }}</span>
-        <select v-model="endHour" :disabled="!startHour" style="max-width: 96px">
-          <option value="">—</option>
-          <option v-for="h in HOURS" :key="h" :value="h">{{ h }}</option>
-        </select>
-        <select v-model="endMin" :disabled="!startHour || !endHour" style="max-width: 72px">
-          <option v-for="m in MINUTES" :key="m" :value="m">{{ m }}</option>
-        </select>
+        <UiSelect
+          v-model="endHour"
+          :disabled="!startHour"
+          style="max-width: 108px"
+          :options="[{ value: '', label: '—' }, ...HOURS.map((h) => ({ value: h, label: h }))]"
+        />
+        <UiSelect
+          v-model="endMin"
+          :disabled="!startHour || !endHour"
+          style="max-width: 76px"
+          :options="MINUTES.map((m) => ({ value: m, label: m }))"
+        />
       </div>
       <p class="hint">{{ t('assistants.windowHint') }}</p>
     </div>

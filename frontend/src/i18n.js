@@ -129,7 +129,7 @@ const messages = {
       loading: 'Loading…', none: 'Nothing here yet.', back: 'Back', refresh: 'Refresh', name: 'Name', show: 'Show', hide: 'Hide',
       copy: 'Copy', copied: 'Copied',
     },
-    theme: { auto: 'Theme: follow system', light: 'Theme: light', dark: 'Theme: dark' },
+    theme: { auto: 'System theme', light: 'Light mode', dark: 'Dark mode' },
     login: {
       prompt: 'Enter an access token to open the panel. The first one is printed when the service starts; `mrouteagent token --reset` makes a new one.',
       enter: 'Enter', logout: 'Sign out', invalid: 'This access token is not valid.', unreachable: 'Cannot reach the service: {error}',
@@ -823,7 +823,7 @@ const messages = {
       loading: '加载中…', none: '暂无内容。', back: '返回', refresh: '刷新', name: '名称', show: '展开', hide: '收起',
       copy: '复制', copied: '已复制',
     },
-    theme: { auto: '主题：跟随系统', light: '主题：浅色', dark: '主题：深色' },
+    theme: { auto: '跟随系统', light: '清爽模式', dark: '黑暗模式' },
     login: {
       prompt: '输入访问令牌后才能进入面板。第一个令牌在服务首次启动时打印；也可以用 `mrouteagent token --reset` 重新生成。',
       enter: '进入', logout: '退出', invalid: '访问令牌无效。', unreachable: '连接不上服务：{error}',

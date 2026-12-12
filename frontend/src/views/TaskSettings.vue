@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { api, getGenerationConfigs } from '../api'
 import { t } from '../i18n'
+import UiSelect from '../components/UiSelect.vue'
 
 const form = ref(null)
 const modePrompt = ref('') // the task mode section
@@ -62,14 +63,17 @@ async function save() {
     <h2>{{ t('settings.taskSettings') }}</h2>
     <label class="field" style="max-width: 480px">
       <span>{{ t('settings.autoSort') }}</span>
-      <select v-model="form.model_sort_task">
-        <option value="random">{{ t('settings.autoSortRandom') }}</option>
-        <option value="low">{{ t('settings.autoSortLowFirst') }}</option>
-        <option value="high">{{ t('settings.autoSortHighFirst') }}</option>
-        <option value="usage">{{ t('settings.autoSortUsage') }}</option>
-        <option value="delivery">{{ t('settings.autoSortDelivery') }}</option>
-        <option value="speed">{{ t('settings.autoSortSpeed') }}</option>
-      </select>
+      <UiSelect
+        v-model="form.model_sort_task"
+        :options="[
+          { value: 'random', label: t('settings.autoSortRandom') },
+          { value: 'low', label: t('settings.autoSortLowFirst') },
+          { value: 'high', label: t('settings.autoSortHighFirst') },
+          { value: 'usage', label: t('settings.autoSortUsage') },
+          { value: 'delivery', label: t('settings.autoSortDelivery') },
+          { value: 'speed', label: t('settings.autoSortSpeed') },
+        ]"
+      />
       <p class="hint">{{ t('settings.autoSortTaskHint') }}</p>
     </label>
     <div class="grid2">

@@ -616,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         print("pywebview is not installed: pip install pywebview", file=sys.stderr)
         return 1
 
+    prepare_macos_app()
     prepare_qt_app()
     size = {"width": args.width, "height": args.height, "min_size": (720, 480), "text_select": True}
     # private_mode off: the panel keeps the token, the theme and the layout in localStorage.
@@ -663,6 +664,33 @@ def open_panel(window, base_url: str, given_token: str | None, navigate: bool) -
     # Without a token the panel shows its own sign-in form, as in a browser.
     if navigate:
         window.load_url(base_url + "/")
+
+
+def _icon_png_path() -> str | None:
+    candidates = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(os.path.join(sys._MEIPASS, "assets", "mrouteagent.png"))
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "mrouteagent.png"))
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def prepare_macos_app() -> None:
+    if sys.platform != "darwin":
+        return
+    icon = _icon_png_path()
+    if not icon:
+        return
+    try:
+        from AppKit import NSApplication, NSImage  # type: ignore[import-not-found]
+        app = NSApplication.sharedApplication()
+        img = NSImage.alloc().initWithContentsOfFile_(icon)
+        if img is not None:
+            app.setApplicationIconImage_(img)
+    except Exception:
+        pass
 
 
 def prepare_qt_app() -> None:

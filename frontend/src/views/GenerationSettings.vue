@@ -6,6 +6,7 @@
 import { onMounted, ref } from 'vue'
 import { deleteGenerationConfig, getGenerationConfigs, saveGenerationConfig, testGenerationConfig } from '../api'
 import { t } from '../i18n'
+import UiSelect from '../components/UiSelect.vue'
 
 const KINDS = ['image', 'video']
 const PROTOCOLS = ['openai', 'comfyui', 'comfy_router']
@@ -129,11 +130,11 @@ onMounted(load)
 
       <label class="field" style="max-width: 480px">
         <span>{{ t('generation.protocol') }}</span>
-        <select v-model="forms[kind].protocol" @change="clearField(kind, 'protocol')">
-          <option v-for="protocol in PROTOCOLS" :key="protocol" :value="protocol">
-            {{ t(PROTOCOL_LABELS[protocol]) }}
-          </option>
-        </select>
+        <UiSelect
+          v-model="forms[kind].protocol"
+          :options="PROTOCOLS.map((protocol) => ({ value: protocol, label: t(PROTOCOL_LABELS[protocol]) }))"
+          @change="clearField(kind, 'protocol')"
+        />
         <p v-if="fieldErrors[kind].protocol" class="error-text">{{ fieldErrors[kind].protocol }}</p>
         <p class="hint">{{ t('generation.protocolHint') }}</p>
       </label>

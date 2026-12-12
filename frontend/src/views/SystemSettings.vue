@@ -7,6 +7,8 @@ import MarkdownView from '../components/MarkdownView.vue'
 import { noteWebKeys, webKeyed } from '../webKeys'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
+import UiIcon from '../components/UiIcon.vue'
+import UiSelect from '../components/UiSelect.vue'
 
 const form = ref(null)
 const meta = ref(null)
@@ -342,10 +344,13 @@ async function save() {
     <div class="card">
       <h2>{{ t('settings.currency') }}</h2>
       <label class="field" style="max-width: 320px">
-        <select v-model="form.currency">
-          <option value="CNY">{{ t('settings.currencyCNY') }}</option>
-          <option value="USD">{{ t('settings.currencyUSD') }}</option>
-        </select>
+        <UiSelect
+          v-model="form.currency"
+          :options="[
+            { value: 'CNY', label: t('settings.currencyCNY') },
+            { value: 'USD', label: t('settings.currencyUSD') },
+          ]"
+        />
       </label>
       <p class="hint" style="margin-top: -6px">{{ t('settings.currencyHint') }}</p>
     </div>
@@ -388,7 +393,7 @@ async function save() {
   <div v-if="archivesOpen" class="modal-mask fit" @click.self="archivesOpen = false">
     <div class="modal trash-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
-        <h2 style="margin: 0">🗄 {{ t('settings.archivedRecords') }}</h2>
+        <h2 style="margin: 0; display: inline-flex; align-items: center; gap: 6px"><UiIcon name="archive" :size="16" /> {{ t('settings.archivedRecords') }}</h2>
         <span class="spacer"></span>
         <button class="ghost" @click="archivesOpen = false">{{ t('common.close') }}</button>
       </div>
