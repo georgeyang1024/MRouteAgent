@@ -310,7 +310,8 @@ async def test_run_then_delivers_once_on_exit(then_on, tmp_path, deliveries):
     bid = out.splitlines()[0]
     assert bid.startswith("bg_") and "comes back to you as a message" in out
     assert "把结果写进报告" in out  # the launch repeats what will come back
-    await query.handler({"id": bid, "wait_s": 10}, ctx)
+    assert f"{prefix}_output" not in out  # a run_then shell is not polled
+    await _ended(bid)  # it ended on its own; nobody polled it
     assert len(deliveries) == 1
     sid, text, kw = deliveries[0]
     assert sid == "s_test" and kw.get("caller") == bgshell.DELIVERY_CALLER
@@ -331,18 +332,16 @@ async def test_a_plain_background_shell_never_delivers(then_on, tmp_path, delive
     assert deliveries == []
 
 
-async def test_the_delivery_copies_the_output_and_takes_none(then_on, tmp_path, deliveries):
-    """The message is queued behind the running turn, so the query that comes
-    before it must still see everything (ADR 0117)."""
+async def test_a_run_then_shell_is_never_polled(then_on, tmp_path, deliveries):
+    """The query tool refuses a shell started with the run_then tool: its end
+    delivers, it is not polled (ADR 0117, revised 2026-12-12)."""
     start, query, kill, then, prefix = then_on
     ctx = _ctx(tmp_path)
-    out = await then.handler({"command": _echo(prefix, "still-here"),
-                              "continue_with": "接着干"}, ctx)
+    out = await then.handler({"command": _linger(prefix), "continue_with": "接着干"}, ctx)
     bid = out.splitlines()[0]
-    await _ended(bid)  # it ended on its own; nobody has queried it yet
-    assert len(deliveries) == 1 and "still-here" in deliveries[0][1]
-    text = await query.handler({"id": bid}, ctx)  # the query after the delivery loses nothing
-    assert "still-here" in text and "exited with code 0" in text
+    with pytest.raises(ToolError, match="is never polled"):
+        await query.handler({"id": bid}, ctx)
+    assert deliveries == []  # the refused query took nothing and delivered nothing
 
 
 async def test_kill_delivers_the_end(then_on, tmp_path, deliveries):
@@ -366,8 +365,6 @@ async def test_a_person_kill_delivers_too(then_on, tmp_path, deliveries):
     assert len(deliveries) == 1
     text = deliveries[0][1]
     assert "from-above" in text and "结果码：killed" in text
-    later = await query.handler({"id": bid}, ctx)  # the model's unread output is still its own
-    assert "from-above" in later
 
 
 async def test_notify_on_the_start_tool_is_rejected(then_on, tmp_path, deliveries):
@@ -406,10 +403,13 @@ async def test_kill_session_leaves_no_delivery(then_on, tmp_path, deliveries):
 
 def test_prompt_section_carries_the_run_then_bullet():
     names = ["read", "bash_background", "bash_output", "bash_kill"]
-    assert "run_then" not in bgshell.prompt_section(names)
-    text = bgshell.prompt_section(names + ["bash_run_then"])
-    assert "bash_run_then" in text and "`continue_with`" in text
-    assert "come back into this conversation as a message" in text
+    text = bgshell.prompt_section(names)
+    assert "run_then" not in text and "two ways" not in text  # poll path alone
+    full = bgshell.prompt_section(names + ["bash_run_then"])
+    assert "bash_run_then" in full and "`continue_with`" in full
+    assert "come back into this conversation as a message" in full
+    assert "two ways" in full and "Poll it" in full and "Run it to completion" in full
+    assert "not queryable with bash_output" in full and "bash_kill still stops it" in full
 
 
 def _agent_tools(agent, session, settings, tmp_path):

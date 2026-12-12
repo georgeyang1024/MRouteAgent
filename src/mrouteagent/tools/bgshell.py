@@ -16,7 +16,9 @@ With `bash_run_then` (ADR 0117) the start comes with what to do once the
 command ends: when it ends, the service sends a message into the session —
 that instruction, the id, the result code and the new output — through the
 same ordinary path a scheduled task's prompt takes, so the conversation's
-next turn continues from it instead of the model polling.
+next turn continues from it instead of the model polling. A run_then shell
+is never polled: the query tool refuses it with an error pointing at the
+delivery; the kill tool still stops it, and that end delivers too.
 """
 
 from __future__ import annotations
@@ -269,12 +271,15 @@ async def _start(argv: list[str], shell: str, query: str, stop: str, ctx: ToolCo
     reg[entry.id] = entry
     entry.pump = asyncio.create_task(_pump(entry), name=f"bgshell:{entry.id}")
     _changed(sid)
-    back = ("\nWhen it ends, its result comes back to you as a message together with this "
-            f"instruction, and you carry it out then: {continue_with}"
-            if continue_with else "")
+    if continue_with:  # a run_then shell is never polled; its end wakes the model
+        return (f"{entry.id}\n"
+                "It runs on its own now: no polling — when it ends, its result comes back "
+                "to you as a message together with this instruction, and you carry it out "
+                f"then: {continue_with}\n"
+                f"The {stop} tool stops it. It ends with this session.")
     return (f"{entry.id}\n"
             f"It runs on its own now; the {query} tool reports its new output and state, "
-            f"the {stop} tool stops it. It ends with this session.{back}")
+            f"the {stop} tool stops it. It ends with this session.")
 
 
 async def _run_then(argv: list[str], shell: str, query: str, stop: str, ctx: ToolContext,
@@ -308,8 +313,14 @@ async def _settle(entry: _Entry) -> None:
             return
 
 
-async def _output(args: dict, ctx: ToolContext) -> str:
+async def _output(args: dict, ctx: ToolContext, query: str = "", stop: str = "") -> str:
     entry = _entry(args, ctx)
+    if entry.continue_with:
+        raise ToolError(
+            f"{entry.id} was started with the run_then tool, so it is never polled: when it "
+            "ends, its result comes back as a message together with its `continue_with` "
+            + (f"instruction. Use the {stop} tool to stop it sooner." if stop
+               else "instruction."))
     wait_s = resolve_wait_s(args.get("wait_s"), ctx.settings)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_s
@@ -450,8 +461,10 @@ def background_tools(settings: dict | None = None, run_then: bool = False) -> li
             f"Report what a background {shell} command printed since the last call (the new "
             f"output only), plus its state: running, exited with its code, or killed. "
             f"`wait_s` makes the call wait that long for new output or the exit first. "
+            "(Not for a shell started with the run_then tool — it delivers automatically.) "
             + shell_timeout_note(settings),
-            _output_params(settings), _output,
+            _output_params(settings),
+            lambda args, ctx, q=query, s=stop: _output(args, ctx, q, s),
         ))
         tools.append(Tool(
             stop,
@@ -596,33 +609,44 @@ async def kill_all() -> None:
 def prompt_section(tool_names: list[str]) -> str:
     """The text for `{background_funs}`: what the background tools do. Empty
     when this turn has none, so the variable is removed from the prompt.
-    There is at most one trio per platform, so `start` names it. The
-    run_then bullet appears only when that tool is offered (ADR 0117)."""
+    There is at most one trio per platform, so `start` names it. The two
+    ways to run a command — poll it, run it to completion — are laid out
+    only when the run_then tool is offered; without it the section describes
+    the poll path alone (ADR 0117)."""
     trios = [n for n in ("bash_background", "powershell_background") if n in tool_names]
     if not trios:
         return ""
     start = trios[0]
     prefix = start[:-len("_background")]
     query, stop, then = f"{prefix}_output", f"{prefix}_kill", f"{prefix}_run_then"
-    delivery_bullet = (
-        f"- The run_then tool ({then}) starts a command the same way and takes `continue_with`: "
-        "what you will do once it ends. When the command ends, its result code and new output "
-        "come back into this conversation as a message together with that text — end the turn "
-        "and you will be woken to carry it out, no polling needed. A delivery only happens "
-        "while this session is alive: in a task, a command still running when the task ends "
-        "is stopped and delivers nothing.\n\n"
-        if then in tool_names else "")
+    offered = then in tool_names
+    head = ("You also have background shell tools: a long command does not have to hold "
+            "the turn, in one of two ways."
+            if offered else
+            "You also have background shell tools: a long command does not have to hold the turn.")
+    poll_bullet = (f"- Poll it: " if offered else "- ") + (
+        f"the start tool ({start}) runs a command in the background and returns an id "
+        f"(bg_…) at once. Use it for servers, builds, long tests — anything that would run "
+        f"past the command timeout. The query tool ({query}) reports the output since your "
+        f"last call, plus the state: running, exited with its code, or killed. `wait_s` "
+        f"makes it wait that long first; with no `wait_s` it takes what is there at once. "
+        f"The stop tool ({stop}) kills the whole process group and reports what it printed "
+        f"last.")
+    run_then_bullet = (
+        f"\n- Run it to completion ({then}): the same start plus `continue_with` — what you "
+        "will do once it ends. When the command ends, its result code and new output come "
+        "back into this conversation as a message together with that text — end the turn "
+        "and you will be woken to carry it out, no polling; a shell started this way is not "
+        f"queryable with {query}, {stop} still stops it. A delivery only happens while this "
+        "session is alive: in a task, a command still running when the task ends is stopped "
+        "and delivers nothing."
+        if offered else "")
     return f"""\
 <background_shells>
-You also have background shell tools: a long command does not have to hold the turn.
+{head}
 
-- The start tool ({start}) runs a command in the background and returns an id (bg_…) at once. \
-Use it for servers, builds, long tests — anything that would run past the command timeout.
-- The query tool ({query}) reports the output since your last call, plus the state: running, \
-exited with its code, or killed. `wait_s` makes it wait that long first; \
-with no `wait_s` it takes what is there at once.
-- The stop tool ({stop}) kills the whole process group and reports what it printed last.
-{delivery_bullet}
+{poll_bullet}{run_then_bullet}
+
 A background shell lives as long as this conversation does: for a task, until the task ends. \
 At most {MAX_PER_SESSION} run at once. A non-zero exit code is reported, not an error — judge it yourself.
 </background_shells>"""
