@@ -2931,7 +2931,7 @@ async function confirmPurge() {
                 @change="setModel"
               />
             </div>
-            <!-- 顺序（2026-12-12 对换）：agent 胶囊、模型（自适应填满/收缩，上限 480px）、
+            <!-- 顺序（2026-12-12 对换）：agent 胶囊、模型（自适应填满/收缩，上限 550px）、
                  上下文用量，缓存命中率垫后 -->
             <div v-if="context" class="ctx" :title="t('detail.context')">
               <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
