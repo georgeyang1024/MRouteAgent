@@ -252,37 +252,47 @@ function applyPreset(p) {
 // the chat header use it, so they cannot drift apart.
 const form = reactive({ cwd: '', title: '', choice: '', lastModel: null, defaults: null, switches: {}, limits: limitsDraft(), agent: '' })
 
-// The step limit and the compaction threshold of a conversation, as the
-// new-chat and settings dialogs edit them (ADR 0059): each is either a number
-// of its own or follows the chat settings' default, and one "follow default"
-// checkbox covers both. `steps` and `pct` are what the controls show — the
-// default while following — and `stepsFollow` / `pctFollow` say whether the
-// value is the conversation's own.
+// The step limit, the per-turn time limit and the compaction threshold of a
+// conversation, as the new-chat dialog edits them (ADR 0059, ADR 0047): each
+// is either a number of its own or follows the chat settings' default, and one
+// "follow default" checkbox covers all three. `steps`, `timeout` and `pct` are
+// what the controls show — the default while following — and the *Follow flags
+// say whether the value is the conversation's own.
 function limitsDraft() {
-  return reactive({ steps: '', stepsFollow: true, pct: 85, pctFollow: true })
+  return reactive({ steps: '', stepsFollow: true, timeout: '', timeoutFollow: true, pct: 85, pctFollow: true })
 }
 // Fill a draft from stored values: null (or missing) follows the default.
-function resetLimits(d, maxSteps = null, threshold = null) {
+function resetLimits(d, maxSteps = null, threshold = null, timeout = null) {
   d.stepsFollow = maxSteps === null || maxSteps === undefined
   d.steps = d.stepsFollow ? (systemSteps.value ?? '') : maxSteps
+  d.timeoutFollow = timeout === null || timeout === undefined
+  d.timeout = d.timeoutFollow ? (systemTimeout.value ?? '') : timeout
   d.pctFollow = threshold === null || threshold === undefined
   d.pct = Math.round((d.pctFollow ? systemThreshold.value : threshold) * 100)
 }
-// The checkbox: ticking puts both back on the defaults; unticking keeps the
-// values shown and makes them the conversation's own.
+// The checkbox: ticking puts all three back on the defaults; unticking keeps
+// the values shown and makes them the conversation's own.
 function followLimits(d, on) {
   if (on) resetLimits(d)
-  else { d.stepsFollow = false; d.pctFollow = false }
+  else { d.stepsFollow = false; d.timeoutFollow = false; d.pctFollow = false }
 }
 // What the draft stores: null follows the default; an emptied step field does too.
+// The per-turn time limit follows the same rule, and both dialogs edit it now:
+// the new-chat dialog sets it at creation, the settings dialog can change it
+// later — either way an omitted (follow) value sends null, which the service
+// reads as "back to the chat setting".
 function limitsBody(d) {
   const n = d.steps === '' || d.steps === null ? null : Math.max(0, Math.floor(Number(d.steps) || 0))
-  return { max_steps: d.stepsFollow ? null : n, compaction_threshold: d.pctFollow ? null : d.pct / 100 }
+  const sec = d.timeout === '' || d.timeout === null ? null : Math.max(0, Math.floor(Number(d.timeout) || 0))
+  return { max_steps: d.stepsFollow ? null : n, compaction_threshold: d.pctFollow ? null : d.pct / 100, timeout_s: d.timeoutFollow ? null : sec }
 }
-// The checkbox's words: the defaults it puts back.
-function followLimitsLabel() {
+// The checkbox's words: the defaults it puts back. The new-chat dialog edits
+// the time limit too, so its label names all three defaults.
+function followLimitsLabel(withTimeout = false) {
   const steps = systemSteps.value === 0 ? t('chat.followNoLimit') : t('chat.followSteps', { n: systemSteps.value ?? '?' })
-  return t('chat.followDefaultBoth', { steps, pct: Math.round(systemThreshold.value * 100) })
+  if (!withTimeout) return t('chat.followDefaultBoth', { steps, pct: Math.round(systemThreshold.value * 100) })
+  const timeout = systemTimeout.value === 0 ? t('chat.followNoTimeout') : t('chat.followTimeout', { n: systemTimeout.value ?? '?' })
+  return t('chat.followDefaultTriple', { steps, timeout, pct: Math.round(systemThreshold.value * 100) })
 }
 let openSeq = 0 // which opening of the dialog a settings reply belongs to
 const createBlock = ref('') // why the conversation could not be created, shown as a dialog
@@ -383,10 +393,12 @@ async function createSession() {
       for (const s of visibleNewSwitches.value) {
         if (!!form.switches[s.key] !== !!form.defaults[s.key]) body[s.key] = !!form.switches[s.key]
       }
-      // The step limit and compaction threshold: a value of the conversation's
-      // own is sent, following the default is not (ADR 0059). 0 steps lifts the cap.
+      // The step limit, time limit and compaction threshold: a value of the
+      // conversation's own is sent, following the default is not (ADR 0059,
+      // ADR 0047). 0 steps lifts the cap, 0 seconds lifts the time limit.
       const limits = limitsBody(form.limits)
       if (limits.max_steps !== null) body.max_steps = limits.max_steps
+      if (limits.timeout_s !== null) body.timeout_s = limits.timeout_s
       if (limits.compaction_threshold !== null) body.compaction_threshold = limits.compaction_threshold
     }
   }
@@ -461,6 +473,7 @@ function stopStream() {
 // default at all). The chosen model is tier 0 for this session's chat turns.
 const models = ref([])
 const systemSteps = ref(null) // the chat default step limit (0 = no limit), shown while following it
+const systemTimeout = ref(0) // the chat default per-turn time limit in seconds (0 = no limit, ADR 0047)
 const systemThreshold = ref(0.85) // the chat default compaction threshold (ADR 0059)
 // The system's automatic order for chat turns (model_sort_chat); the "follow system" choice uses it.
 const sortMode = ref('high')
@@ -481,13 +494,16 @@ async function loadChoices() {
     systemSteps.value = s.max_steps_chat !== undefined && Number.isFinite(steps) ? steps : null
     const threshold = Number(s.compaction_threshold_chat)
     systemThreshold.value = threshold >= 0.2 && threshold <= 0.95 ? threshold : 0.85
+    const timeout = Number(s.chat_timeout_s)
+    systemTimeout.value = s.chat_timeout_s !== undefined && Number.isFinite(timeout) && timeout >= 0 ? timeout : 0
   } catch {}
 }
 // Defaults that arrive (or change) while a dialog is open: a draft following
 // them shows the new values.
-watch([systemSteps, systemThreshold], () => {
+watch([systemSteps, systemTimeout, systemThreshold], () => {
   for (const d of [form.limits, tuneLimits]) {
     if (d.stepsFollow) d.steps = systemSteps.value ?? ''
+    if (d.timeoutFollow) d.timeout = systemTimeout.value ?? ''
     if (d.pctFollow) d.pct = Math.round(systemThreshold.value * 100)
   }
 })
@@ -587,7 +603,10 @@ async function loadAgents(cwd) {
     agentCandidates.value = []
   } finally {
     agentsReady.value = true
-    if (agentMenu.value) placeAgentMenu() // 列表到了弹层会长高，重新定位一次
+    // 列表到了弹层会长高，重新定位一次；必须在 nextTick 里量：此刻 Vue 还没把
+    // 新列表写进 DOM，同步量出来的是旧条数的高度，第一次打开就会按矮弹层定位、
+    // 底部被截掉（第二次打开列表已在缓存，才恢复正常）。
+    nextTick(() => { if (agentMenu.value) placeAgentMenu() })
   }
 }
 // 胶囊弹层（ADR 0116 §6，2026-12-11 补）：固定定位按胶囊锚点计算并收敛进视口，
@@ -796,7 +815,8 @@ function openSubDialog(which) {
 async function tuneAgent(e) {
   await switchAgent(e.target.value)
   if (!sessionIsAgent.value) {
-    resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null)
+    resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null,
+      session.value?.options?.timeout_s ?? null)
     loadDraft()
   }
 }
@@ -808,7 +828,7 @@ const schedForm = reactive({ kind: 'cron', cron: '', at: '', interval_s: 60, pro
 // The title field is edited against a local copy: stream events reload the
 // session while a turn runs, and a fresh copy would otherwise wipe typing.
 const titleDraft = ref('')
-const tuneLimits = limitsDraft() // the step limit and compaction threshold being edited (ADR 0059)
+const tuneLimits = limitsDraft() // the step limit, time limit and compaction threshold being edited (ADR 0059, 0047)
 let titleVersion = 0 // bumped on every committed rename
 // The settings dialog is draft-based (ADR 0032): the switches live in `draft`
 // until Save is pressed; closing the dialog throws the draft away. The switches
@@ -1099,7 +1119,8 @@ function openTuning() {
   loadAgents(session.value?.cwd || '')
   titleDraft.value = session.value?.title || ''
   // 0 steps stays 0: it means no limit
-  resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null)
+  resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null,
+    session.value?.options?.timeout_s ?? null)
   loadDraft()
   loadSkills()
   loadPaths()
@@ -1236,9 +1257,10 @@ async function saveTuning(force = false) {
   if (!sessionIsAgent.value) {
     Object.assign(patch, Object.fromEntries(CACHE_SWITCHES.filter((k) => k !== 'skills_off').map((k) => [k, tuneDraft.value[k]])))
     patch.skills_off = [...tuneDraft.value.skills_off].sort()
-    // The step limit and compaction threshold are not cache switches (ADR 0032,
-    // 0059) but they are part of the draft: null follows the chat default, a
-    // number is the conversation's own (0 steps lifts the cap).
+    // The step limit, time limit and compaction threshold are not cache
+    // switches (ADR 0032, 0059, 0047) but they are part of the draft: null
+    // follows the chat default, a number is the conversation's own (0 steps
+    // lifts the cap, 0 seconds lifts the time limit).
     Object.assign(patch, limitsBody(tuneLimits))
   }
   const commit = async () => {
@@ -2877,10 +2899,6 @@ async function confirmPurge() {
                 </div>
               </div>
             </div>
-            <div v-if="context" class="ctx" :title="t('detail.context')">
-              <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
-              <div class="meter"><div :class="{ hot: context.pct >= 85 }" :style="{ width: context.pct + '%' }"></div></div>
-            </div>
             <!-- agent 胶囊（spec 0116）：始终在模型下拉左边，主 agent 时灰态，点开与 @ 同一份列表 -->
             <div ref="agentSlot" class="agent-slot">
               <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
@@ -2897,7 +2915,8 @@ async function confirmPurge() {
                 </button>
               </div>
             </div>
-            <label class="model-pick" :title="t('chat.sessionModel')">
+            <!-- 用 div 不用 label：label 会把点击转发到选框，点缓存命中率会误开下拉 -->
+            <div class="model-pick" :title="t('chat.sessionModel')">
               <span class="small muted">{{ t('chat.modelLabel') }}</span>
               <UiSelect
                 class="session-model"
@@ -2911,7 +2930,13 @@ async function confirmPurge() {
                 ]"
                 @change="setModel"
               />
-            </label>
+            </div>
+            <!-- 顺序（2026-12-12 对换）：agent 胶囊、模型（自适应填满/收缩，上限 480px）、
+                 上下文用量，缓存命中率垫后 -->
+            <div v-if="context" class="ctx" :title="t('detail.context')">
+              <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
+              <div class="meter"><div :class="{ hot: context.pct >= 85 }" :style="{ width: context.pct + '%' }"></div></div>
+            </div>
             <span class="cache-hit small muted" :title="cacheHit ? t('chat.cacheHitHint', { cached: cacheHit.cached.toLocaleString(), prompt: cacheHit.prompt.toLocaleString() }) : t('chat.cacheHitNoData')">
               {{ t('chat.cacheHitLabel') }} {{ cacheHit ? cacheHit.rate.toFixed(1) + '%' : '—' }}
             </span>
@@ -2946,13 +2971,33 @@ async function confirmPurge() {
         <span>{{ t('chat.infoName') }}</span>
         <input type="text" v-model="form.title" :placeholder="t('chat.untitled')" maxlength="200" />
       </label>
-      <!-- 选 agent（spec 0116 §6）：选中后它接管模型/开关/限额，卡片列出实际配置；选回 main 恢复原表单 -->
-      <label class="field" :title="t('chat.agentPickHint')">
-        <span>{{ t('chat.agentLabel') }}</span>
-        <select v-model="form.agent" @change="loadAgentPreview(form.agent, form.cwd.trim())">
-          <option v-for="a in agentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
-        </select>
-      </label>
+      <!-- 选 agent（spec 0116 §6）：选中后它接管模型/开关/限额，卡片列出实际配置；
+           agent 与模型在同一行（2026-12-12），agent 占 1/3 宽、模型占剩下的 2/3；
+           选了 agent 后模型选择归它管、不显示，agent 下拉仍只占 1/3；选回 main 恢复原表单 -->
+      <div class="row" style="margin-bottom: 14px; align-items: flex-start">
+        <label class="field" :title="t('chat.agentPickHint')" style="flex: 0 1 33.33%; min-width: 0; margin: 0">
+          <span>{{ t('chat.agentLabel') }}</span>
+          <select v-model="form.agent" @change="loadAgentPreview(form.agent, form.cwd.trim())">
+            <option v-for="a in agentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
+          </select>
+        </label>
+        <label v-if="form.agent === MAIN_AGENT_NAME" class="field" :title="t('chat.sessionModel')" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('chat.modelLabel') }}</span>
+          <UiSelect
+            v-model="form.choice"
+            :disabled="!form.choice"
+            :options="[
+              { value: 'last', label: `${t('chat.lastUsed')}${form.lastModel ? ' · ' + form.lastModel.label : ''}` },
+              { value: 'random', label: t('chat.randomModel') },
+              ...pickerAuto,
+              ...selectableModels.map((m) => ({
+                value: 'm:' + m.id,
+                label: `${pickName(m)}${m.vision ? ' · Vision' : ''}${modelState(m) ? ' · ' + modelState(m) : ''}`,
+              })),
+            ]"
+          />
+        </label>
+      </div>
       <template v-if="form.agent !== MAIN_AGENT_NAME">
         <p v-if="agentPreview && agentPreview.brief?.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
           ⚠ {{ agentPreview.brief?.error || t('chat.agentInvalid') }}
@@ -2961,27 +3006,15 @@ async function confirmPurge() {
         <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
       </template>
       <template v-else>
-      <label class="field" :title="t('chat.sessionModel')">
-        <span>{{ t('chat.modelLabel') }}</span>
-        <UiSelect
-          v-model="form.choice"
-          :disabled="!form.choice"
-          :options="[
-            { value: 'last', label: `${t('chat.lastUsed')}${form.lastModel ? ' · ' + form.lastModel.label : ''}` },
-            { value: 'random', label: t('chat.randomModel') },
-            ...pickerAuto,
-            ...selectableModels.map((m) => ({
-              value: 'm:' + m.id,
-              label: `${pickName(m)}${m.vision ? ' · Vision' : ''}${modelState(m) ? ' · ' + modelState(m) : ''}`,
-            })),
-          ]"
-        />
-      </label>
-      <!-- The step limit and compaction threshold, 1:2, under one "follow default" (ADR 0059). -->
+      <!-- 工具次数、对话时限、压缩阈值一行，1:1:2，一个「跟随默认」管三个（ADR 0059、0047，2026-12-12） -->
       <div class="row limits-row">
         <label class="field" :title="t('chat.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
           <span>{{ t('chat.maxSteps') }}</span>
           <input type="number" min="0" step="1" v-model.number="form.limits.steps" :disabled="!form.defaults" @input="form.limits.stepsFollow = false" />
+        </label>
+        <label class="field" :title="t('chat.timeoutHint')" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('chat.timeout') }}</span>
+          <input type="number" min="0" step="1" v-model.number="form.limits.timeout" :disabled="!form.defaults" @input="form.limits.timeoutFollow = false" />
         </label>
         <label class="field" :title="t('chat.thresholdHint')" style="flex: 2; min-width: 0; margin: 0">
           <span>{{ t('chat.threshold') }}</span>
@@ -2992,9 +3025,9 @@ async function confirmPurge() {
           </div>
         </label>
       </div>
-      <label class="row limits-follow" :title="t('chat.thresholdHint')">
-        <input type="checkbox" :checked="form.limits.stepsFollow && form.limits.pctFollow" :disabled="!form.defaults"
-               @change="followLimits(form.limits, $event.target.checked)" />{{ followLimitsLabel() }}
+      <label class="row limits-follow" :title="t('chat.timeoutHint')">
+        <input type="checkbox" :checked="form.limits.stepsFollow && form.limits.timeoutFollow && form.limits.pctFollow" :disabled="!form.defaults"
+               @change="followLimits(form.limits, $event.target.checked)" />{{ followLimitsLabel(true) }}
       </label>
       <p class="hint" style="margin: 0 0 6px" :title="t('chat.newSwitchHint')">
         {{ form.defaults ? t('chat.newSwitchHint') : t('chat.newDefaultsLoading') }}
@@ -3238,11 +3271,16 @@ async function confirmPurge() {
         <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
       </template>
       <template v-else>
-      <!-- The step limit and compaction threshold, 1:2, under one "follow default" (ADR 0059). -->
+      <!-- 工具次数、对话时限、压缩阈值一行，1:1:2，一个「跟随默认」管三个，和创建对话的
+           那一行相同（ADR 0059、0047）。对话时限原来是新建对话专属，现在这里也能改。 -->
       <div class="row limits-row">
         <label class="field" :title="t('chat.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
           <span>{{ t('chat.maxSteps') }}</span>
           <input type="number" min="0" step="1" v-model.number="tuneLimits.steps" @input="tuneLimits.stepsFollow = false" />
+        </label>
+        <label class="field" :title="t('chat.timeoutHint')" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('chat.timeout') }}</span>
+          <input type="number" min="0" step="1" v-model.number="tuneLimits.timeout" @input="tuneLimits.timeoutFollow = false" />
         </label>
         <label class="field" :title="t('chat.thresholdHint')" style="flex: 2; min-width: 0; margin: 0">
           <span>{{ t('chat.threshold') }}</span>
@@ -3253,9 +3291,9 @@ async function confirmPurge() {
           </div>
         </label>
       </div>
-      <label class="row limits-follow" :title="t('chat.thresholdHint')">
-        <input type="checkbox" :checked="tuneLimits.stepsFollow && tuneLimits.pctFollow"
-               @change="followLimits(tuneLimits, $event.target.checked)" />{{ followLimitsLabel() }}
+      <label class="row limits-follow" :title="t('chat.timeoutHint')">
+        <input type="checkbox" :checked="tuneLimits.stepsFollow && tuneLimits.timeoutFollow && tuneLimits.pctFollow"
+               @change="followLimits(tuneLimits, $event.target.checked)" />{{ followLimitsLabel(true) }}
       </label>
       <div class="tune-switch-grid">
         <label v-for="s in TUNE_SWITCHES" :key="s.key" class="row switch-row" :title="t(s.hint)">

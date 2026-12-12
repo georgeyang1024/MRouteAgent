@@ -232,7 +232,7 @@ function copyProject(row) {
   <p v-if="notice" class="ok-text">{{ notice }}</p>
 
   <!-- 详情：页内整页，列表隐藏；返回列表才回到表格 -->
-  <div v-if="detail" class="card">
+  <div v-if="detail" class="card agent-page">
     <div class="row">
       <button class="ghost" @click="resetDetail">← {{ t('agentSettings.back') }}</button>
       <span class="spacer"></span>
@@ -301,23 +301,29 @@ function copyProject(row) {
     </template>
 
     <template v-if="detail.config">
-      <p class="hint">{{ t('agentSettings.skillsTitle') }}</p>
-      <div v-for="s in detail.skill_files || []" :key="s.name" class="kv-row" :class="{ off: !s.ok }">
-        <span class="kv-key mono">{{ s.name }}</span>
-        <span class="kv-val">{{ s.source || t('agentSettings.unseen') }} · {{ s.chars }} {{ t('agentSettings.chars') }}
-          <span v-if="!s.ok" class="error-text">（{{ s.reason }}）</span></span>
+      <!-- 各区块统一用同一种带边框卡片分隔（和上面的配置卡、场景约束一致） -->
+      <div class="agent-limits">
+        <p class="hint">{{ t('agentSettings.skillsTitle') }}</p>
+        <div v-for="s in detail.skill_files || []" :key="s.name" class="kv-row" :class="{ off: !s.ok }">
+          <span class="kv-key mono">{{ s.name }}</span>
+          <span class="kv-val">{{ s.source || t('agentSettings.unseen') }} · {{ s.chars }} {{ t('agentSettings.chars') }}
+            <span v-if="!s.ok" class="error-text">（{{ s.reason }}）</span></span>
+        </div>
+        <p v-if="!(detail.skill_files || []).length" class="hint">{{ t('agentSettings.noSkills') }}</p>
       </div>
-      <p v-if="!(detail.skill_files || []).length" class="muted small">{{ t('agentSettings.noSkills') }}</p>
-      <p class="hint">{{ t('agentSettings.mcpTitle') }}</p>
-      <div v-for="m in detail.mcp || []" :key="m.name" class="kv-row" :class="{ off: !m.ok }">
-        <span class="kv-key mono">{{ m.name }}</span><span class="kv-val">{{ m.source || '—' }}
-          <span v-if="!m.ok" class="error-text">（{{ m.reason }}）</span></span>
+      <div class="agent-limits">
+        <p class="hint">{{ t('agentSettings.mcpTitle') }}</p>
+        <div v-for="m in detail.mcp || []" :key="m.name" class="kv-row" :class="{ off: !m.ok }">
+          <span class="kv-key mono">{{ m.name }}</span><span class="kv-val">{{ m.source || '—' }}
+            <span v-if="!m.ok" class="error-text">（{{ m.reason }}）</span></span>
+        </div>
+        <p v-if="!(detail.mcp || []).length" class="hint">{{ t('agentSettings.noMcp') }}</p>
       </div>
     </template>
   </div>
 
   <!-- 列表：系统 agent 与项目 agent 两页签 -->
-  <div v-else class="card">
+  <div v-else class="card agent-page">
     <div class="row">
       <div class="agent-tabs" style="margin: 0">
         <button :class="{ on: tab === 'system' }" @click="tab = 'system'">{{ t('agentSettings.systemTab') }}（{{ systemCount }}）</button>

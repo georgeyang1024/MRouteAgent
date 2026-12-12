@@ -350,7 +350,8 @@ class SessionUpdateIn(BaseModel):
     memory: bool | None = None  # the memory switch: memory tools plus their prompt section (ADR 0054)
     max_steps: int | None = None  # the tool-call (step) limit per turn; omitted keeps the current one, null follows the system default, 0 = no limit
     # The time limit per turn in seconds, the same way: omitted keeps it, null follows
-    # the chat setting chat_timeout_s, 0 = no limit. No dialog shows it yet (ADR 0047).
+    # the chat setting chat_timeout_s, 0 = no limit. The new-chat dialog sets it at
+    # creation and the conversation settings dialog can change it later (ADR 0047).
     timeout_s: float | None = None
     # The compaction threshold, a fraction of the context window in [0.2, 0.95],
     # the same way: omitted keeps it, null follows the chat setting

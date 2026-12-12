@@ -566,17 +566,20 @@ main.wide { max-width: none; padding: 0; }
   transition: grid-template-columns 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .sessions {
-  border-right: 1px solid var(--border); background: var(--panel); padding: 12px 12px 12px 24px;
+  border-right: 1px solid var(--border); background: var(--panel); padding: 12px;
   display: flex; flex-direction: column; overflow: hidden; min-width: 0;
   transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease, padding 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease;
 }
+/* 收起按钮吸附在会话列表右缘（left: 290px），抽屉收起后随列宽归到屏幕左缘。
+   z-index 必须低于 .modal-mask（20）：它只是贴边小页签，弹窗（如 diff 预览）打开时
+   要被遮罩盖住，不能悬浮在弹窗上面（2026-12-12） */
 .drawer-toggle {
-  position: absolute; z-index: 25; left: 0; top: 50%; transform: translateY(-50%);
+  position: absolute; z-index: 15; left: 290px; top: 50%; transform: translateY(-50%);
   width: 18px; height: 42px; padding: 0; display: flex; align-items: center; justify-content: center;
   border: 1px solid var(--border); border-left: none; border-radius: 0 6px 6px 0;
   background: var(--panel); color: var(--muted); cursor: pointer;
   box-shadow: 2px 0 8px rgba(0, 0, 0, 0.08);
-  transition: background 0.15s, color 0.15s;
+  transition: background 0.15s, color 0.15s, left 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .drawer-toggle svg { transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
 .drawer-toggle.open svg { transform: rotate(180deg); }
@@ -592,8 +595,9 @@ main.wide { max-width: none; padding: 0; }
 .changes-drawer.folded {
   transform: translateX(calc(100% + 28px)); opacity: 0; pointer-events: none;
 }
+/* 同 drawer-toggle：低于 .modal-mask（20），弹窗打开时不悬浮在遮罩上 */
 .changes-toggle {
-  position: fixed; z-index: 35; right: 0; top: 50%; transform: translateY(-50%);
+  position: fixed; z-index: 15; right: 0; top: 50%; transform: translateY(-50%);
   width: 18px; height: 42px; padding: 0; display: flex; align-items: center; justify-content: center;
   border: 1px solid var(--border); border-right: none; border-radius: 6px 0 0 6px;
   background: var(--panel); color: var(--muted); cursor: pointer;
@@ -668,6 +672,7 @@ main.wide { max-width: none; padding: 0; }
 .changes-foot { border-top: 1px solid var(--border); padding: 8px 14px; display: flex; gap: 8px; align-items: center; flex: none; }
 
 .chat.drawer-folded { grid-template-columns: 0 1fr; }
+.chat.drawer-folded .drawer-toggle { left: 0; }
 .chat.drawer-folded .sessions {
   padding-left: 0; padding-right: 0; border-right-color: transparent;
   transform: translateX(-100%); opacity: 0; pointer-events: none;
@@ -791,7 +796,8 @@ main.wide { max-width: none; padding: 0; }
 /* both-edges: when the list overflows, a classic scrollbar narrows only this
    scroller's content box and the centered turns drift off the composer's axis;
    reserving the gutter on both sides keeps the two center lines identical. */
-.session-model { width: auto; max-width: 280px; padding: 4px 8px; font-size: 12.5px; }
+/* session-model 类传不到 UiSelect 根节点（双根组件不吃 attrs 透传），改用 .model-pick 下的 ui-select-trigger 选中 */
+.model-pick .ui-select-trigger { padding: 4px 8px; font-size: 12.5px; }
 .turn { max-width: 900px; margin: 0 auto 22px; scroll-margin-top: 24px; }
 .turn:last-child { margin-bottom: 11px; } /* half of the padding above: the old bottom gap (38px) felt too tall */
 /* A zero-height sticky slot: the pinned card hangs from the top edge like a
@@ -902,6 +908,8 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .thinking-tag { flex: none; opacity: 0.8; }
 .thinking-line { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .turn-foot { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 12px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
+/* 对话列宽回到 900px（2026-12-12）：整列加宽会撑大对话内容，不改它们；
+   模型选框改为固定 480px，一行放得下，窄窗口仍由 flex-wrap 兑换行兑底 */
 .composer { display: flex; flex-direction: column; gap: 8px; max-width: 900px; width: 100%; margin: 0 auto; padding-top: 10px; border-top: 1px solid var(--border); }
 .composer textarea { font-family: inherit; font-size: 14px; resize: none; }
 .composer .waiting { display: flex; flex-direction: column; gap: 4px; max-height: 120px; overflow: auto; padding: 6px 10px; border: 1px dashed var(--border); border-radius: 6px; }
@@ -931,10 +939,17 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .skill-menu .plus-item.active { background: var(--code-bg); }
 /* One line of description per item; the whole text stays on the item's title. */
 .skill-menu .plus-text .hint { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.composer .ctx { min-width: 170px; max-width: 240px; text-align: left; }
-.model-pick { display: flex; align-items: center; gap: 8px; flex: 1 1 220px; min-width: 0; max-width: 380px; }
+/* 上下文块可收缩（文字省略号），把宽度让给模型选择：上下文+agent 胶囊加入后
+   整行容易挤爆，选框被压扁、缓存命中率被挤得跳行/叠上去（2026-12-12） */
+.composer .ctx { min-width: 0; max-width: 220px; flex: 0 1 auto; text-align: left; }
+.composer .ctx .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-pick { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 270px; }
 .model-pick .small { flex: none; }
-.composer .model-pick .session-model { flex: 1 1 auto; min-width: 0; }
+/* 模型选框自适应（2026-12-12 修复换行）：随剩余空间伸缩、可收缩到 120px，
+   上限 480px 防过宽；固定 480px 会撑爆整行，把缓存命中/发送按钮挤到下一行 */
+.composer .model-pick { flex: 1 1 auto; min-width: 0; }
+.composer .model-pick .ui-select-trigger { flex: 1 1 auto; width: auto; min-width: 120px; max-width: 480px; }
+.composer .agent-slot .agent-chip { max-width: 160px; }
 .cache-hit { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: help; }
 /* agent 胶囊（ADR 0116）：composer 行内可点的切换胶囊（agent-slot 内，弹层仿 plus-menu）。
    会话列表行、标题旁与轮次头里是同一颗的只读用例；agent 坏了（文件没了或定义有误）整颗转红。 */
@@ -973,7 +988,7 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .kv-key { flex: none; width: 190px; font-weight: 600; font-size: 12.5px; }
 .kv-val { flex: 1; min-width: 0; word-break: break-word; }
 .src { flex: none; font-size: 12px; }
-.src.agent { color: var(--info); font-weight: 600; }
+.src.agent { color: var(--text); font-weight: 600; }
 .src.sys { color: var(--muted); }
 .kv-row.off .kv-val, .kv-row.off .kv-key { text-decoration: line-through; color: var(--muted); }
 .agent-config-card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin: 4px 0 6px; }
@@ -985,12 +1000,15 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .agent-editor-mask { z-index: 22; }
 .agent-editor { max-width: 800px; max-height: 100%; overflow: auto; }
 .edit-tabs { display: flex; gap: 4px; margin: 0 0 10px; flex-wrap: wrap; align-items: center; }
-.edit-tabs button.on { background: var(--info-bg); color: var(--info); border-color: var(--info); }
+/* 页签的选中色与普通色（2026-12-12）：选中走主按钮色，未选中才是灰底正文色，与多 agent
+   设置页的 .agent-tabs 同一套（此前两者正好相反，未选中的页签是显眼的主按钮）。 */
+.edit-tabs button { background: var(--card); color: var(--text); border-color: var(--border); box-shadow: var(--shadow-xs); }
+.edit-tabs button.on { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
 .edit-section { margin: 10px 0 4px; font-weight: 600; font-size: 13px; }
 .yaml-box { width: 100%; min-height: 360px; }
 .ovr-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
 .ovr-row { display: grid; grid-template-columns: 72px minmax(0, 210px) minmax(0, 1fr); gap: 8px; align-items: center; padding: 3px 6px; border-radius: 6px; }
-.ovr-row.on { background: var(--info-bg); }
+.ovr-row.on { background: var(--code-bg); }
 .ovr-row.wide { align-items: start; }
 .ovr-row select, .ovr-row input:not([type="checkbox"]), .ovr-row textarea { width: 100%; min-width: 0; }
 .ovr-row :disabled { opacity: 0.55; }
@@ -1001,18 +1019,18 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .pick-field { display: flex; gap: 8px; align-items: flex-start; min-width: 0; }
 .pick-field > button { flex: none; }
 .pick-chips { flex: 1; min-width: 0; min-height: 32px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 4px 6px; border: 1px dashed var(--border); border-radius: 6px; background: var(--panel); }
-.pick-chip { padding: 0 8px; border-radius: 10px; font-size: 12px; line-height: 20px; background: var(--info-bg); color: var(--info); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.pick-chip { padding: 0 8px; border-radius: 10px; font-size: 12px; line-height: 20px; background: var(--secondary); color: var(--secondary-foreground); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 /* 详情（AgentCard 样式）：逐 key 一行，来源用标签；走系统配置的折进 <details> */
-.eff-table { margin: 6px 0; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; border-collapse: separate; border-spacing: 0; width: 100%; }
+.eff-table { margin: 6px 0; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; border-collapse: separate; border-spacing: 0; width: 100%; }
 .eff-table td { padding: 4px 8px; font-size: 12.5px; vertical-align: top; overflow-wrap: anywhere; }
 .eff-table td:first-child { white-space: nowrap; color: var(--muted); width: 1%; }
 .eff-table td:last-child { width: 1%; }
 .eff-table tr:last-child td { border-bottom: none; }
 .eff-table tr.off td:nth-child(2) { color: var(--muted); text-decoration: line-through; }
 .src-tag { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11px; line-height: 18px; white-space: nowrap; background: var(--idle-bg); color: var(--idle); }
-.src-tag.agent { background: var(--info-bg); color: var(--info); font-weight: 600; }
+.src-tag.agent { background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
 .src-tag.sys { background: var(--idle-bg); color: var(--idle); }
-.agent-fold { margin: 6px 0; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+.agent-fold { margin: 6px 0; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
 .agent-fold > summary { padding: 5px 8px; cursor: pointer; color: var(--muted); }
 .agent-fold[open] > summary { color: var(--text); }
 .agent-fold .eff-table { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; }
@@ -1044,6 +1062,7 @@ details.ev.model-switch > summary .when { color: var(--muted); }
   .chat { grid-template-columns: 1fr; height: auto; }
   .sessions { border-right: none; border-bottom: 1px solid var(--border); max-height: 260px; }
   .drawer-toggle { left: auto; right: 0; top: auto; bottom: 12px; transform: none; }
+  .chat.drawer-folded .drawer-toggle { left: auto; }
   .chat.drawer-folded { grid-template-columns: 1fr; }
   .chat.drawer-folded .sessions { max-height: 0; border-bottom: none; }
   .conversation { height: calc(100vh - 50px); }
@@ -1346,11 +1365,16 @@ button.thumb:hover { filter: brightness(0.94); }
 .gen-template { min-height: 180px; }
 
 /* 多 agent 设置页（ADR 0116，2026-12-11 重做）：列表把来源、遮蔽、委派与被谁用着摊开，
-   详情是页内整页（列表隐藏），位置页签与逐 key 表沿用 .eff-table / .src-tag。 */
+   详情是页内整页（列表隐藏），位置页签与逐 key 表沿用 .eff-table / .src-tag。本页文字按钮
+   （agent 名词、打开详情、复制、编辑弹窗里的增删）不用蓝色链接色，按黑白主题走正文色，
+   悬停下划线保留；AgentConfigCard 的 .src.agent 同步去蓝（2026-12-12）。 */
+.agent-page button.link, .agent-editor button.link { color: var(--text); }
 .agent-list td { vertical-align: top; }
 .agent-list tr.dim td { color: var(--muted); }
 .agent-tabs { display: flex; gap: 4px; margin: 12px 0 8px; flex-wrap: wrap; }
-.agent-tabs button.on { background: var(--info-bg); color: var(--info); border-color: var(--info); }
+/* 选中色与普通色（2026-12-12）：和 .edit-tabs 同一套，选中主按钮色，未选中灰底正文色。 */
+.agent-tabs button { background: var(--card); color: var(--text); border-color: var(--border); box-shadow: var(--shadow-xs); }
+.agent-tabs button.on { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
 .agent-detail-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0 4px; }
 .agent-detail-head h3 { margin: 0; }
 .agent-issues { margin: 8px 0 0; padding-left: 18px; }
