@@ -345,7 +345,7 @@ def page_script(token: str) -> str:
 PAGE_STYLE = (
     ":root { color-scheme: light dark; --bg: #f6f7f9; --fg: #1c2430; --muted: #5b6575; --code: #e7eaf0; }"
     "@media (prefers-color-scheme: dark) {"
-    " :root { --bg: #16191f; --fg: #e3e7ee; --muted: #9aa3b2; --code: #262b34; } }"
+    " :root { --bg: #141518; --fg: #d4d7dd; --muted: #8e95a2; --code: #23262c; } }"
     "body { font-family: system-ui, sans-serif; margin: 48px; line-height: 1.6;"
     " background: var(--bg); color: var(--fg); }"
     "code, pre { background: var(--code); border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere; }"

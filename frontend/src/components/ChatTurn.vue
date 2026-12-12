@@ -87,8 +87,8 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
         </template>
         <div v-else-if="ev.type === 'step_limit'" class="note warn">{{ t('detail.stepLimit', ev.data) }}</div>
         <div v-else-if="ev.type === 'over_limit'" class="note warn">{{ t(ev.data.kind === 'steps' ? 'detail.overLimitSteps' : 'detail.overLimitTime', ev.data) }}</div>
-        <div v-else-if="ev.type === 'skills_attached'" class="note" :title="ev.data.skills.map((x) => x.path).join('\n')">
-          <UiIcon name="puzzle" :size="13" /> {{ t('detail.skillsAttached', { names: ev.data.skills.map((x) => '/' + x.name).join(' ') }) }}
+        <div v-else-if="ev.type === 'skills_attached'" class="note note-icon" :title="ev.data.skills.map((x) => x.path).join('\n')">
+          <UiIcon name="puzzle" :size="13" /><span>{{ t('detail.skillsAttached', { names: ev.data.skills.map((x) => '/' + x.name).join(' ') }) }}</span>
         </div>
         <div v-else-if="ev.type === 'compaction'" class="note warn compaction">
           {{ t('detail.compaction', { model: ev.data.model, before: ev.data.before_tokens.toLocaleString(), after: ev.data.after_tokens.toLocaleString() }) }}

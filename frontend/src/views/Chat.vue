@@ -3461,7 +3461,7 @@ async function confirmPurge() {
           <dt>{{ t('chat.infoModels') }}</dt><dd class="wide clamp" :title="info.models.join(', ')">{{ info.models.length ? info.models.join(', ') : '—' }}</dd>
           <dt>{{ t('chat.infoTools') }}</dt><dd class="wide clamp mono small" :title="info.tools.join(', ')">{{ info.tools.join(', ') }}</dd>
         </dl>
-        <div class="row" style="margin: 12px 0 6px; flex-wrap: nowrap; align-items: baseline">
+        <div class="row" style="margin: 12px 0 6px; flex-wrap: nowrap">
           <h3 style="margin: 0; white-space: nowrap">{{ t('tasks.promptPreview') }}<span v-if="info.preview_tokens" class="muted small" style="font-weight: 400"> · {{ t('tasks.previewTokens', { n: info.preview_tokens.toLocaleString() }) }}</span></h3>
           <span class="hint ellipsis" style="margin: 0; flex: 1 1 0; min-width: 0" :title="t('chat.infoPromptHint')">{{ t('chat.infoPromptHint') }}</span>
           <button class="ghost" style="flex: none" @click="copyInfoPrompt">{{ infoCopied ? t('common.copied') : t('common.copy') }}</button>
