@@ -283,7 +283,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
       <line class="axis" :x1="PLOT.left" :x2="PLOT.w - PLOT.right" :y1="PLOT.top + inner.h" :y2="PLOT.top + inner.h" />
       <text v-for="(lb, i) in labels" :key="i" :x="lb.x" :y="PLOT.h - 6" class="xlab">{{ lb.text }}</text>
     </svg>
-    <p v-if="days.length" class="hint">
+    <p v-if="days.length" class="hint stats-legend">
       <span class="key"><i class="sw sw-in"></i><UiIcon name="arrow-down" :size="12" /> {{ t('stats.tokIn') }}</span>
       <span class="key"><i class="sw sw-out"></i><UiIcon name="arrow-up" :size="12" /> {{ t('stats.tokOut') }}</span>
       <span class="muted small">· {{ t('stats.days', { n: days.length }) }}</span>
@@ -426,7 +426,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 .stats-filters button { flex: none; }
 
 .stats-totals { gap: 18px; }
-.total { display: flex; align-items: baseline; gap: 6px; }
+.total { display: inline-flex; align-items: center; gap: 6px; line-height: 1.4; }
 .total span { color: var(--muted); font-size: 12.5px; }
 .total b { font-variant-numeric: tabular-nums; }
 
@@ -441,7 +441,8 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 .cost { fill: var(--warn); }
 .chart rect:hover { opacity: 0.75; }
 
-.hint .key { display: inline-flex; align-items: center; gap: 5px; margin-right: 14px; }
+.stats-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.hint .key { display: inline-flex; align-items: center; gap: 5px; }
 .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
 .sw-in { background: var(--info); }
 .sw-out { background: var(--ok); }
@@ -452,7 +453,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 .mb-bar { display: flex; height: 14px; border-radius: 3px; background: var(--code-bg); overflow: hidden; }
 .mb-in { background: var(--info); }
 .mb-out { background: var(--ok); }
-.mb-num { font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mb-num { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .date-table-row.weekend td { background: var(--code-bg); }
 .date-table-row.today td:first-child { border-left: 3px solid var(--accent); padding-left: 7px; }
