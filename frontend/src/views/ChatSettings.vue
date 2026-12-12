@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { api, getGenerationConfigs } from '../api'
 import { t } from '../i18n'
+import UiSelect from '../components/UiSelect.vue'
 
 const form = ref(null)
 const modePrompt = ref('') // the chat mode section
@@ -74,15 +75,18 @@ async function save() {
     <h2>{{ t('settings.chatSettings') }}</h2>
     <label class="field" style="max-width: 480px">
       <span>{{ t('settings.defaultChatChoice') }}</span>
-      <select v-model="form.default_chat_choice">
-        <option value="last">{{ t('chat.lastUsed') }}</option>
-        <option value="random">{{ t('chat.randomModel') }}</option>
-        <option value="low">{{ t('settings.autoSortLowFirst') }}</option>
-        <option value="high">{{ t('settings.autoSortHighFirst') }}</option>
-        <option value="usage">{{ t('settings.autoSortUsage') }}</option>
-        <option value="delivery">{{ t('settings.autoSortDelivery') }}</option>
-        <option value="speed">{{ t('settings.autoSortSpeed') }}</option>
-      </select>
+      <UiSelect
+        v-model="form.default_chat_choice"
+        :options="[
+          { value: 'last', label: t('chat.lastUsed') },
+          { value: 'random', label: t('chat.randomModel') },
+          { value: 'low', label: t('settings.autoSortLowFirst') },
+          { value: 'high', label: t('settings.autoSortHighFirst') },
+          { value: 'usage', label: t('settings.autoSortUsage') },
+          { value: 'delivery', label: t('settings.autoSortDelivery') },
+          { value: 'speed', label: t('settings.autoSortSpeed') },
+        ]"
+      />
       <p class="hint">{{ t('settings.defaultChatChoiceHint') }}</p>
     </label>
     <label class="field" style="max-width: 480px">

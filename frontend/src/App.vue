@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { lang, setLang, t } from './i18n'
 import { api, auth, assistantOn, integrationsOn, login, logout, restoreLogin } from './api'
-import { THEME_ICON, cycleTheme, theme } from './theme'
+import { THEME_MODES, setTheme, theme } from './theme'
+import brandIcon from './assets/mrouteagent.png'
 import Chat from './views/Chat.vue'
 import TaskList from './views/TaskList.vue'
 import Stats from './views/Stats.vue'
@@ -15,6 +16,9 @@ import Integrations from './views/Integrations.vue'
 import Assistants from './views/Assistants.vue'
 import ImageLightbox from './components/ImageLightbox.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import UiIcon from './components/UiIcon.vue'
+
+const THEME_ICONS = { auto: 'monitor', light: 'sun', dark: 'moon' }
 
 // The integration page is a tab only while integrations are switched on
 // (ADR 0057), the assistant page the same way (ADR 0073). The settings
@@ -74,14 +78,22 @@ const route = computed(() => {
 <template>
   <div v-if="auth !== 'in'" class="login">
     <form v-if="auth === 'out'" class="card login-card" @submit.prevent="submitLogin">
-      <div class="brand">MRouteAgent</div>
+      <div class="brand">
+        <img class="brand-logo" :src="brandIcon" alt="" />
+        <span>MRouteAgent</span>
+      </div>
       <p class="hint">{{ t('login.prompt') }}</p>
       <input v-model="tokenInput" type="password" class="mono" placeholder="nat_…" autocomplete="current-password" autofocus />
       <p v-if="loginError" class="login-error">{{ loginError }}</p>
       <div class="login-actions">
         <span class="row">
           <button type="button" class="ghost" @click="setLang(lang === 'zh' ? 'en' : 'zh')">{{ lang === 'zh' ? 'English' : '中文' }}</button>
-          <button type="button" class="ghost theme" :title="t('theme.' + theme)" :aria-label="t('theme.' + theme)" @click="cycleTheme">{{ THEME_ICON[theme] }}</button>
+          <span class="theme-switch" role="group" :aria-label="t('theme.' + theme)">
+            <button v-for="m in THEME_MODES" :key="m" type="button" class="theme-opt" :class="{ on: theme === m }"
+                    :title="t('theme.' + m)" :aria-label="t('theme.' + m)" :aria-pressed="theme === m" @click="setTheme(m)">
+              <UiIcon :name="THEME_ICONS[m]" :size="14" />
+            </button>
+          </span>
         </span>
         <button type="submit" :disabled="!tokenInput.trim() || loggingIn">{{ t('login.enter') }}</button>
       </div>
@@ -89,12 +101,20 @@ const route = computed(() => {
   </div>
   <template v-else>
     <header class="topbar">
-      <div class="brand">MRouteAgent</div>
+      <div class="brand">
+        <img class="brand-logo" :src="brandIcon" alt="" />
+        <span>MRouteAgent</span>
+      </div>
       <nav>
         <a v-for="tab in tabs" :key="tab" :href="'#/' + tab" :class="{ active: route.tab === tab }">{{ t('nav.' + tab) }}</a>
       </nav>
       <span class="row topbar-actions">
-        <button class="ghost theme" :title="t('theme.' + theme)" :aria-label="t('theme.' + theme)" @click="cycleTheme">{{ THEME_ICON[theme] }}</button>
+        <span class="theme-switch" role="group" :aria-label="t('theme.' + theme)">
+          <button v-for="m in THEME_MODES" :key="m" type="button" class="theme-opt" :class="{ on: theme === m }"
+                  :title="t('theme.' + m)" :aria-label="t('theme.' + m)" :aria-pressed="theme === m" @click="setTheme(m)">
+            <UiIcon :name="THEME_ICONS[m]" :size="14" />
+          </button>
+        </span>
         <button class="ghost lang" @click="setLang(lang === 'zh' ? 'en' : 'zh')">{{ lang === 'zh' ? 'English' : '中文' }}</button>
         <button class="ghost logout" @click="logout">{{ t('login.logout') }}</button>
       </span>

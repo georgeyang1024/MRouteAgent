@@ -8,6 +8,7 @@ import { onReplyMenu } from '../copyMenu'
 import MarkdownView from './MarkdownView.vue'
 import RunClock from './RunClock.vue'
 import StatusBadge from './StatusBadge.vue'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps({
   live: Object, // task id -> { content, reasoning }: the chat's reactive store of streamed text
@@ -33,7 +34,7 @@ const thinking = computed(() => {
 
 <template>
   <div v-if="running && thinking" class="thinking" :title="cur.reasoning">
-    <span class="thinking-tag">🧠 {{ t('detail.thinkingNow') }}</span>
+    <span class="thinking-tag"><UiIcon name="brain" :size="13" /> {{ t('detail.thinkingNow') }}</span>
     <span class="thinking-line">{{ thinking }}</span>
   </div>
   <div v-if="cur?.content?.trim()" class="bubble assistant" @contextmenu="onReplyMenu($event, () => cur?.content || '')"><MarkdownView :text="cur.content" /><span class="cursor">▍</span></div>

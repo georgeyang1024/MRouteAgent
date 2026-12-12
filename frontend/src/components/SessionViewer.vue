@@ -12,6 +12,7 @@ import { buildRows, findCall } from '../turnRows'
 import { createBriefViewer, keepScroll } from '../turnBriefs'
 import DiffModal from './DiffModal.vue'
 import TurnBrief from './TurnBrief.vue'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps({ sessionId: { type: String, required: true }, variant: { type: String, default: 'bubbles' } })
 const emit = defineEmits(['loaded', 'context'])
@@ -165,8 +166,8 @@ defineExpose({ streamDown })
 <template>
   <div ref="scroller" class="messages viewer" @scroll="onScroll">
     <p v-if="view.error" class="error-text">{{ view.error }}</p>
-    <p v-if="streamDown" class="conn-down">⚠ {{ t('common.reconnecting') }}</p>
-    <div v-if="!view.loaded" class="history-loading muted">⏳ {{ t('common.loading') }}</div>
+    <p v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</p>
+    <div v-if="!view.loaded" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
     <template v-else-if="!view.error">
       <button v-if="view.remaining > 0" type="button" class="older-line" :disabled="view.loadingOlder" @click="loadOlder">
         <template v-if="view.loadingOlder">{{ t('viewer.olderLoading') }}</template>

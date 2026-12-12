@@ -6,6 +6,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
 import { fmtTime } from '../util'
+import UiSelect from '../components/UiSelect.vue'
 import { askConfirm } from '../confirm'
 import Pager from '../components/Pager.vue'
 import SessionViewer from '../components/SessionViewer.vue'
@@ -275,10 +276,12 @@ onUnmounted(() => {
     <p class="hint" style="margin: 0 0 12px">{{ t('memory.entriesIntro') }}</p>
     <div class="row" style="margin-bottom: 12px">
       <input v-model="eq" :placeholder="t('memory.search')" style="max-width: 360px" />
-      <select v-model="efolder" style="max-width: 220px" :title="t('memory.folderName')">
-        <option value="">{{ t('memory.allFolders') }}</option>
-        <option v-for="p in entries.folder_names" :key="p" :value="p">{{ p }}</option>
-      </select>
+      <UiSelect
+        v-model="efolder"
+        style="max-width: 220px"
+        :title="t('memory.folderName')"
+        :options="[{ value: '', label: t('memory.allFolders') }, ...entries.folder_names.map((p) => ({ value: p, label: p }))]"
+      />
       <span class="spacer"></span>
       <button v-if="picked.length" class="danger" @click="deleteEntries([...picked])">{{ t('memory.deleteSelected', { n: picked.length }) }}</button>
       <button @click="newEntry">＋ {{ t('memory.newEntry') }}</button>

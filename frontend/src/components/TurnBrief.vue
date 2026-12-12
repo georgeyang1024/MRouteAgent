@@ -13,6 +13,7 @@ import ChatTurn from './ChatTurn.vue'
 import ImageThumb from './ImageThumb.vue'
 import MarkdownView from './MarkdownView.vue'
 import StatusBadge from './StatusBadge.vue'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps({
   brief: { type: Object, required: true }, // 轮次概要：GET /sessions/{id}/turns 返回的一项
@@ -66,12 +67,12 @@ function onRowClick(e) {
         <StatusBadge :status="brief.status" />
         <span v-if="line.queuePosition" class="stat">{{ t('viewer.queuedAt', { n: line.queuePosition }) }}</span>
         <span v-if="failed && line.error" class="brief-error" :title="line.errorFull">{{ line.error }}</span>
-        <span v-if="brief.status !== 'queued'" class="stat" :title="fmtStamp(brief.created_at)">🕐 {{ shortTime(brief.created_at) }}</span>
+        <span v-if="brief.status !== 'queued'" class="stat" :title="fmtStamp(brief.created_at)"><UiIcon name="clock" :size="13" /> {{ shortTime(brief.created_at) }}</span>
         <template v-if="brief.status !== 'queued' && brief.status !== 'cancelled'">
-          <span v-if="line.duration != null" class="stat">⏱ {{ fmtDuration(line.duration) }}</span>
-          <span v-if="line.models" class="stat models-stat" :title="line.models"><span>🤖</span><span class="models-path mono"><span class="models-head">{{ line.modelsHead }}</span><span v-if="line.modelsTail" class="models-tail">{{ line.modelsTail }}</span></span><span v-if="line.switches">（{{ t('viewer.switches', { n: line.switches }) }}）</span></span>
-          <span v-if="line.compactions" class="stat">🧮 {{ t('viewer.compactions', { n: line.compactions }) }}</span>
-          <span class="stat">🔧 {{ t('viewer.tools', { n: line.tools }) }}</span>
+          <span v-if="line.duration != null" class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(line.duration) }}</span>
+          <span v-if="line.models" class="stat models-stat" :title="line.models"><UiIcon name="bot" :size="13" /><span class="models-path mono"><span class="models-head">{{ line.modelsHead }}</span><span v-if="line.modelsTail" class="models-tail">{{ line.modelsTail }}</span></span><span v-if="line.switches">（{{ t('viewer.switches', { n: line.switches }) }}）</span></span>
+          <span v-if="line.compactions" class="stat"><UiIcon name="layers" :size="13" /> {{ t('viewer.compactions', { n: line.compactions }) }}</span>
+          <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('viewer.tools', { n: line.tools }) }}</span>
         </template>
         <button v-if="canToggle" type="button" class="link" @click="emit('toggle')">{{ t('viewer.expand') }}</button>
       </div>
@@ -87,19 +88,19 @@ function onRowClick(e) {
         <div v-if="brief.result" class="bubble assistant"><MarkdownView :text="brief.result" /></div>
       </template>
       <div class="brief-line" :class="{ bad: failed }">
-        <span v-if="line.kind === 'compact'" class="stat">🧮 {{ t('viewer.compaction') }}</span>
+        <span v-if="line.kind === 'compact'" class="stat"><UiIcon name="layers" :size="13" /> {{ t('viewer.compaction') }}</span>
         <StatusBadge :status="brief.status" />
         <span v-if="line.queuePosition" class="stat">{{ t('viewer.queuedAt', { n: line.queuePosition }) }}</span>
         <span v-if="failed && line.error" class="brief-error" :title="line.errorFull">{{ line.error }}</span>
-        <span v-if="brief.status !== 'queued'" class="stat" :title="fmtStamp(brief.created_at)">🕐 {{ shortTime(brief.created_at) }}</span>
+        <span v-if="brief.status !== 'queued'" class="stat" :title="fmtStamp(brief.created_at)"><UiIcon name="clock" :size="13" /> {{ shortTime(brief.created_at) }}</span>
         <template v-if="line.kind === 'compact'">
           <span v-if="line.tokens" class="stat">{{ t('viewer.tokens', { before: (line.tokens.before || 0).toLocaleString(), after: (line.tokens.after || 0).toLocaleString() }) }}</span>
         </template>
         <template v-else-if="brief.status !== 'queued' && brief.status !== 'cancelled'">
-          <span v-if="line.duration != null" class="stat">⏱ {{ fmtDuration(line.duration) }}</span>
-          <span v-if="line.models" class="stat models-stat" :title="line.models"><span>🤖</span><span class="models-path mono"><span class="models-head">{{ line.modelsHead }}</span><span v-if="line.modelsTail" class="models-tail">{{ line.modelsTail }}</span></span><span v-if="line.switches">（{{ t('viewer.switches', { n: line.switches }) }}）</span></span>
-          <span v-if="line.compactions" class="stat">🧮 {{ t('viewer.compactions', { n: line.compactions }) }}</span>
-          <span class="stat">🔧 {{ t('viewer.tools', { n: line.tools }) }}</span>
+          <span v-if="line.duration != null" class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(line.duration) }}</span>
+          <span v-if="line.models" class="stat models-stat" :title="line.models"><UiIcon name="bot" :size="13" /><span class="models-path mono"><span class="models-head">{{ line.modelsHead }}</span><span v-if="line.modelsTail" class="models-tail">{{ line.modelsTail }}</span></span><span v-if="line.switches">（{{ t('viewer.switches', { n: line.switches }) }}）</span></span>
+          <span v-if="line.compactions" class="stat"><UiIcon name="layers" :size="13" /> {{ t('viewer.compactions', { n: line.compactions }) }}</span>
+          <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('viewer.tools', { n: line.tools }) }}</span>
         </template>
         <button v-if="canToggle" type="button" class="link" @click="emit('toggle')">{{ t('viewer.expand') }}</button>
       </div>

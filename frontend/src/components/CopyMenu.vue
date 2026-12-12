@@ -5,6 +5,7 @@ import { computed, onMounted, onUnmounted } from 'vue'
 import { t } from '../i18n'
 import { copyText } from '../clipboard'
 import { copyMenu, shownText } from '../copyMenu'
+import UiIcon from './UiIcon.vue'
 
 let tipTimer = 0
 
@@ -50,11 +51,11 @@ const style = computed(() => ({
 <template>
   <div v-if="copyMenu.open" class="ctx-panel copy-menu" :style="style" role="menu">
     <button type="button" role="menuitem" class="ctx-item" @click="copy('text')">
-      <span class="plus-icon">📄</span>
+      <span class="plus-icon"><UiIcon name="file-text" :size="14" /></span>
       <span>{{ t('chat.copyText') }}</span>
     </button>
     <button type="button" role="menuitem" class="ctx-item" @click="copy('md')">
-      <span class="plus-icon">📋</span>
+      <span class="plus-icon"><UiIcon name="copy" :size="14" /></span>
       <span>{{ t('chat.copyMd') }}</span>
     </button>
   </div>

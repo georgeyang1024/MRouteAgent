@@ -17,6 +17,9 @@ import ImageThumb from '../components/ImageThumb.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import ChangesDrawer from '../components/ChangesDrawer.vue'
+import UiIcon from '../components/UiIcon.vue'
+import UiDatePicker from '../components/UiDatePicker.vue'
+import UiSelect from '../components/UiSelect.vue'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
 import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
@@ -519,7 +522,7 @@ function effortShort(m) {
 }
 
 async function setModel(e) {
-  const value = e.target.value
+  const value = typeof e === 'string' ? e : e.target.value
   const old = { model_id: session.value.model_id, auto_order: session.value.auto_order }
   const body = choiceBody(value)
   // Local state mirrors what the service stores: a pin clears the order.
@@ -865,7 +868,7 @@ async function cancelActivity(row) {
   loadActivity() // the event says the same; this covers a stream that is reconnecting
 }
 
-const ACT_ICONS = { schedule: '⏰', shell: '🖥', task: '🤖' }
+const ACT_ICONS = { schedule: 'alarm', shell: 'terminal', task: 'bot' }
 function actStatusText(row) {
   if (row.type === 'schedule') {
     return { active: t('chat.actWaiting'), disabled: t('chat.actDisabled'), fired: t('chat.actFired') }[row.status] || t('status.cancelled')
@@ -2460,9 +2463,9 @@ async function confirmPurge() {
               <div class="title">{{ s.title || t('chat.untitled') }}</div>
               <div class="meta">
                 <span v-if="s.marker" class="sess-marker">{{ s.marker }}</span>
-                <span class="tok-pct">💬 {{ t('chat.turnsCount', { n: s.turns }) }}</span>
+                <span class="tok-pct"><UiIcon name="message" :size="12" /> {{ t('chat.turnsCount', { n: s.turns }) }}</span>
                 <span v-if="s.context_window" class="tok-pct" :class="{ hot: s.context_tokens / s.context_window >= (s.compaction_threshold ?? 0.85) }">
-                  🧮 {{ (s.context_tokens / s.context_window * 100).toFixed(1) }}%
+                  <UiIcon name="layers" :size="12" /> {{ (s.context_tokens / s.context_window * 100).toFixed(1) }}%
                 </span>
                 <StatusBadge v-if="s.status && s.status !== 'succeeded'" :status="s.status" />
                 <span class="spacer"></span>
@@ -2473,11 +2476,11 @@ async function confirmPurge() {
         </div>
       </div>
       <button type="button" class="ghost trash-btn" :title="t('chat.trashHint')" @click="openTrash">
-        🗑 {{ t('chat.trash') }}
+        <UiIcon name="trash" :size="14" /> {{ t('chat.trash') }}
       </button>
     </aside>
-    <button type="button" class="drawer-toggle" :title="drawerFolded ? t('chat.drawerOpen') : t('chat.drawerClose')" @click="toggleDrawer">
-      {{ drawerFolded ? '⟩' : '⟨' }}
+    <button type="button" class="drawer-toggle" :class="{ open: !drawerFolded }" :title="drawerFolded ? t('chat.drawerOpen') : t('chat.drawerClose')" @click="toggleDrawer">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
     </button>
 
     <section class="conversation">
@@ -2491,7 +2494,7 @@ async function confirmPurge() {
           <div style="min-width: 0; flex: 1">
             <div class="row" style="flex-wrap: nowrap">
               <strong class="ellipsis">{{ session.title || t('chat.untitled') }}</strong>
-              <span v-if="streamDown" class="conn-down">⚠ {{ t('common.reconnecting') }}</span>
+              <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
             </div>
             <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
           </div>
@@ -2505,7 +2508,7 @@ async function confirmPurge() {
           <div class="pin-slot">
             <transition name="dock">
               <button v-if="pinned" type="button" class="pin-bar" :title="t('chat.jumpToMessage')" @click="jumpToPinned">
-                <span class="pin-arrow">⬆</span>
+                <span class="pin-arrow"><UiIcon name="arrow-up-sm" :size="14" /></span>
                 <transition :name="'roll-' + rollDir" mode="out-in">
                   <span class="pin-text" ref="pinTextEl" :key="pinned.id">{{ pinned.text }}</span>
                 </transition>
@@ -2513,7 +2516,7 @@ async function confirmPurge() {
               </button>
             </transition>
           </div>
-          <div v-if="loadingHistory" class="history-loading muted">⏳ {{ t('common.loading') }}</div>
+          <div v-if="loadingHistory" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
           <p v-if="!loadingHistory && !turns.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
           <template v-if="!loadingHistory">
           <ChatTurn v-for="turn in turns" :key="turn.task.id" :turn="turn" :live="live" @diff="openDiff" />
@@ -2550,7 +2553,7 @@ async function confirmPurge() {
           <!-- File references (spec 0103): parsed from the [文件 path] tokens in the draft text -->
           <div v-if="fileRefs.length" class="ref-strip">
             <span v-for="(r, i) in fileRefs" :key="'ref' + i" class="ref-chip" :title="r.path">
-              <span class="ref-ico">📄</span>
+              <span class="ref-ico"><UiIcon name="file-text" :size="13" /></span>
               <span class="ref-name">{{ refLabel(r.path) }}</span>
               <button type="button" class="ref-x" :title="t('chat.imageRemove')" @click="removeRefChip(i)">×</button>
             </span>
@@ -2566,7 +2569,7 @@ async function confirmPurge() {
               <p v-else class="muted small" style="margin: 6px">{{ skillsReady ? (skills.length ? t('chat.skillCompleteEmpty') : t('chat.noSkills')) : t('chat.skillCompleteLoading') }}</p>
             </div>
             <div v-if="voice.phase" class="voice-box" :class="voice.phase" role="status" aria-live="polite">
-              <span class="voice-mic">🎤</span>
+              <span class="voice-mic"><UiIcon name="mic" :size="15" /></span>
               <span v-if="voice.phase === 'blocked'" class="voice-msg">{{ voice.message }}</span>
               <template v-else>
                 <span class="voice-state">{{ voice.phase === 'starting' ? t('chat.voiceStarting') : voice.phase === 'recording' ? t('chat.voiceRecording') : t('chat.voiceRecognizing') }}</span>
@@ -2584,25 +2587,25 @@ async function confirmPurge() {
                       aria-haspopup="menu" :aria-expanded="!!menu" @click="toggleMenu">＋</button>
               <div v-if="menu === 'main'" class="plus-menu" role="menu">
                 <button type="button" role="menuitem" class="plus-item" :disabled="micBlocked === 'unsupported'" :title="micBlocked ? t('chat.voice_' + micBlocked) : ''" @click="showVoiceHelp">
-                  <span class="plus-icon">🎤</span>
+                  <span class="plus-icon"><UiIcon name="mic" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.menuVoice') }}</strong><span class="hint">{{ micBlocked === 'insecure' ? t('chat.voiceGuideHint') : micBlocked ? t('chat.voice_' + micBlocked) : t('chat.menuVoiceHint') }}</span></span>
                 </button>
                 <button type="button" role="menuitem" class="plus-item" @click="menu = 'skills'">
-                  <span class="plus-icon">🧩</span>
+                  <span class="plus-icon"><UiIcon name="puzzle" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.menuSkills') }}</strong><span class="hint">{{ t('chat.menuSkillsHint') }}</span></span>
                   <span class="small muted">{{ skills.length }} ▸</span>
                 </button>
                 <button type="button" role="menuitem" class="plus-item" @click="openSchedulesPane">
-                  <span class="plus-icon">⏰</span>
+                  <span class="plus-icon"><UiIcon name="alarm" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.scheduleAdd') }}</strong><span class="hint">{{ t('chat.menuSchedulesHint') }}</span></span>
                   <span class="small muted">▸</span>
                 </button>
                 <button type="button" role="menuitem" class="plus-item" @click="pickImages">
-                  <span class="plus-icon">🖼</span>
+                  <span class="plus-icon"><UiIcon name="image" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.menuImage') }}</strong><span class="hint">{{ t('chat.menuImageHint', { n: MAX_IMAGES }) }}</span></span>
                 </button>
                 <button type="button" role="menuitem" class="plus-item" :disabled="!turns.length" @click="compactNow">
-                  <span class="plus-icon">🗜</span>
+                  <span class="plus-icon"><UiIcon name="compress" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.menuCompact') }}</strong><span class="hint">{{ t('chat.compactHint') }}</span></span>
                 </button>
               </div>
@@ -2633,11 +2636,14 @@ async function confirmPurge() {
                   </label>
                   <label class="field">
                     <span>{{ t('chat.scheduleKind') }}</span>
-                    <select v-model="schedForm.kind">
-                      <option value="cron">{{ t('chat.scheduleKindCron') }}</option>
-                      <option value="once">{{ t('chat.scheduleKindOnce') }}</option>
-                      <option value="interval">{{ t('chat.scheduleKindInterval') }}</option>
-                    </select>
+                    <UiSelect
+                      v-model="schedForm.kind"
+                      :options="[
+                        { value: 'cron', label: t('chat.scheduleKindCron') },
+                        { value: 'once', label: t('chat.scheduleKindOnce') },
+                        { value: 'interval', label: t('chat.scheduleKindInterval') },
+                      ]"
+                    />
                   </label>
                   <label v-if="schedForm.kind === 'cron'" class="field">
                     <span>{{ t('chat.scheduleCron') }}</span>
@@ -2645,7 +2651,7 @@ async function confirmPurge() {
                   </label>
                   <label v-if="schedForm.kind === 'once'" class="field">
                     <span>{{ t('chat.scheduleAt') }}</span>
-                    <input type="datetime-local" v-model="schedForm.at" />
+                    <UiDatePicker v-model="schedForm.at" mode="datetime" />
                   </label>
                   <label v-if="schedForm.kind === 'interval'" class="field">
                     <span>{{ t('chat.scheduleIntervalS') }}</span>
@@ -2664,16 +2670,18 @@ async function confirmPurge() {
             </div>
             <label class="model-pick" :title="t('chat.sessionModel')">
               <span class="small muted">{{ t('chat.modelLabel') }}</span>
-              <select
+              <UiSelect
                 class="session-model"
-                :value="sessionChoice(session)"
+                :model-value="sessionChoice(session)"
+                :options="[
+                  ...pickerAuto,
+                  ...selectableModels.map((m) => ({
+                    value: 'm:' + m.id,
+                    label: `${pickName(m)}${m.vision ? ' · Vision' : ''}${modelState(m) ? ' · ' + modelState(m) : ''}`,
+                  })),
+                ]"
                 @change="setModel"
-              >
-                <option v-for="o in pickerAuto" :key="o.value" :value="o.value">{{ o.label }}</option>
-                <option v-for="m in selectableModels" :key="m.id" :value="'m:' + m.id">
-                  {{ pickName(m) }}{{ m.vision ? ' · 🖼' : '' }}{{ modelState(m) ? ' · ' + modelState(m) : '' }}
-                </option>
-              </select>
+              />
             </label>
             <span class="cache-hit small muted" :title="cacheHit ? t('chat.cacheHitHint', { cached: cacheHit.cached.toLocaleString(), prompt: cacheHit.prompt.toLocaleString() }) : t('chat.cacheHitNoData')">
               {{ t('chat.cacheHitLabel') }} {{ cacheHit ? cacheHit.rate.toFixed(1) + '%' : '—' }}
@@ -2711,14 +2719,19 @@ async function confirmPurge() {
       </label>
       <label class="field" :title="t('chat.sessionModel')">
         <span>{{ t('chat.modelLabel') }}</span>
-        <select v-model="form.choice" :disabled="!form.choice">
-          <option value="last">{{ t('chat.lastUsed') }}{{ form.lastModel ? ' · ' + form.lastModel.label : '' }}</option>
-          <option value="random">{{ t('chat.randomModel') }}</option>
-          <option v-for="o in pickerAuto" :key="o.value" :value="o.value">{{ o.label }}</option>
-          <option v-for="m in selectableModels" :key="m.id" :value="'m:' + m.id">
-            {{ pickName(m) }}{{ m.vision ? ' · 🖼' : '' }}{{ modelState(m) ? ' · ' + modelState(m) : '' }}
-          </option>
-        </select>
+        <UiSelect
+          v-model="form.choice"
+          :disabled="!form.choice"
+          :options="[
+            { value: 'last', label: `${t('chat.lastUsed')}${form.lastModel ? ' · ' + form.lastModel.label : ''}` },
+            { value: 'random', label: t('chat.randomModel') },
+            ...pickerAuto,
+            ...selectableModels.map((m) => ({
+              value: 'm:' + m.id,
+              label: `${pickName(m)}${m.vision ? ' · Vision' : ''}${modelState(m) ? ' · ' + modelState(m) : ''}`,
+            })),
+          ]"
+        />
       </label>
       <!-- The step limit and compaction threshold, 1:2, under one "follow default" (ADR 0059). -->
       <div class="row limits-row">
@@ -2753,7 +2766,7 @@ async function confirmPurge() {
         </label>
       </div>
       <div v-if="form.switches.vision" class="vision-notes">
-        <p v-if="!hasVisionModel" class="warn-line">⚠ {{ t('chat.visionNoModel') }}</p>
+        <p v-if="!hasVisionModel" class="warn-line"><UiIcon name="alert" :size="14" /> {{ t('chat.visionNoModel') }}</p>
         <p v-if="ocr" class="hint">{{ ocr.available ? t('chat.ocrOn') : t('chat.ocrOff') }}<code v-if="!ocr.available" class="mono">{{ ocr.install }}</code></p>
       </div>
       <p v-if="formError" class="error-text">{{ formError }}</p>
@@ -2791,11 +2804,11 @@ async function confirmPurge() {
   <div v-if="ctx" class="ctx-panel" :style="ctxStyle" role="menu">
     <template v-if="ctx.mode === 'menu'">
       <button type="button" role="menuitem" class="ctx-item" @click="openSettingsOf(ctx.sid)">
-        <span class="plus-icon">⚙️</span>
+        <span class="plus-icon"><UiIcon name="settings" :size="14" /></span>
         <span>{{ t('chat.tuning') }}</span>
       </button>
       <button type="button" role="menuitem" class="ctx-item" @click="openMarkerPicker(ctx.sid)">
-        <span class="plus-icon">🏷️</span>
+        <span class="plus-icon"><UiIcon name="tag" :size="14" /></span>
         <span>{{ t('chat.menuMark') }}</span>
         <!-- no current value here, the row already shows it; the submenus mark it (ADR 0056) -->
         <span class="small muted">▸</span>
@@ -2806,7 +2819,7 @@ async function confirmPurge() {
         <span class="small muted">▸</span>
       </button>
       <button type="button" role="menuitem" class="ctx-item bad" @click="removeById(ctx.sid)">
-        <span class="plus-icon">🗑</span>
+        <span class="plus-icon"><UiIcon name="trash" :size="14" /></span>
         <span>{{ t('common.delete') }}</span>
       </button>
     </template>
@@ -2846,7 +2859,7 @@ async function confirmPurge() {
   <div v-if="trashOpen" class="modal-mask fit" @click.self="trashOpen = false">
     <div class="modal trash-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
-        <h2 style="margin: 0">🗑 {{ t('chat.trashTitle') }}</h2>
+        <h2 style="margin: 0; display: inline-flex; align-items: center; gap: 6px"><UiIcon name="trash" :size="16" /> {{ t('chat.trashTitle') }}</h2>
         <span class="spacer"></span>
         <button class="ghost" @click="trashOpen = false">{{ t('common.close') }}</button>
       </div>
@@ -2878,7 +2891,7 @@ async function confirmPurge() {
 
   <div v-if="purgeTarget" class="modal-mask fit" @click.self="purgeTarget = null">
     <div class="modal purge-modal">
-      <h2 style="margin: 0 0 10px; color: var(--err)">⚠ {{ t('chat.trashPurgeTitle') }}</h2>
+      <h2 class="confirm-title danger" style="margin: 0 0 10px"><UiIcon name="alert" :size="16" /> {{ t('chat.trashPurgeTitle') }}</h2>
       <p style="margin: 0 0 16px">{{ t('chat.trashPurgeText', { title: purgeTarget.title || t('chat.untitled') }) }}</p>
       <div class="row" style="justify-content: flex-end">
         <button class="ghost" :disabled="purging" @click="purgeTarget = null">{{ t('common.cancel') }}</button>
@@ -2902,7 +2915,7 @@ async function confirmPurge() {
         <p v-if="!activityRows.length" class="muted" style="margin: 24px 0; text-align: center">{{ t('chat.activityEmpty') }}</p>
         <div v-for="row in activityRows" :key="row.key" class="activity-item" :class="{ ended: !row.alive }">
           <div class="activity-row" @click="toggleActivityRow(row)">
-            <span class="activity-kind" :class="row.type">{{ ACT_ICONS[row.type] }} {{ t('chat.actKind_' + row.type) }}</span>
+            <span class="activity-kind" :class="row.type"><UiIcon :name="ACT_ICONS[row.type]" :size="13" /> {{ t('chat.actKind_' + row.type) }}</span>
             <div class="activity-main">
               <div class="ellipsis" :class="{ mono: row.type === 'shell' }" :title="row.title">{{ row.title }}</div>
               <div class="small muted ellipsis">{{ actMeta(row) }}</div>
@@ -2990,7 +3003,7 @@ async function confirmPurge() {
         </label>
       </div>
       <div v-if="tuneDraft.vision" class="vision-notes in-tuning">
-        <p v-if="!hasVisionModel" class="warn-line">⚠ {{ t('chat.visionNoModel') }}</p>
+        <p v-if="!hasVisionModel" class="warn-line"><UiIcon name="alert" :size="14" /> {{ t('chat.visionNoModel') }}</p>
         <p v-if="ocr" class="hint">{{ ocr.available ? t('chat.ocrOn') : t('chat.ocrOff') }}<code v-if="!ocr.available" class="mono">{{ ocr.install }}</code></p>
       </div>
       <label class="row switch-row" :title="t('chat.systemMcpSwitchHint')">
@@ -3071,7 +3084,7 @@ async function confirmPurge() {
        switch that reaches the next turn's prompt (tools or system prompt) -->
   <div v-if="cacheWarn" class="modal-mask fit" @click.self="cacheWarn = false">
     <div class="modal" style="max-width: 480px" role="alertdialog">
-      <h2 style="margin: 0 0 10px; color: var(--err)">⚠ {{ t('chat.cacheWarnTitle') }}</h2>
+      <h2 class="confirm-title danger" style="margin: 0 0 10px"><UiIcon name="alert" :size="16" /> {{ t('chat.cacheWarnTitle') }}</h2>
       <p style="margin: 0 0 8px">{{ t('chat.cacheWarnText', { names: draftChangedNames().join('、') }) }}</p>
       <p class="hint" style="margin: 0 0 16px">{{ t('chat.cacheWarnHint') }}</p>
       <div class="row" style="justify-content: flex-end">
@@ -3084,7 +3097,7 @@ async function confirmPurge() {
   <!-- 局域网 http 打开时开启浏览器开关的引导（ADR 0060） -->
   <div v-if="voiceGuideOpen" class="modal-mask fit" @click.self="voiceGuideOpen = false">
     <div class="modal voice-guide" style="max-width: 560px" role="dialog" aria-modal="true">
-      <h2 style="margin: 0 0 10px">🎤 {{ t('chat.voiceGuideTitle') }}</h2>
+      <h2 style="margin: 0 0 10px; display: inline-flex; align-items: center; gap: 6px"><UiIcon name="mic" :size="16" /> {{ t('chat.voiceGuideTitle') }}</h2>
       <p style="margin: 0 0 10px">{{ t('chat.voiceGuideWhy') }}</p>
       <ol v-if="micGuide" class="voice-guide-steps">
         <li>{{ t('chat.voiceGuideStep1') }}
@@ -3113,7 +3126,7 @@ async function confirmPurge() {
   <!-- the same warning in front of the composer's "Turn on" for images (ADR 0032, 0053) -->
   <div v-if="visionWarn" class="modal-mask fit" @click.self="visionWarn = false">
     <div class="modal" style="max-width: 480px" role="alertdialog">
-      <h2 style="margin: 0 0 10px; color: var(--err)">⚠ {{ t('chat.cacheWarnTitle') }}</h2>
+      <h2 class="confirm-title danger" style="margin: 0 0 10px"><UiIcon name="alert" :size="16" /> {{ t('chat.cacheWarnTitle') }}</h2>
       <p style="margin: 0 0 8px">{{ t('chat.cacheWarnText', { names: t('chat.visionSwitch') }) }}</p>
       <p class="hint" style="margin: 0 0 16px">{{ t('chat.cacheWarnHint') }}</p>
       <div class="row" style="justify-content: flex-end">

@@ -2,6 +2,7 @@
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
+import UiIcon from './UiIcon.vue'
 
 const emit = defineEmits(['pick', 'close'])
 const current = ref({ path: '', parent: null, dirs: [] })
@@ -69,7 +70,7 @@ onMounted(async () => {
       </div>
       <div class="dirlist">
         <button v-if="current.parent" class="diritem" @click="go(current.parent)">↑ ..</button>
-        <button v-for="d in current.dirs" :key="d.path" class="diritem" @click="go(d.path)">📁 {{ d.name }}</button>
+        <button v-for="d in current.dirs" :key="d.path" class="diritem" @click="go(d.path)"><UiIcon name="folder" :size="14" /> {{ d.name }}</button>
         <p v-if="!current.dirs.length" class="muted small" style="padding: 8px">{{ t('chat.noSubdirs') }}</p>
       </div>
       <div class="row">
