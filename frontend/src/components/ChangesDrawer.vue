@@ -31,7 +31,7 @@ const turn = reactive({ reverts: [], applies: [] })
 
 // 宽度：左边缘可拖。下限是抽屉原来的宽度（min(1010px, 100vw - 170px)），上限是左边留 150px；
 // 拖出来的宽度记住（chat.changesWidth），窗口变窄时夹回范围内。
-const RIGHT_GAP = 12   // 抽屉右边缘离窗口右边的距离（.changes-drawer 的 right）
+const RIGHT_GAP = 22
 const winW = ref(window.innerWidth)
 const storedW = ref((() => {
   try { return Number(localStorage.getItem('chat.changesWidth')) || 0 } catch { return 0 }
@@ -253,8 +253,10 @@ const editDisabled = computed(() => !selected.value || selected.value.current ==
 </script>
 
 <template>
-  <button v-if="folded" :key="flash" type="button" class="changes-toggle changes-toggle-closed" :class="{ flash: flashing }" :title="t('chat.changesOpen')" @click="toggleFold" @animationend="flashing = false">⟨</button>
-  <div v-else class="changes-drawer" :style="{ width: drawerWidth + 'px' }">
+  <button :key="flash" type="button" class="changes-toggle" :class="{ flash: flashing && folded, open: !folded }" :title="folded ? t('chat.changesOpen') : t('chat.changesClose')" @click="toggleFold" @animationend="flashing = false">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+  </button>
+  <div class="changes-drawer" :class="{ folded }" :style="{ width: drawerWidth + 'px' }" :aria-hidden="folded">
     <div class="changes-resize" role="separator" aria-orientation="vertical" :aria-label="t('chat.changesResize')" :title="t('chat.changesResize')" @pointerdown="startResize"></div>
     <div class="changes-head">
       <b>{{ t('chat.changesTitle') }}</b>

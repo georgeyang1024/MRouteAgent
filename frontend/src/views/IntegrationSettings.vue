@@ -10,6 +10,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, integrationsOn } from '../api'
 import { t } from '../i18n'
+import UiSelect from '../components/UiSelect.vue'
 
 const SORTS = ['random', 'low', 'high', 'usage', 'delivery', 'speed']
 const SORT_LABELS = { random: 'autoRandomEachTurn', low: 'autoSortLowFirst', high: 'autoSortHighFirst', usage: 'autoSortUsage',
@@ -90,10 +91,13 @@ async function save() {
     <p class="hint">{{ t('integrations.rootHint') }}</p>
     <label class="field" style="max-width: 480px">
       <span>{{ t('integrations.model') }}</span>
-      <select v-model="form.model">
-        <option v-for="order in SORTS" :key="order" :value="'auto:' + order">{{ t('settings.' + SORT_LABELS[order]) }}</option>
-        <option v-for="m in selectable" :key="m.id" :value="'model:' + m.id">{{ t('integrations.pinned', { model: m.label || m.model }) }}</option>
-      </select>
+      <UiSelect
+        v-model="form.model"
+        :options="[
+          ...SORTS.map((order) => ({ value: 'auto:' + order, label: t('settings.' + SORT_LABELS[order]) })),
+          ...selectable.map((m) => ({ value: 'model:' + m.id, label: t('integrations.pinned', { model: m.label || m.model }) })),
+        ]"
+      />
       <p class="hint">{{ t('integrations.modelHint') }}</p>
     </label>
     <label class="field" style="max-width: 480px">

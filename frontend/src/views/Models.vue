@@ -5,6 +5,8 @@ import { t } from '../i18n'
 import { fmtTime } from '../util'
 import { askConfirm } from '../confirm'
 import ModelImport from '../components/ModelImport.vue'
+import UiIcon from '../components/UiIcon.vue'
+import UiSelect from '../components/UiSelect.vue'
 
 const providers = ref([])
 const models = ref([])
@@ -379,7 +381,7 @@ async function test(m) {
         <tbody>
           <tr v-for="m in sortedModels" :key="m.id">
             <td class="nowrap">{{ m.tier }} <span class="muted small">· {{ t('models.tierN', { n: tiers[m.tier] }) }}</span></td>
-            <td class="mono">{{ m.model }}<span v-if="m.vision" class="vision-badge" :title="t('models.vision')">🖼</span></td>
+            <td class="mono">{{ m.model }}<span v-if="m.vision" class="vision-badge" :title="t('models.vision')"><UiIcon name="image" :size="13" /></span></td>
             <td>{{ m.provider_name }}</td>
             <td>{{ m.context_window.toLocaleString() }}</td>
             <td><span v-if="m.concurrency" class="nowrap">{{ m.concurrency.toLocaleString() }}</span><span v-else class="muted">{{ t('models.noLimit') }}</span></td>
@@ -420,11 +422,14 @@ async function test(m) {
       <label class="field"><span>{{ t('common.name') }}</span><input v-model="providerForm.name" required /></label>
       <label class="field">
         <span>{{ t('models.apiProtocol') }}</span>
-        <select v-model="providerForm.api_protocol">
-          <option value="chat_completions">{{ t('models.apiProtocolChat') }}</option>
-          <option value="responses">{{ t('models.apiProtocolResponses') }}</option>
-          <option value="anthropic">{{ t('models.apiProtocolAnthropic') }}</option>
-        </select>
+        <UiSelect
+          v-model="providerForm.api_protocol"
+          :options="[
+            { value: 'chat_completions', label: t('models.apiProtocolChat') },
+            { value: 'responses', label: t('models.apiProtocolResponses') },
+            { value: 'anthropic', label: t('models.apiProtocolAnthropic') },
+          ]"
+        />
         <p class="hint">{{ t('models.apiProtocolHint') }}</p>
       </label>
       <label class="field"><span>{{ t('models.baseUrl') }}</span><input v-model="providerForm.base_url" required placeholder="https://api.example.com/v1" /></label>
@@ -452,9 +457,11 @@ async function test(m) {
       <h2>{{ modelForm.id ? t('common.edit') : t('models.addModel') }}</h2>
       <label class="field">
         <span>{{ t('models.provider') }}</span>
-        <select v-model="modelForm.provider_id" required @change="onProviderChange">
-          <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
-        </select>
+        <UiSelect
+          v-model="modelForm.provider_id"
+          :options="providers.map((p) => ({ value: p.id, label: p.name }))"
+          @change="onProviderChange"
+        />
       </label>
       <div class="field avail-wrap" @click.stop>
         <span class="field-label">{{ t('models.modelId') }}</span>
@@ -508,17 +515,19 @@ async function test(m) {
       <div class="grid2">
         <label class="field">
           <span>{{ t('models.effortParam') }}</span>
-          <select v-model="modelForm.effort_param" @change="onEffortParamChange">
-            <option value="">{{ t('models.effortNone') }}</option>
-            <option v-for="(values, param) in EFFORT_PARAMS" :key="param" :value="param">{{ param }}</option>
-          </select>
+          <UiSelect
+            v-model="modelForm.effort_param"
+            :options="[{ value: '', label: t('models.effortNone') }, ...Object.keys(EFFORT_PARAMS).map((param) => ({ value: param, label: param }))]"
+            @change="onEffortParamChange"
+          />
         </label>
         <label class="field">
           <span>{{ t('models.effort') }}</span>
-          <select v-model="modelForm.effort_value" :disabled="!modelForm.effort_param">
-            <option value="">—</option>
-            <option v-for="v in EFFORT_PARAMS[modelForm.effort_param] || []" :key="v" :value="v">{{ effortLabel(v) }}</option>
-          </select>
+          <UiSelect
+            v-model="modelForm.effort_value"
+            :disabled="!modelForm.effort_param"
+            :options="[{ value: '', label: '—' }, ...(EFFORT_PARAMS[modelForm.effort_param] || []).map((v) => ({ value: v, label: effortLabel(v) }))]"
+          />
         </label>
       </div>
       <span class="field-label" style="display: block; font-weight: 600; margin-bottom: 4px">{{ t('models.price', { unit }) }}</span>

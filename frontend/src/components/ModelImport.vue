@@ -6,6 +6,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
+import UiIcon from './UiIcon.vue'
 
 const emit = defineEmits(['close', 'imported'])
 
@@ -189,7 +190,7 @@ async function doImport() {
                     <tr v-for="m in p.models" :key="m.pick" :class="{ off: !tickable(m) }" @click="toggle(m)">
                       <td class="shrink"><input type="checkbox" :checked="picked.has(m.pick)" :disabled="!tickable(m)"
                                                @click.stop @change="toggle(m)" /></td>
-                      <td class="mono">{{ m.model }}<span v-if="m.vision" class="vision-badge" :title="t('models.vision')">🖼</span>
+                      <td class="mono">{{ m.model }}<span v-if="m.vision" class="vision-badge" :title="t('models.vision')"><UiIcon name="image" :size="13" /></span>
                         <div v-if="m.label" class="small muted">{{ m.label }}</div></td>
                       <td class="nowrap small muted import-ctx">{{ contextText(m) }}</td>
                       <td class="shrink"><span class="badge" :class="'imp-' + m.status">{{ t('modelImport.status.' + m.status) }}</span></td>

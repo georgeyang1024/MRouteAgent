@@ -28,8 +28,10 @@ from pathlib import Path
 NAME = "mrouteagent-desktop"
 HERE = Path(__file__).resolve().parent
 ENTRY = HERE / "app.py"
-ICON = HERE / "assets" / "mrouteagent.ico"  # embedded into the binary on Windows and macOS
-ICON_PNG = HERE / "assets" / "mrouteagent.png"  # the icon theme gets this one on Linux
+ICON_ICO = HERE / "assets" / "mrouteagent.ico"
+ICON_ICNS = HERE / "assets" / "mrouteagent.icns"
+ICON = ICON_ICNS if (sys.platform == "darwin" and ICON_ICNS.exists()) else ICON_ICO
+ICON_PNG = HERE / "assets" / "mrouteagent.png"
 DIST = HERE / "dist"
 
 
@@ -60,7 +62,9 @@ def pyinstaller_args(onefile: bool) -> list[str]:
         "--specpath", str(HERE / "build" / "spec"),  # the spec is a byproduct of the arguments
     ]
     if ICON.exists():
-        args += ["--icon", str(ICON)]  # embedded on Windows and macOS, ignored elsewhere
+        args += ["--icon", str(ICON)]
+    if ICON_PNG.exists():
+        args += ["--add-data", f"{ICON_PNG}{os.pathsep}assets"]
     if onefile:
         args.append("--onefile")
     args.append(str(ENTRY))
@@ -115,6 +119,17 @@ def install(onefile: bool) -> int:
     if os.name == "nt":
         print(f"built: {source}\nPut it anywhere and make a shortcut to it (see README.md).")
         return 0
+    if sys.platform == "darwin":
+        bundle = DIST / f"{NAME}.app"
+        if bundle.exists():
+            apps_dir = Path.home() / "Applications"
+            apps_dir.mkdir(parents=True, exist_ok=True)
+            dst = apps_dir / "MRouteAgent Desktop.app"
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(bundle, dst)
+            print(f"installed: {dst}")
+            return 0
     home = Path.home()
     bin_dir = home / ".local" / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)

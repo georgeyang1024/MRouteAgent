@@ -3,6 +3,9 @@ import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
 import { byColumn, dateRows, todayString } from '../statsDays'
+import UiIcon from '../components/UiIcon.vue'
+import UiDatePicker from '../components/UiDatePicker.vue'
+import UiSelect from '../components/UiSelect.vue'
 
 // Usage of the models, drawn as charts and listed as tables: tokens, model
 // calls and the estimated bill by date, and tokens and calls by model. The
@@ -239,12 +242,13 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 <template>
   <div class="card">
     <div class="row stats-filters" style="margin-bottom: 12px">
-      <label class="small muted">{{ t('stats.from') }} <input v-model="start" type="date" @change="load" /></label>
-      <label class="small muted">{{ t('stats.to') }} <input v-model="end" type="date" @change="load" /></label>
-      <select v-model="model" @change="load">
-        <option value="">{{ t('stats.allModels') }}</option>
-        <option v-for="m in knownModels" :key="m" :value="m">{{ m }}</option>
-      </select>
+      <label class="small muted">{{ t('stats.from') }} <UiDatePicker v-model="start" @change="load" /></label>
+      <label class="small muted">{{ t('stats.to') }} <UiDatePicker v-model="end" @change="load" /></label>
+      <UiSelect
+        v-model="model"
+        :options="[{ value: '', label: t('stats.allModels') }, ...knownModels.map((m) => ({ value: m, label: m }))]"
+        @change="load"
+      />
       <span class="spacer"></span>
       <button class="ghost" @click="refresh">{{ t('common.refresh') }}</button>
     </div>
@@ -252,11 +256,11 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
     <p v-if="error" class="error-text">{{ error }}</p>
 
     <div class="row stats-totals">
-      <span class="total"><i>🔁</i><span>{{ t('stats.calls') }}</span><b>{{ num(total.calls) }}</b></span>
-      <span class="total"><i>📥</i><span>{{ t('stats.tokIn') }}</span><b>{{ num(total.prompt_tokens) }}</b></span>
-      <span class="total"><i>📤</i><span>{{ t('stats.tokOut') }}</span><b>{{ num(total.completion_tokens) }}</b></span>
-      <span class="total"><i>💰</i><span>{{ t('stats.cost') }}</span><b>{{ money(total.cost) }}</b></span>
-      <span class="total"><i>📊</i><span>{{ t('stats.tokTotal') }}</span><b>{{ num(total.total_tokens) }}</b></span>
+      <span class="total"><i><UiIcon name="repeat" :size="14" /></i><span>{{ t('stats.calls') }}</span><b>{{ num(total.calls) }}</b></span>
+      <span class="total"><i><UiIcon name="arrow-down" :size="14" /></i><span>{{ t('stats.tokIn') }}</span><b>{{ num(total.prompt_tokens) }}</b></span>
+      <span class="total"><i><UiIcon name="arrow-up" :size="14" /></i><span>{{ t('stats.tokOut') }}</span><b>{{ num(total.completion_tokens) }}</b></span>
+      <span class="total"><i><UiIcon name="coins" :size="14" /></i><span>{{ t('stats.cost') }}</span><b>{{ money(total.cost) }}</b></span>
+      <span class="total"><i><UiIcon name="chart" :size="14" /></i><span>{{ t('stats.tokTotal') }}</span><b>{{ num(total.total_tokens) }}</b></span>
     </div>
   </div>
 
@@ -270,18 +274,18 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
       </g>
       <g v-for="b in tokenChart.bars" :key="b.date">
         <rect class="tok-in" :x="b.x" :y="b.inY" :width="b.w" :height="b.inH">
-          <title>{{ b.date }} · 📥 {{ num(b.r.prompt_tokens) }} / 📤 {{ num(b.r.completion_tokens) }} tok</title>
+          <title>{{ b.date }} · {{ t('stats.tokIn') }} {{ num(b.r.prompt_tokens) }} / {{ t('stats.tokOut') }} {{ num(b.r.completion_tokens) }} tok</title>
         </rect>
         <rect class="tok-out" :x="b.x" :y="b.outY" :width="b.w" :height="b.outH">
-          <title>{{ b.date }} · 📥 {{ num(b.r.prompt_tokens) }} / 📤 {{ num(b.r.completion_tokens) }} tok</title>
+          <title>{{ b.date }} · {{ t('stats.tokIn') }} {{ num(b.r.prompt_tokens) }} / {{ t('stats.tokOut') }} {{ num(b.r.completion_tokens) }} tok</title>
         </rect>
       </g>
       <line class="axis" :x1="PLOT.left" :x2="PLOT.w - PLOT.right" :y1="PLOT.top + inner.h" :y2="PLOT.top + inner.h" />
       <text v-for="(lb, i) in labels" :key="i" :x="lb.x" :y="PLOT.h - 6" class="xlab">{{ lb.text }}</text>
     </svg>
     <p v-if="days.length" class="hint">
-      <span class="key"><i class="sw sw-in"></i>📥 {{ t('stats.tokIn') }}</span>
-      <span class="key"><i class="sw sw-out"></i>📤 {{ t('stats.tokOut') }}</span>
+      <span class="key"><i class="sw sw-in"></i><UiIcon name="arrow-down" :size="12" /> {{ t('stats.tokIn') }}</span>
+      <span class="key"><i class="sw sw-out"></i><UiIcon name="arrow-up" :size="12" /> {{ t('stats.tokOut') }}</span>
       <span class="muted small">· {{ t('stats.days', { n: days.length }) }}</span>
     </p>
   </div>
@@ -295,7 +299,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
         <text v-for="tk in callChart.ticks" :key="'l' + tk.v" :x="PLOT.left - 6" :y="tk.y + 4" class="ylab">{{ tk.v }}</text>
       </g>
       <rect v-for="b in callChart.bars" :key="b.date" class="calls" :x="b.x" :y="b.y" :width="b.w" :height="b.h">
-        <title>{{ b.date }} · 🔁 {{ num(b.calls) }}</title>
+        <title>{{ b.date }} · {{ t('stats.calls') }} {{ num(b.calls) }}</title>
       </rect>
       <line class="axis" :x1="PLOT.left" :x2="PLOT.w - PLOT.right" :y1="PLOT.top + inner.h" :y2="PLOT.top + inner.h" />
       <text v-for="(lb, i) in labels" :key="i" :x="lb.x" :y="PLOT.h - 6" class="xlab">{{ lb.text }}</text>
@@ -311,7 +315,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
         <text v-for="tk in costChart.ticks" :key="'l' + tk.v" :x="PLOT.left - 6" :y="tk.y + 4" class="ylab">{{ fmtYuan(tk.v, costChart.ax.top) }}</text>
       </g>
       <rect v-for="b in costChart.bars" :key="b.date" class="cost" :x="b.x" :y="b.y" :width="b.w" :height="b.h">
-        <title>{{ b.date }} · 💰 {{ money(b.cost) }}</title>
+        <title>{{ b.date }} · {{ t('stats.cost') }} {{ money(b.cost) }}</title>
       </rect>
       <line class="axis" :x1="PLOT.left" :x2="PLOT.w - PLOT.right" :y1="PLOT.top + inner.h" :y2="PLOT.top + inner.h" />
       <text v-for="(lb, i) in labels" :key="i" :x="lb.x" :y="PLOT.h - 6" class="xlab">{{ lb.text }}</text>
@@ -328,7 +332,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
           <span class="mb-in" :style="{ width: r.inPct + '%' }" :title="`${t('stats.tokIn')} ${num(r.prompt_tokens)}`"></span>
           <span class="mb-out" :style="{ width: r.outPct + '%' }" :title="`${t('stats.tokOut')} ${num(r.completion_tokens)}`"></span>
         </span>
-        <span class="mb-num">{{ fmtK(r.total_tokens) }} tok · 🔁 {{ num(r.calls) }}</span>
+        <span class="mb-num">{{ fmtK(r.total_tokens) }} tok · <UiIcon name="repeat" :size="12" /> {{ num(r.calls) }}</span>
       </div>
     </div>
   </div>
