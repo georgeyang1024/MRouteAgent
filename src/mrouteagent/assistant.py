@@ -20,6 +20,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import agents
 from .db import FINAL_STATUSES, Database
 from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, ASSISTANT_IDLE_MODE, ASSISTANT_INPUT_MODE,
                        ASSISTANT_INSPECTION_CONTENT)
@@ -203,7 +204,7 @@ def update_settings(db: Database, body: dict) -> None:
                "assistant_patrol_s", "assistant_active_start", "assistant_active_end",
                "assistant_active_days",
                "assistant_debounce_s", "assistant_instruction_max", "assistant_event_max",
-               "assistant_outbound", "assistant_model_id", "assistant_model_sort"}
+               "assistant_outbound", "assistant_model_id", "assistant_model_sort", "assistant_agent"}
     unknown = next((key for key in body if key not in allowed), None)
     if unknown is not None:
         raise AssistantError(400, f"unknown assistant setting: {unknown}")
@@ -281,6 +282,11 @@ def update_settings(db: Database, body: dict) -> None:
             if value not in MODEL_SORTS:
                 raise AssistantError(400, f"assistant_model_sort must be one of: {', '.join(MODEL_SORTS)}")
             db.set_setting(key, value)
+        elif key == "assistant_agent":
+            try:
+                db.set_setting(key, agents.check_selection(value, str(root(db))))
+            except agents.AgentError as e:
+                raise AssistantError(400, str(e)) from e
         else:
             raise AssistantError(400, f"unknown assistant setting: {key}")
 
@@ -557,13 +563,21 @@ class AssistantManager:
         switches["max_steps"] = 90
         switches["timeout_s"] = 0
         switches["compaction_threshold"] = ASSISTANT_COMPACTION_THRESHOLD
-        fields: dict = {"options": json.dumps(switches, ensure_ascii=False)}
+        fields: dict = {"options": json.dumps(switches, ensure_ascii=False),
+                        # 值守选的 agent 记在常驻会话上：Agent.run 按值守位置与固定目录装配每轮
+                        "agent": str(self.db.get_setting("assistant_agent") or "")}
         fields.update(self._saved_model_choice())
         self.db.update_session(sid, **fields)
         self.db.set_setting("assistant_session_id", sid)
         return sid
 
     def _saved_model_choice(self) -> dict:
+        # agent 定义了 model 就每轮对齐到它（ADR 0116 §6）；没定义或 pin 失效时
+        # 才用值守设置的选择，和 ADR 0080 一样。
+        chosen = agents.model_fields(self.db, str(self.db.get_setting("assistant_agent") or ""),
+                                     str(root(self.db)))
+        if chosen is not None:
+            return chosen
         return _model_choice(self.db, int(self.db.get_setting("assistant_model_id") or 0),
                              str(self.db.get_setting("assistant_model_sort") or "random"))
 
@@ -576,21 +590,25 @@ class AssistantManager:
         row = self.db.get_session(sid)
         if row is None:
             return
+        name = str(self.db.get_setting("assistant_agent") or "")
         want = self._saved_model_choice()
+        updates: dict = {}
+        if (row.get("agent") or "") != name:
+            updates["agent"] = name
         if row["model_id"] != want["model_id"] or row["auto_order"] != want["auto_order"]:
-            self.db.update_session(sid, **want)
+            updates.update(want)
+        if updates:
+            self.db.update_session(sid, **updates)
+            # 来源变了：下一轮重新合成提示词快照，而不是沿用主 agent 的版本
+            self.db.mark_prompt_snapshot_stale(sid)
 
     def apply_settings(self, body: dict) -> None:
         """Save the panel settings. A changed model choice is also written onto
         the resident session at once, so its next turn follows it."""
-        before = (int(self.db.get_setting("assistant_model_id") or 0),
-                  str(self.db.get_setting("assistant_model_sort") or "random"))
         update_settings(self.db, body)
-        after = (int(self.db.get_setting("assistant_model_id") or 0),
-                 str(self.db.get_setting("assistant_model_sort") or "random"))
         sid = self.session_id()
-        if sid and before != after:
-            self.db.update_session(sid, **self._saved_model_choice())
+        if sid:
+            self._reconcile_model_choice(sid)
 
     # -- the triggers ----------------------------------------------------------
     def receive_webhook(self, body: dict) -> dict:
@@ -920,6 +938,8 @@ class AssistantManager:
             "instruction_max": queue_cap(self.db, INSTRUCTION),
             "event_max": queue_cap(self.db, EVENT),
             "outbound": entries,
+            "agent": str(self.db.get_setting("assistant_agent") or ""),
+            "agent_cwd": str(root(self.db)),
             "model_id": int(self.db.get_setting("assistant_model_id") or 0),
             "model_sort": str(self.db.get_setting("assistant_model_sort") or "random"),
             "session_id": self.session_id(),

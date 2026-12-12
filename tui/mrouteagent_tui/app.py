@@ -27,11 +27,11 @@ from .images import (MAX_PER_MESSAGE, ImageRefused, draft_message, next_number, 
                      pasted_image_paths, placeholder, prepare_image, present_numbers, read_image_file,
                      token_after, token_before)
 from .skill_complete import apply_skill, filter_skills, move_active, skill_query
-from .view import (SessionView, activity_detail, activity_listed, activity_overview,
+from .view import (SessionView, activity_detail, activity_listed, activity_overview, agent_overview,
                    attachment_list, mcp_overview, tool_image_lines, tool_images_text, tool_title,
                    turn_text, user_display)
 
-COMMANDS = "/model 模型 · /mcp MCP 服务器 · /compact 压缩上下文 · /activity 后台活动 · /image on|off 图片开关（Alt+V 贴图） · /memory on|off 记忆开关 · /<技能名> 用这个技能 · /new 新会话 · /cwd 工作目录 · /copy 复制上一条回复 · /cancel 中断本轮 · /quit 退出"
+COMMANDS = "/model 模型 · /agent 列出/切换 agent · /mcp MCP 服务器 · /compact 压缩上下文 · /activity 后台活动 · /image on|off 图片开关（Alt+V 贴图） · /memory on|off 记忆开关 · /<技能名> 用这个技能 · /new 新会话 · /cwd 工作目录 · /copy 复制上一条回复 · /cancel 中断本轮 · /quit 退出"
 
 VISION_OFF = "本会话没有开启图片：先用 /image on 开启"
 
@@ -722,6 +722,44 @@ class ChatApp(App):
             "已开启记忆，下一轮生效：模型可以查、写记忆条目，并在共用数据库里执行 SQL。" if on
             else "已关闭记忆，下一轮生效：模型拿不到记忆工具和共用数据库。"))
 
+    async def _agent_command(self, args: list[str]) -> None:
+        """/agent lists the available agents and marks the current one;
+        /agent <名字> switches the conversation from the next turn on, and
+        /agent main goes back to the main agent (spec 0116 §9). The service
+        applies the agent's model silently, so the session is re-read."""
+        if len(args) > 1:
+            self._render(self.view.note("用法：/agent 列出；/agent <名字> 切换；/agent main 切回主 agent"))
+            return
+        if not args:
+            try:
+                items = (await self.service.agents(self.cwd)).get("items") or []
+            except httpx.HTTPError as e:
+                self._render(self.view.note(f"读取 agent 列表失败：{_err(e)}"))
+                return
+            try:
+                self.view.session = await self.service.session(self.session_id)
+            except httpx.HTTPError:
+                pass  # the list itself is still useful; keep the last known agent
+            self._refresh_status()
+            self._render(self.view.note(agent_overview(items, self.view.agent)))
+            return
+        name = args[0]
+        if name == "main":
+            name = ""
+        try:
+            await self.service.set_agent(self.session_id, name)
+        except httpx.HTTPError as e:
+            self._render(self.view.note(f"切换 agent 失败：{_err(e)}"))
+            return
+        self.view.agent = name
+        try:
+            self.view.session = await self.service.session(self.session_id)
+        except httpx.HTTPError:
+            pass  # the local switch stands; a later stream event re-reads it
+        self._refresh_status()
+        self._render(self.view.note(
+            f"已切回主 agent，下一轮生效。" if not name else f"已切换到 {name}，下一轮生效。"))
+
     async def action_cancel_turn(self) -> None:
         """Escape: stop the running turn."""
         if self.view.running_task:
@@ -754,6 +792,8 @@ class ChatApp(App):
             await self._image_command(parts[1:])
         elif cmd == "/memory":
             await self._memory_command(parts[1:])
+        elif cmd == "/agent":
+            await self._agent_command(parts[1:])
         elif cmd == "/new":
             await self._new_session()
         elif cmd == "/cwd":

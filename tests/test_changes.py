@@ -2,6 +2,7 @@
 命令产物启发式、仓库改动与动作记录。"""
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from starlette.testclient import TestClient
 
 from conftest import add_model
 from mrouteagent.app import State, create_app
+from mrouteagent.db import Database
 
 
 @pytest.fixture
@@ -325,6 +327,23 @@ def test_git_changes_reports_no_repo(client, tmp_path):
     assert out == {"repo": False, "root": None, "files": []}
 
 
+def test_git_changes_skips_line_ending_only_edits(client, tmp_path):
+    """CRLF/LF 只是行尾不同、内容没变时，仓库改动抽屉不列出这个文件；
+    另有真实内容改动与未跟踪文件照列（WSL/Windows 混用 checkout 的噪声）。"""
+    git(tmp_path, "init")
+    (tmp_path / "images.py").write_bytes(b"a = 1\nb = 2\n")
+    (tmp_path / "real.py").write_bytes(b"x = 1\n")
+    git(tmp_path, "add", "."), git(tmp_path, "commit", "-m", "init")
+    (tmp_path / "images.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+    (tmp_path / "real.py").write_bytes(b"x = 1\r\ny = 2\r\n")
+    (tmp_path / "new.py").write_bytes(b"z = 3\r\n")
+    sid = new_session(client, tmp_path)
+    out = client.get(f"/api/sessions/{sid}/git-changes").json()
+    names = {Path(f["path"]).name for f in out["files"]}
+    assert "images.py" not in names
+    assert {"real.py", "new.py"} <= names
+
+
 def test_git_discard_restores_and_deletes_untracked(client, tmp_path):
     git(tmp_path, "init")
     (tmp_path / "tracked.txt").write_text("v1\n", encoding="utf-8")
@@ -467,3 +486,33 @@ def test_git_apply_writes_back(client, tmp_path):
                     json={"path": str(tmp_path / "f.txt"), "content": "v3\n"})
     assert r.status_code == 200
     assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "v3\n"
+
+
+def test_changes_actions_from_an_older_shape_is_kept_aside(tmp_path):
+    """早期版本一行一动作的 changes_actions 没有 data 列：整表改名留底，新表由 SCHEMA 重建。"""
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE changes_actions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          path TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'session',
+          action TEXT NOT NULL,
+          record TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL,
+          detail TEXT NOT NULL DEFAULT '',
+          base_hash TEXT NOT NULL DEFAULT '',
+          result_hash TEXT NOT NULL DEFAULT '',
+          ts REAL NOT NULL
+        );
+        INSERT INTO changes_actions(session_id, path, action, status, ts)
+          VALUES ('s_old', '/tmp/f.txt', 'revert_record', 'applied', 1);
+    """)
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    assert db.all("SELECT * FROM changes_actions") == []
+    assert db.one("SELECT path FROM changes_actions_legacy")["path"] == "/tmp/f.txt"
+    db.close()

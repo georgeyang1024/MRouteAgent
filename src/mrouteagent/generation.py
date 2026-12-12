@@ -48,6 +48,21 @@ class GenerationError(Exception):
     """A submission that cannot be taken; the message goes back to the model."""
 
 
+def service_available(card: dict) -> bool:
+    """Whether a saved generation card can actually make a request.
+
+    An address alone only means the card is filled in. OpenAI-compatible and
+    Comfy Router services also need a saved key; a self-hosted ComfyUI service
+    never sends one. Shared by the panel output and the tool assembly so the
+    two can never disagree (spec 0117).
+    """
+    if not (card.get("base_url") or "").strip():
+        return False
+    if (card.get("protocol") or "openai") == "comfyui":
+        return True
+    return bool(card.get("api_key"))
+
+
 def normalize_duration(raw: object) -> int:
     """Resolve a video's `duration` to whole seconds, or fail before submitting.
 

@@ -3,7 +3,9 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, listen } from '../api'
 import { t } from '../i18n'
 import { fmtSpeed, fmtTime, promptSectionsText, taskDuration } from '../util'
+import { agentOptions, taskCreateBody, taskFilterQuery } from '../taskAgent'
 import DirPicker from '../components/DirPicker.vue'
+import AgentConfigCard from '../components/AgentConfigCard.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { copyText } from '../clipboard'
@@ -24,15 +26,33 @@ const size = ref(storedSize())
 const statuses = ['queued', 'running', 'succeeded', 'failed', 'over_limit', 'cancelled']
 const status = ref('')
 const q = ref('')
+const agent = ref('')  // ADR 0116: '', 'main' (the sentinel), or an agent name
 const page = ref(0)
 const data = ref({ total: 0, items: [], counts: {}, default_timeout_s: 1800 })
 const error = ref('')
 const now = ref(Date.now())
 
+// The filter dropdown shares the GET /agents list with the new-task picker.
+const agentItems = ref([])
+const agentChoices = computed(() => agentOptions(agentItems.value, {
+  all: t('tasks.agentAll'), main: t('tasks.agentMain'), mainHint: t('tasks.agentMainHint'),
+  project: t('agentSrcProject'), system: t('agentSrcSystem'), broken: '⚠',
+}))
+async function loadAgents() {
+  try {
+    const cwd = localStorage.getItem('taskCwd') || ''
+    const out = await api.get('/agents' + (cwd ? '?cwd=' + encodeURIComponent(cwd) : ''))
+    agentItems.value = out.items || []
+  } catch {
+    agentItems.value = []
+  }
+}
+
 async function load() {
   try {
-    const params = new URLSearchParams({ status: status.value, q: q.value.trim(), limit: size.value, offset: page.value * size.value })
-    data.value = await api.get('/tasks?' + params)
+    data.value = await api.get('/tasks?' + taskFilterQuery({
+      status: status.value, q: q.value, agent: agent.value, limit: size.value, offset: page.value * size.value,
+    }))
     error.value = ''
     // The list shrank under this page (a filter, expired tasks): fall back to the last one.
     if (page.value > 0 && page.value >= pages.value) page.value = pages.value - 1
@@ -46,7 +66,7 @@ function soon(delay = 250) {
   clearTimeout(debounce)
   debounce = setTimeout(load, delay)
 }
-watch([status, q], () => {
+watch([status, q, agent], () => {
   page.value = 0
   soon()
 })
@@ -71,6 +91,7 @@ function goto(n) {
 let stop, tick
 onMounted(() => {
   load()
+  loadAgents()
   stop = listen('/stream', (ev) => ev.type === 'status' && soon(150))
   tick = setInterval(() => (now.value = Date.now()), 1000)
 })
@@ -86,18 +107,44 @@ const allCount = () => Object.values(data.value.counts).reduce((a, b) => a + b, 
 // -- creating a task by hand ---------------------------------------------------
 const form = ref(null)
 const picking = ref(false)
+const formAgents = ref([])
+const formChoices = computed(() => agentOptions(formAgents.value, {
+  all: t('tasks.agentAll'), main: t('tasks.agentMain'), mainHint: t('tasks.agentMainHint'),
+  project: t('agentSrcProject'), system: t('agentSrcSystem'), broken: '⚠',
+}))
+const formConfig = ref(null)  // GET /agents/{name}?slot=task for the chosen agent
+async function loadFormAgents(cwd) {
+  try {
+    const out = await api.get('/agents' + (cwd ? '?cwd=' + encodeURIComponent(cwd) : ''))
+    formAgents.value = out.items || []
+  } catch {
+    formAgents.value = []
+  }
+}
+watch(() => form.value?.cwd, (cwd) => { if (form.value) loadFormAgents(cwd) })
+watch(() => form.value?.agent, async (name) => {
+  formConfig.value = null
+  if (!form.value || !name || name === 'main') return
+  try {
+    const query = `?cwd=${encodeURIComponent(form.value.cwd)}&slot=task`
+    formConfig.value = await api.get('/agents/' + encodeURIComponent(name) + query)
+  } catch (e) {
+    formConfig.value = { brief: { error: e.message }, config: null }
+  }
+})
 function startNew() {
   let cwd = ''
   try {
     cwd = localStorage.getItem('taskCwd') || ''
   } catch {}
-  form.value = { instruction: '', cwd, minutes: '' }
+  form.value = { instruction: '', cwd, minutes: '', agent: '' }
+  formConfig.value = null
+  loadFormAgents(cwd)
 }
 async function create() {
   const f = form.value
   try {
-    const body = { instruction: f.instruction, cwd: f.cwd }
-    if (f.minutes !== '' && f.minutes != null) body.timeout_s = Number(f.minutes) * 60
+    const body = taskCreateBody(f)
     const { id } = await api.post('/tasks', body)
     try {
       localStorage.setItem('taskCwd', f.cwd)
@@ -154,6 +201,9 @@ async function copyPreview() {
   <div class="card">
     <div class="row" style="margin-bottom: 12px">
       <input v-model="q" :placeholder="t('tasks.search')" style="max-width: 420px" />
+      <select v-model="agent" :title="t('tasks.agentFilter')" style="max-width: 220px">
+        <option v-for="option in agentChoices" :key="option.value" :value="option.value" :title="option.title">{{ option.label }}</option>
+      </select>
       <span class="spacer"></span>
       <button class="ghost" @click="openPreview">{{ t('tasks.promptPreview') }}</button>
       <button @click="startNew">＋ {{ t('tasks.new') }}</button>
@@ -238,10 +288,27 @@ async function copyPreview() {
         </div>
       </label>
       <label class="field" style="max-width: 260px">
-        <span>{{ t('tasks.timeout') }}</span>
-        <input v-model="form.minutes" type="number" min="0.1" step="any" :placeholder="String(Math.round(data.default_timeout_s / 60))" />
+        <span>{{ t('tasks.agent') }}</span>
+        <select v-model="form.agent">
+          <option v-for="option in formChoices" :key="option.value" :value="option.value" :title="option.title">{{ option.label }}</option>
+        </select>
       </label>
-      <p class="hint" style="margin: -8px 0 12px">{{ t('tasks.timeoutHint', { n: Math.round(data.default_timeout_s / 60) }) }}</p>
+      <template v-if="!form.agent || form.agent === 'main'">
+        <label class="field" style="max-width: 260px">
+          <span>{{ t('tasks.timeout') }}</span>
+          <input v-model="form.minutes" type="number" min="0.1" step="any" :placeholder="String(Math.round(data.default_timeout_s / 60))" />
+        </label>
+        <p class="hint" style="margin: -8px 0 12px">{{ t('tasks.timeoutHint', { n: Math.round(data.default_timeout_s / 60) }) }}</p>
+      </template>
+      <template v-else>
+        <p class="hint" style="margin: -4px 0 8px">{{ t('tasks.agentPickHint') }}</p>
+        <p v-if="!formConfig" class="muted small" style="margin: 0 0 8px">{{ t('tasks.agentLoading') }}</p>
+        <template v-else>
+          <p v-if="formConfig.brief?.error" class="error-text small" style="margin: 0 0 8px">{{ formConfig.brief.error }}</p>
+          <AgentConfigCard v-else :config="formConfig.config" />
+        </template>
+        <p class="hint" style="margin: 8px 0 12px">{{ t('tasks.agentConfigHint') }}</p>
+      </template>
       <p v-if="error" class="error-text">{{ error }}</p>
       <div class="row">
         <span class="spacer"></span>

@@ -4,7 +4,7 @@
 // 接口只回 api_key_set，界面永远拿不到也不显示原文。测试连接只在点击时发一次
 // 最轻的 GET，失败只标在这张卡片上，不自动探测。
 import { onMounted, ref } from 'vue'
-import { getGenerationConfigs, saveGenerationConfig, testGenerationConfig } from '../api'
+import { deleteGenerationConfig, getGenerationConfigs, saveGenerationConfig, testGenerationConfig } from '../api'
 import { t } from '../i18n'
 
 const KINDS = ['image', 'video']
@@ -27,6 +27,7 @@ const fieldErrors = ref({ image: {}, video: {} })
 const results = ref({ image: null, video: null })
 const busy = ref({ image: false, video: false })
 const saved = ref({ image: false, video: false })
+const restored = ref({ image: false, video: false })
 
 async function load() {
   try {
@@ -84,6 +85,23 @@ async function save(kind) {
   }
 }
 
+async function reset(kind) {
+  busy.value[kind] = true
+  errors.value[kind] = ''
+  fieldErrors.value[kind] = {}
+  results.value[kind] = null
+  try {
+    await deleteGenerationConfig(kind)
+    await load()
+    restored.value[kind] = true
+    setTimeout(() => (restored.value[kind] = false), 2000)
+  } catch (e) {
+    errors.value[kind] = e.message
+  } finally {
+    busy.value[kind] = false
+  }
+}
+
 async function test(kind) {
   busy.value[kind] = true
   results.value[kind] = null
@@ -106,7 +124,7 @@ onMounted(load)
     <form v-for="kind in KINDS" :key="kind" class="card" @submit.prevent="save(kind)">
       <h2>{{ t('generation.' + kind + 'Card') }}</h2>
       <p class="hint">{{ t('generation.' + kind + 'Hint') }}</p>
-      <p v-if="!forms[kind].configured" class="hint">{{ t('generation.notConfigured') }}</p>
+      <p v-if="!forms[kind].available" class="hint">{{ t('generation.notConfigured') }}</p>
       <p v-if="errors[kind]" class="error-text">{{ errors[kind] }}</p>
 
       <label class="field" style="max-width: 480px">
@@ -193,7 +211,9 @@ onMounted(load)
         <button type="button" class="ghost" :disabled="busy[kind]" @click="test(kind)">
           {{ busy[kind] ? t('generation.testing') : t('generation.test') }}
         </button>
+        <button type="button" class="ghost" :disabled="busy[kind]" @click="reset(kind)">{{ t('common.restore') }}</button>
         <span v-if="saved[kind]" class="ok-text">{{ t('common.saved') }}</span>
+        <span v-if="restored[kind]" class="ok-text">{{ t('generation.resetDone') }}</span>
       </div>
       <p v-if="results[kind]" :class="results[kind].ok ? 'ok-text' : 'error-text'">
         {{ results[kind].ok ? t('generation.testOk', { ms: results[kind].latency_ms })

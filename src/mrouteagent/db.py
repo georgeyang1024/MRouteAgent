@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   cwd TEXT NOT NULL,
   source TEXT NOT NULL,
   caller TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL DEFAULT '',
   model_id INTEGER,
   auto_order TEXT,
   last_model_id INTEGER,
@@ -146,7 +147,8 @@ CREATE TABLE IF NOT EXISTS system_prompt_snapshots (
   session_id TEXT PRIMARY KEY,
   prompt_id INTEGER NOT NULL,
   stale INTEGER NOT NULL DEFAULT 0,
-  updated_at REAL NOT NULL
+  updated_at REAL NOT NULL,
+  agent_sig TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
@@ -155,6 +157,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   instruction TEXT NOT NULL,
   cwd TEXT NOT NULL,
   caller TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
   result TEXT,
   error TEXT,
@@ -381,6 +384,12 @@ GENERATION_SERVICE_DEFAULTS = {
     "body_template": "",
 }
 
+# One generation kind owns one switch in each store (spec 0117).
+GENERATION_SWITCH_KEYS = {
+    "image": ("image_gen", "default_session_image_gen", "task_generate_image"),
+    "video": ("video_gen", "default_session_video_gen", "task_generate_video"),
+}
+
 
 def voids_delivery(type_: str, data: dict) -> bool:
     """成功轮的一件处理过程事件，让它不进交付流水（ADR 0052）：等过槽位，或者
@@ -451,6 +460,10 @@ class Database:
         cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(system_prompt_snapshots)")]
         if "config_rev" in cols:
             self._conn.execute("ALTER TABLE system_prompt_snapshots DROP COLUMN config_rev")
+        # The selected agent's configuration fingerprint, so editing the agent
+        # or one of its skills gives the session a new prompt version (ADR 0116).
+        if cols and "agent_sig" not in cols:
+            self._conn.execute("ALTER TABLE system_prompt_snapshots ADD COLUMN agent_sig TEXT NOT NULL DEFAULT ''")
         self.new_default_token: str | None = None  # plaintext of a token created right here, shown once
         if not self.one("SELECT id FROM tokens LIMIT 1"):
             self.new_default_token = self.create_token("default", admin=True)["token"]
@@ -485,6 +498,9 @@ class Database:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN exchange INTEGER NOT NULL DEFAULT 0")
         if cols and "meta" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
+        # The agent a task actually ran under (spec 0116; '' = main agent).
+        if cols and "agent" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
         # The session's auto-selection order for chat turns, added with the
         # pinned-or-auto choice (NULL follows the system's model_sort_chat).
         session_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(sessions)")]
@@ -511,6 +527,9 @@ class Database:
         if session_cols and "ext_source" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN ext_source TEXT NOT NULL DEFAULT ''")
             self._conn.execute("ALTER TABLE sessions ADD COLUMN ext_conversation TEXT NOT NULL DEFAULT ''")
+        # The agent selected for this conversation's next turn (spec 0116; '' = main agent).
+        if session_cols and "agent" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
         # Wire protocol per provider (ADR 0115): chat_completions | responses | anthropic.
         provider_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(providers)")]
         if provider_cols and "api_protocol" not in provider_cols:
@@ -590,6 +609,11 @@ class Database:
         if job_cols and "duration" not in job_cols:
             self._conn.execute(
                 "ALTER TABLE gen_jobs ADD COLUMN duration INTEGER NOT NULL DEFAULT 0")
+        # 改动抽屉的早期版本把动作记成一行一动作（path/scope/action/base_hash…），
+        # 现在的代码只读 (session_id, ts, data)：旧表改名留底，新表由 SCHEMA 重建。
+        changes_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(changes_actions)")]
+        if changes_cols and "data" not in changes_cols:
+            self._conn.execute("ALTER TABLE changes_actions RENAME TO changes_actions_legacy")
         # A turn that ran out of time is one kind of over-limit now (ADR 0103).
         if cols:
             self._conn.execute("UPDATE tasks SET status = 'over_limit' WHERE status = 'timeout'")
@@ -791,6 +815,33 @@ class Database:
         )
         return self.get_generation_service(kind)
 
+    def reset_generation_service(self, kind: str) -> dict:
+        """Forget one card and clear every switch that depends on it.
+
+        A PUT cannot clear the key (a blank key means 'unchanged'), so the row
+        itself goes. Sessions and projects keep their other switches; tasks
+        read the global settings, which are written explicitly as false. All
+        of it is one transaction, so no reader sees a half-reset world.
+        """
+        session_key, default_key, task_key = GENERATION_SWITCH_KEYS[kind]
+        path = f"$.{session_key}"
+
+        with self.transaction():
+            self.execute("DELETE FROM generation_services WHERE kind = ?", (kind,))
+            # One statement per store, not one per row. json('false') writes a
+            # real JSON boolean; malformed or empty options are left alone.
+            for table in ("sessions", "projects"):
+                self.execute(
+                    f"UPDATE {table} SET options = json_set(options, ?, json('false')) "
+                    "WHERE CASE WHEN json_valid(options) THEN "
+                    "json_type(options) = 'object' AND options NOT IN ('', '{}') "
+                    "AND json_extract(options, ?) IS NOT false ELSE 0 END",
+                    (path, path),
+                )
+            self.set_setting(default_key, False)
+            self.set_setting(task_key, False)
+        return self.get_generation_service(kind)
+
     # -- generation jobs (ADR 0091) ------------------------------------------
     # A job is not a turn: it outlives the turn and the session, and a restart
     # marks what was still running as lost instead of resuming it.
@@ -890,12 +941,12 @@ class Database:
 
     # -- sessions ----------------------------------------------------------
     def insert_session(self, session_id: str, cwd: str, source: str, title: str = "", caller: str = "",
-                       options: str = "{}") -> None:
+                       options: str = "{}", agent: str = "") -> None:
         now = time.time()
         self.execute(
-            "INSERT INTO sessions(id, title, cwd, source, caller, options, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            (session_id, title, cwd, source, caller, options, now, now),
+            "INSERT INTO sessions(id, title, cwd, source, caller, agent, options, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (session_id, title, cwd, source, caller, agent, options, now, now),
         )
 
     def get_session(self, session_id: str) -> dict | None:
@@ -931,13 +982,16 @@ class Database:
     def get_prompt_snapshot(self, session_id: str) -> dict | None:
         return self.one("SELECT * FROM system_prompt_snapshots WHERE session_id = ?", (session_id,))
 
-    def save_prompt_snapshot(self, session_id: str, prompt_id: int) -> None:
+    def save_prompt_snapshot(self, session_id: str, prompt_id: int, agent_sig: str = "") -> None:
+        """Point the session at a prompt version. `agent_sig` is the selected
+        agent's configuration fingerprint (ADR 0116): a session whose agent
+        changed recomposes instead of holding the old version."""
         self.execute(
-            "INSERT INTO system_prompt_snapshots(session_id, prompt_id, stale, updated_at) "
-            "VALUES(?, ?, 0, ?) "
+            "INSERT INTO system_prompt_snapshots(session_id, prompt_id, stale, updated_at, agent_sig) "
+            "VALUES(?, ?, 0, ?, ?) "
             "ON CONFLICT(session_id) DO UPDATE SET prompt_id = excluded.prompt_id, "
-            "stale = 0, updated_at = excluded.updated_at",
-            (session_id, prompt_id, time.time()))
+            "stale = 0, updated_at = excluded.updated_at, agent_sig = excluded.agent_sig",
+            (session_id, prompt_id, time.time(), agent_sig))
 
     def mark_prompt_snapshot_stale(self, session_id: str) -> None:
         """The session's own switches changed: its snapshot refreshes at once
@@ -1150,16 +1204,20 @@ class Database:
     def insert_task(self, task_id: str, instruction: str, cwd: str, caller: str,
                     session_id: str | None = None, mode: str = "task", timeout_s: float | None = None,
                     depends_on: list[dict] | None = None, attachments: list[str] | None = None,
-                    meta: dict | None = None) -> None:
+                    meta: dict | None = None, agent: str | None = None) -> None:
         """A task is one turn of a session. Without a session, it gets its own.
-        `attachments` are the ids of the images the message carries (ADR 0053)."""
+        `attachments` are the ids of the images the message carries (ADR 0053).
+        `agent` is the agent this turn runs under; omitted takes the session's
+        current one ('' = main agent), captured when the turn is enqueued."""
         if session_id is None:
             session_id = "s_" + task_id
             self.insert_session(session_id, cwd, "mcp", instruction[:60], caller)
+        session = self.get_session(session_id)
+        selected = agent if agent is not None else ((session or {}).get("agent") or "")
         self.execute(
-            "INSERT INTO tasks(id, session_id, mode, instruction, cwd, caller, status, created_at, timeout_s, "
-            "depends_on, attachments, meta) VALUES(?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
-            (task_id, session_id, mode, instruction, cwd, caller, time.time(), timeout_s,
+            "INSERT INTO tasks(id, session_id, mode, instruction, cwd, caller, agent, status, created_at, timeout_s, "
+            "depends_on, attachments, meta) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+            (task_id, session_id, mode, instruction, cwd, caller, selected, time.time(), timeout_s,
              json.dumps(depends_on or []), json.dumps(list(attachments or [])), json.dumps(meta or {}, ensure_ascii=False)),
         )
         self._turn_moved(session_id)

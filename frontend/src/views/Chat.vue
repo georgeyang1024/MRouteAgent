@@ -20,6 +20,10 @@ import ChangesDrawer from '../components/ChangesDrawer.vue'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
 import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
+import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMention, chipName, chipText, chipTitle,
+  completionList as agentCompletionList } from '../agentComplete'
+import AgentConfigCard from '../components/AgentConfigCard.vue'
+import { placePopup } from '../popupPos'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -189,7 +193,7 @@ const formError = ref('')
 // first, the project's second. `wide` would give a switch a row of its own
 // (none has one now); `off` marks a switch whose missing default means off
 // (the image switch, ADR 0053) rather than on.
-const generationConfigured = ref({ image: false, video: false })
+const generationAvailable = ref({ image: false, video: false })
 const NEW_SWITCHES = [
   { key: 'modify_exec', label: 'chat.modifyExecSwitch', hint: 'chat.modifyExecSwitchHint' },
   { key: 'bash_bg', label: 'chat.bashBgSwitch', hint: 'chat.bashBgSwitchHint' },
@@ -210,7 +214,7 @@ const NEW_SWITCHES = [
 // the MCP and Skills switches: each of those keeps a row of its own for its
 // list button. Its modify-and-execute switch says what changing it costs.
 const LISTED_SWITCHES = ['project_mcp', 'system_mcp', 'skills', 'system']
-const visibleNewSwitches = computed(() => NEW_SWITCHES.filter((s) => !s.key.endsWith('_gen') || generationConfigured.value[s.key === 'image_gen' ? 'image' : 'video']))
+const visibleNewSwitches = computed(() => NEW_SWITCHES.filter((s) => !s.key.endsWith('_gen') || generationAvailable.value[s.key === 'image_gen' ? 'image' : 'video']))
 const TUNE_SWITCHES = computed(() =>
   visibleNewSwitches.value
     .filter((s) => !LISTED_SWITCHES.includes(s.key))
@@ -243,7 +247,7 @@ function applyPreset(p) {
 // sort mode, 'm:<id>' = pinned to that model. A new session opens with the
 // system's current order (model_sort_chat). Both the new-session dialog and
 // the chat header use it, so they cannot drift apart.
-const form = reactive({ cwd: '', title: '', choice: '', lastModel: null, defaults: null, switches: {}, limits: limitsDraft() })
+const form = reactive({ cwd: '', title: '', choice: '', lastModel: null, defaults: null, switches: {}, limits: limitsDraft(), agent: '' })
 
 // The step limit and the compaction threshold of a conversation, as the
 // new-chat and settings dialogs edit them (ADR 0059): each is either a number
@@ -330,8 +334,11 @@ async function openCreate(cwd = '') {
   form.cwd = cwd
   form.title = ''
   form.choice = ''
+  form.agent = MAIN_AGENT_NAME
+  agentPreview.value = null
   form.defaults = null
   form.switches = {}
+  loadAgents(cwd)
   // A new conversation follows the chat defaults for its step limit and
   // compaction threshold until a value is set here (ADR 0059). Unlike the
   // switches, they do not depend on the folder: picking one keeps them.
@@ -347,27 +354,38 @@ async function openCreate(cwd = '') {
     : 'auto:' + (defaultChatOrder.value || sortMode.value || 'high')
 }
 
-// The folder was typed or picked: the switches it hands down come with it.
+// The folder was typed or picked: the switches it hands down come with it,
+// and so do the agents that folder can offer.
 watch(() => form.cwd, () => {
   clearTimeout(cwdTimer)
   cwdTimer = setTimeout(loadDefaults, 250)
+  form.agent = MAIN_AGENT_NAME
+  agentPreview.value = null
+  loadAgents(form.cwd.trim())
 })
 
 async function createSession() {
-  if (!form.choice) return // the system's choice has not arrived yet
+  const useAgent = form.agent && form.agent !== MAIN_AGENT_NAME
+  if (!useAgent && !form.choice) return // the system's choice has not arrived yet
   formError.value = ''
   const body = { cwd: form.cwd.trim() }
   if (form.title.trim()) body.title = form.title.trim() // empty: the first message titles it
-  Object.assign(body, choiceBody(form.choice))
-  if (form.defaults) {
-    for (const s of visibleNewSwitches.value) {
-      if (!!form.switches[s.key] !== !!form.defaults[s.key]) body[s.key] = !!form.switches[s.key]
+  if (useAgent) {
+    // A conversation with an agent: the agent replaces the switch and limit
+    // block and applies its own model (spec 0116 §6), so none of them is sent.
+    body.agent = form.agent
+  } else {
+    Object.assign(body, choiceBody(form.choice))
+    if (form.defaults) {
+      for (const s of visibleNewSwitches.value) {
+        if (!!form.switches[s.key] !== !!form.defaults[s.key]) body[s.key] = !!form.switches[s.key]
+      }
+      // The step limit and compaction threshold: a value of the conversation's
+      // own is sent, following the default is not (ADR 0059). 0 steps lifts the cap.
+      const limits = limitsBody(form.limits)
+      if (limits.max_steps !== null) body.max_steps = limits.max_steps
+      if (limits.compaction_threshold !== null) body.compaction_threshold = limits.compaction_threshold
     }
-    // The step limit and compaction threshold: a value of the conversation's
-    // own is sent, following the default is not (ADR 0059). 0 steps lifts the cap.
-    const limits = limitsBody(form.limits)
-    if (limits.max_steps !== null) body.max_steps = limits.max_steps
-    if (limits.compaction_threshold !== null) body.compaction_threshold = limits.compaction_threshold
   }
   try {
     const created = await api.post('/sessions', body)
@@ -534,6 +552,159 @@ async function setModel(e) {
   }
 }
 
+// -- the agent this conversation runs under (spec 0116) -------------------------
+// The conversation remembers one agent ('' = the main agent); it applies from
+// the next turn on, and while a turn is running the turn keeps its own. The
+// list comes from the working directory (project agents first, then the
+// system ones); the main agent is always the first entry.
+const agentCandidates = ref([])
+const agentsReady = ref(false) // the fetch has settled, success or failure
+const agentMenu = ref(false) // the chip's popup: the same list the "@" popup shows
+const agentSlot = ref(null) // the chip and its popup, so a click outside closes the popup
+const agentOptions = computed(() => [
+  { name: MAIN_AGENT_NAME, label: t('chat.agentMain'), icon: '🤖', description: t('chat.agentMainHint'),
+    source: 'main', status: 'ok', error: '' },
+  ...agentCandidates.value.map((a) => ({
+    name: a.name, label: a.name, icon: a.icon || '🤖', description: a.description || '',
+    model: a.model, source: a.source, status: a.ok ? 'ok' : 'error',
+    error: (a.errors || []).join('; '), notes: a.notes || [],
+  })),
+])
+// The same line in the "@" list and the chip popup: a defined model, or the
+// system setting for the main agent (which has no model of its own).
+function agentListModel(a) {
+  return agentModelText(a.model, { system: t('chat.agentSourceSys'), model: t('chat.agentListModel'),
+    random: t('chat.agentModelRandom'), auto: (order) => t('chat.autoOrder_' + order) })
+}
+async function loadAgents(cwd) {
+  try {
+    const r = await api.get('/agents?' + new URLSearchParams({ cwd: cwd || session.value?.cwd || '' }))
+    agentCandidates.value = r.items || []
+  } catch {
+    agentCandidates.value = []
+  } finally {
+    agentsReady.value = true
+    if (agentMenu.value) placeAgentMenu() // 列表到了弹层会长高，重新定位一次
+  }
+}
+// 胶囊弹层（ADR 0116 §6，2026-12-11 补）：固定定位按胶囊锚点计算并收敛进视口，
+// 不参与输入框容器的布局，不再把页面撑长；箭头指向胶囊。位置计算在 popupPos 纯函数里。
+const agentMenuStyle = ref({})
+const agentMenuPlacement = ref('top')
+function placeAgentMenu() {
+  const chip = agentSlot.value?.querySelector('.agent-chip')
+  const menuEl = agentSlot.value?.querySelector('.agent-menu')
+  if (!chip || !menuEl) return
+  const a = chip.getBoundingClientRect()
+  const m = menuEl.getBoundingClientRect()
+  const pos = placePopup({ left: a.left, top: a.top, width: a.width, height: a.height },
+    { width: m.width, height: m.height }, { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight })
+  agentMenuStyle.value = {
+    left: pos.left + 'px', top: pos.top + 'px',
+    '--agent-caret-x': pos.caret + 'px',
+  }
+  agentMenuPlacement.value = pos.placement
+}
+function onDocScrollReposition() { if (agentMenu.value) placeAgentMenu() }
+// The selected agent as the header, the list and the chip show it: '' means
+// the main agent, so nothing is shown for it.
+const agentInfo = computed(() => session.value?.agent_info || null)
+const sessionIsAgent = computed(() => !!(session.value && session.value.agent))
+const agentLabel = computed(() => (agentInfo.value && agentInfo.value.name
+  ? chipText(agentInfo.value) : `🤖 ${t('chat.agentMain')}`))
+// A broken agent (file gone or invalid) shows in red; the next turn fails on it.
+const agentBroken = computed(() => !!agentInfo.value && agentInfo.value.status !== 'ok')
+const agentTitle = computed(() => chipTitle(agentInfo.value, t('chat.agentMain'),
+  { missing: t('chat.agentMissing'), error: t('chat.agentInvalid') }))
+
+// "@" completion: the same interaction as the "/" skill popup (ADR 0090), on
+// its own trigger — a mention at the start of the message or after whitespace.
+const agentCompletion = computed(() => agentCompletionList(draft.value, agentOptions.value))
+const agentActive = ref(0)
+const agentDismissed = ref(null) // Esc closes it until the typed name changes again
+const agentOpen = computed(() => !!(agentCompletion.value && agentCompletion.value.query !== agentDismissed.value))
+watch(() => agentCompletion.value?.query, () => { agentActive.value = 0 })
+watch(draft, (d) => { if (agentQuery(d) === null) agentDismissed.value = null })
+watch(agentOpen, (open) => { if (open && !agentsReady.value) loadAgents() })
+const agentMenuEl = ref(null)
+watch(agentActive, () => nextTick(() => {
+  agentMenuEl.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
+}))
+
+// Switching the conversation's agent: the person's "next turn on" choice. The
+// service also applies the agent's model silently and refuses session switches
+// while an agent is selected, so the panel re-reads the session afterwards.
+async function switchAgent(name) {
+  try {
+    await api.put('/sessions/' + props.id, { agent: name === MAIN_AGENT_NAME ? '' : name })
+    await loadSession()
+    await loadList()
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+}
+// One pick from either list: through "@" the typed mention goes (the rest of
+// the message stays); through the chip nothing in the editor changes.
+async function pickAgent(name) {
+  const typing = agentCompletion.value !== null
+  agentMenu.value = false
+  if (typing) {
+    const { text, caret } = applyAgentMention(draft.value)
+    agentDismissed.value = null
+    draft.value = text
+    nextTick(() => {
+      editor.value?.focus()
+      editor.value?.setSelectionRange(caret, caret)
+    })
+  }
+  await switchAgent(name)
+}
+async function openAgentMenu() {
+  agentMenu.value = !agentMenu.value
+  if (!agentMenu.value) return
+  if (!agentsReady.value) loadAgents()
+  await nextTick()
+  placeAgentMenu()
+}
+// The keys an open "@" list takes over, as the skill popup does; false leaves
+// the key its native job (so Enter with no match still sends the plain text).
+function takeAgentKey(e) {
+  const action = keyAction(e.key)
+  if (!action) return false
+  e.preventDefault()
+  if (action === 'up' || action === 'down') {
+    agentActive.value = moveActive(agentCompletion.value.items.length, agentActive.value, action === 'up' ? -1 : 1)
+  } else if (action === 'confirm') {
+    const item = agentCompletion.value.items[agentActive.value]
+    if (item) pickAgent(item.name)
+  } else if (action === 'close') {
+    agentDismissed.value = agentCompletion.value.query
+  }
+  return true
+}
+
+// The read-only actual configuration of one agent, for the dialogs (spec 0116
+// §6): the per-key value and where it comes from, the limits and the tool
+// names. The model may still be changed in the picker beside the editor, which
+// is why it is not listed as locked. Kept free of the browser's own state so a
+// dialog can show an agent that is not selected yet (the new-conversation one).
+const agentPreview = ref(null) // { name, config, error }
+async function loadAgentPreview(name, cwd) {
+  if (!name || name === MAIN_AGENT_NAME) {
+    agentPreview.value = null
+    return
+  }
+  try {
+    agentPreview.value = await api.get(`/agents/${encodeURIComponent(name)}?` +
+      new URLSearchParams({ cwd: cwd || '', slot: 'chat' }))
+  } catch (e) {
+    agentPreview.value = { name, config: null, brief: { name, status: 'error', error: e.message } }
+  }
+}
+// The actual-configuration cards (new-conversation dialog, session settings
+// dialog) are the shared AgentConfigCard: agent-defined keys flat, the keys
+// that follow the system folded into one row (ADR 0116 §6).
 // A message that would certainly fail is refused with a dialog before it is sent:
 // the pinned model is gone, disabled or cooling down, or the context is already past
 // its window. A full model (concurrency) is not refused: the turn waits for a slot.
@@ -574,7 +745,7 @@ const ocr = ref(null) // { available, install }
 async function loadGeneration() {
   try {
     const cards = await api.get('/generation')
-    generationConfigured.value = { image: !!cards.find((x) => x.kind === 'image' && x.configured), video: !!cards.find((x) => x.kind === 'video' && x.configured) }
+    generationAvailable.value = { image: !!cards.find((x) => x.kind === 'image' && x.available), video: !!cards.find((x) => x.kind === 'video' && x.available) }
   } catch {}
 }
 async function loadOcr() {
@@ -615,6 +786,18 @@ function openSubDialog(which) {
   else if (which === 'sysmcp') loadSystemMcp() // fresh state every time
   else loadSkills() // fresh list every time the pane opens
 }
+// The settings dialog's agent dropdown: picking a name switches the
+// conversation to it at once, the same "next turn on" choice the composer's
+// chip makes; the card below follows the reloaded session. Back on the main
+// agent the dialog's own form returns, re-read from the reloaded session.
+async function tuneAgent(e) {
+  await switchAgent(e.target.value)
+  if (!sessionIsAgent.value) {
+    resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null)
+    loadDraft()
+  }
+}
+
 // A new scheduled task for this session: the "+" menu only creates one. The
 // existing ones are listed, and cancelled, in the activity dialog (ADR 0034).
 const schedError = ref('')
@@ -910,6 +1093,7 @@ function actMeta(row) {
 
 function openTuning() {
   tuning.value = true
+  loadAgents(session.value?.cwd || '')
   titleDraft.value = session.value?.title || ''
   // 0 steps stays 0: it means no limit
   resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null)
@@ -941,6 +1125,7 @@ function openSchedulesPane() {
 }
 function closeMenuOutside(e) {
   if (menu.value && !menuBox.value?.contains(e.target)) menu.value = ''
+  if (agentMenu.value && !agentSlot.value?.contains(e.target)) agentMenu.value = false
 }
 // Use a skill for the message: "/name" goes to its start, replacing a slash
 // command that is already there. The service attaches that skill's
@@ -1041,12 +1226,18 @@ async function refreshSession() {
 async function saveTuning(force = false) {
   const title = titleDraft.value.trim()
   if (title !== (session.value.title || '')) await rename()
-  const patch = Object.fromEntries(CACHE_SWITCHES.filter((k) => k !== 'skills_off').map((k) => [k, tuneDraft.value[k]]))
-  patch.skills_off = [...tuneDraft.value.skills_off].sort()
-  // The step limit and compaction threshold are not cache switches (ADR 0032,
-  // 0059) but they are part of the draft: null follows the chat default, a
-  // number is the conversation's own (0 steps lifts the cap).
-  Object.assign(patch, limitsBody(tuneLimits))
+  // With an agent selected the switches and the single-turn limits come from
+  // its configuration — the service refuses them on the session (spec 0116),
+  // so saving then only renames (and marks) the conversation.
+  const patch = {}
+  if (!sessionIsAgent.value) {
+    Object.assign(patch, Object.fromEntries(CACHE_SWITCHES.filter((k) => k !== 'skills_off').map((k) => [k, tuneDraft.value[k]])))
+    patch.skills_off = [...tuneDraft.value.skills_off].sort()
+    // The step limit and compaction threshold are not cache switches (ADR 0032,
+    // 0059) but they are part of the draft: null follows the chat default, a
+    // number is the conversation's own (0 steps lifts the cap).
+    Object.assign(patch, limitsBody(tuneLimits))
+  }
   const commit = async () => {
     saving.value = true
     try {
@@ -1911,6 +2102,8 @@ function onScroll() {
 let stopAll, tick
 onMounted(() => {
   document.addEventListener('pointerdown', closeMenuOutside)
+  document.addEventListener('scroll', onDocScrollReposition, true) // 胶囊弹层开着时跟随锚点
+  window.addEventListener('resize', onDocScrollReposition)
   document.addEventListener('pointerdown', closeCtxOutside)
   document.addEventListener('keydown', onCtxKey)
   window.addEventListener('resize', fitPinnedText) // a refit keeps head and tail visible
@@ -1933,6 +2126,8 @@ onMounted(() => {
 })
 onUnmounted(() => {
   document.removeEventListener('pointerdown', closeMenuOutside)
+  document.removeEventListener('scroll', onDocScrollReposition, true)
+  window.removeEventListener('resize', onDocScrollReposition)
   document.removeEventListener('pointerdown', closeCtxOutside)
   document.removeEventListener('keydown', onCtxKey)
   window.removeEventListener('resize', fitPinnedText)
@@ -2127,6 +2322,7 @@ function onKey(e) {
     e.preventDefault()
     return
   }
+  if (agentOpen.value && !e.isComposing && takeAgentKey(e)) return
   if (completionOpen.value && !e.isComposing && takeCompletionKey(e)) return
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
@@ -2460,6 +2656,10 @@ async function confirmPurge() {
               <div class="title">{{ s.title || t('chat.untitled') }}</div>
               <div class="meta">
                 <span v-if="s.marker" class="sess-marker">{{ s.marker }}</span>
+                <!-- 本对话的 agent（ADR 0116）：列表行同款胶囊，主 agent 不显示，坏了转红 -->
+                <span v-if="s.agent" class="agent-chip" :class="{ err: s.agent_info && s.agent_info.status !== 'ok' }" :title="s.agent_info?.name || s.agent">
+                  <span class="nm">{{ (s.agent_info?.icon || '🤖') + ' ' + chipName(s.agent_info?.name || s.agent) + (s.agent_info && s.agent_info.status !== 'ok' ? ' ⚠' : '') }}</span>
+                </span>
                 <span class="tok-pct">💬 {{ t('chat.turnsCount', { n: s.turns }) }}</span>
                 <span v-if="s.context_window" class="tok-pct" :class="{ hot: s.context_tokens / s.context_window >= (s.compaction_threshold ?? 0.85) }">
                   🧮 {{ (s.context_tokens / s.context_window * 100).toFixed(1) }}%
@@ -2491,6 +2691,7 @@ async function confirmPurge() {
           <div style="min-width: 0; flex: 1">
             <div class="row" style="flex-wrap: nowrap">
               <strong class="ellipsis">{{ session.title || t('chat.untitled') }}</strong>
+              <span v-if="session.agent" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle"><span class="nm">{{ agentLabel }}</span></span>
               <span v-if="streamDown" class="conn-down">⚠ {{ t('common.reconnecting') }}</span>
             </div>
             <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
@@ -2564,6 +2765,18 @@ async function confirmPurge() {
                 </button>
               </template>
               <p v-else class="muted small" style="margin: 6px">{{ skillsReady ? (skills.length ? t('chat.skillCompleteEmpty') : t('chat.noSkills')) : t('chat.skillCompleteLoading') }}</p>
+            </div>
+            <!-- @ 补全的 agent 列表（spec 0116）：同一套交互，确认即切换会话的 agent -->
+            <div v-if="agentOpen" ref="agentMenuEl" class="skill-menu" role="listbox">
+              <template v-if="agentCompletion.items.length">
+                <button v-for="(a, i) in agentCompletion.items" :key="a.name" type="button" role="option" class="plus-item"
+                        :class="{ active: i === agentActive }" :title="a.status === 'error' ? a.error : a.description"
+                        @mousedown.prevent="pickAgent(a.name)">
+                  <span class="plus-icon">{{ a.icon }}</span>
+                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span class="small muted"> · {{ agentListModel(a) }}</span></span></span>
+                </button>
+              </template>
+              <p v-else class="muted small" style="margin: 6px">{{ t('chat.agentCompleteEmpty') }}</p>
             </div>
             <div v-if="voice.phase" class="voice-box" :class="voice.phase" role="status" aria-live="polite">
               <span class="voice-mic">🎤</span>
@@ -2662,6 +2875,22 @@ async function confirmPurge() {
               <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
               <div class="meter"><div :class="{ hot: context.pct >= 85 }" :style="{ width: context.pct + '%' }"></div></div>
             </div>
+            <!-- agent 胶囊（spec 0116）：始终在模型下拉左边，主 agent 时灰态，点开与 @ 同一份列表 -->
+            <div ref="agentSlot" class="agent-slot">
+              <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
+                      aria-haspopup="menu" :aria-expanded="agentMenu" @click="openAgentMenu">
+                <span class="nm">{{ agentLabel }}</span>
+              </button>
+              <div v-if="agentMenu" class="plus-menu agent-menu" :class="agentMenuPlacement" :style="agentMenuStyle" role="menu">
+                <button v-for="a in agentOptions" :key="a.name" type="button" role="menuitem" class="plus-item"
+                        :title="a.status === 'error' ? a.error : a.description" @click="pickAgent(a.name)">
+                  <span class="plus-icon">{{ a.icon }}</span>
+                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span class="small muted"> · {{ agentListModel(a) }}</span></span></span>
+                  <span v-if="a.name === (session.agent || MAIN_AGENT_NAME)" class="small muted">{{ t('chat.agentCurrent') }}</span>
+                  <span v-else-if="a.source !== 'main'" class="small muted">{{ t(a.source === 'project' ? 'chat.agentSrcProject' : 'chat.agentSrcSystem') }}</span>
+                </button>
+              </div>
+            </div>
             <label class="model-pick" :title="t('chat.sessionModel')">
               <span class="small muted">{{ t('chat.modelLabel') }}</span>
               <select
@@ -2709,6 +2938,21 @@ async function confirmPurge() {
         <span>{{ t('chat.infoName') }}</span>
         <input type="text" v-model="form.title" :placeholder="t('chat.untitled')" maxlength="200" />
       </label>
+      <!-- 选 agent（spec 0116 §6）：选中后它接管模型/开关/限额，卡片列出实际配置；选回 main 恢复原表单 -->
+      <label class="field" :title="t('chat.agentPickHint')">
+        <span>{{ t('chat.agentLabel') }}</span>
+        <select v-model="form.agent" @change="loadAgentPreview(form.agent, form.cwd.trim())">
+          <option v-for="a in agentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
+        </select>
+      </label>
+      <template v-if="form.agent !== MAIN_AGENT_NAME">
+        <p v-if="agentPreview && agentPreview.brief?.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
+          ⚠ {{ agentPreview.brief?.error || t('chat.agentInvalid') }}
+        </p>
+        <AgentConfigCard v-else-if="agentPreview?.config?.keys && Object.keys(agentPreview.config.keys).length" :config="agentPreview.config" />
+        <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
+      </template>
+      <template v-else>
       <label class="field" :title="t('chat.sessionModel')">
         <span>{{ t('chat.modelLabel') }}</span>
         <select v-model="form.choice" :disabled="!form.choice">
@@ -2756,6 +3000,7 @@ async function confirmPurge() {
         <p v-if="!hasVisionModel" class="warn-line">⚠ {{ t('chat.visionNoModel') }}</p>
         <p v-if="ocr" class="hint">{{ ocr.available ? t('chat.ocrOn') : t('chat.ocrOff') }}<code v-if="!ocr.available" class="mono">{{ ocr.install }}</code></p>
       </div>
+      </template>
       <p v-if="formError" class="error-text">{{ formError }}</p>
       <div class="row">
         <span class="spacer"></span>
@@ -2964,6 +3209,22 @@ async function confirmPurge() {
         <span>{{ t('chat.infoName') }}</span>
         <input type="text" v-model="titleDraft" :placeholder="t('chat.untitled')" maxlength="200" />
       </label>
+      <!-- 本对话的 agent（spec 0116 §6）：选了 agent 时开关与限额由它的配置接管，
+           下面只列实际配置卡片；选回 main 恢复原表单。换下拉即换 agent（下一轮生效）。 -->
+      <label class="field" :title="t('chat.agentPickHint')">
+        <span>{{ t('chat.agentLabel') }}</span>
+        <select :value="session.agent || MAIN_AGENT_NAME" @change="tuneAgent($event)">
+          <option v-for="a in agentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
+        </select>
+      </label>
+      <template v-if="sessionIsAgent">
+        <p v-if="agentInfo && agentInfo.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
+          ⚠ {{ agentInfo.error || t('chat.agentInvalid') }}
+        </p>
+        <AgentConfigCard v-else-if="session.agent_config?.keys && Object.keys(session.agent_config.keys).length" :config="session.agent_config" />
+        <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
+      </template>
+      <template v-else>
       <!-- The step limit and compaction threshold, 1:2, under one "follow default" (ADR 0059). -->
       <div class="row limits-row">
         <label class="field" :title="t('chat.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
@@ -3029,6 +3290,7 @@ async function confirmPurge() {
           {{ paths.mcp_json }}<span v-if="!paths.mcp_json_exists" class="hint"> · {{ t('chat.pathsMcpJsonMissing') }}</span>
         </dd>
       </dl>
+      </template>
       <!-- sub-dialog: the list behind one of the switches, so the main dialog
            stays short no matter how many entries the project declares -->
       <div v-if="subDialog" class="modal-mask fit" @click.self="subDialog = ''">

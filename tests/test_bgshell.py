@@ -267,7 +267,7 @@ def test_prompt_migration_adds_the_variable(db, tmp_path):
     assert text.index("Shell: bash") < text.index("<background_shells>")  # after {shell}
 
 
-# -- the completion delivery (ADR 0114) ---------------------------------------
+# -- run_then: the start that carries on when the command ends (ADR 0117) ---
 
 @pytest.fixture
 def deliveries(monkeypatch):
@@ -278,86 +278,138 @@ def deliveries(monkeypatch):
 
 
 @pytest.fixture
-def trio_on():
-    """The trio with the notify parameter available (ADR 0114)."""
-    tools = bgshell.background_tools({}, notify=True)
+def then_on():
+    """The platform's background family with the run_then tool:
+    (start, query, kill, then, prefix)."""
+    tools = bgshell.background_tools({}, run_then=True)
     if not tools:
         pytest.skip("no shell on this platform can run in the background")
     by_name = {t.name: t for t in tools}
     prefix = tools[0].name[:-len("_background")]
-    return (by_name[f"{prefix}_background"], by_name[f"{prefix}_output"], by_name[f"{prefix}_kill"], prefix)
+    return (by_name[f"{prefix}_background"], by_name[f"{prefix}_output"], by_name[f"{prefix}_kill"],
+            by_name[f"{prefix}_run_then"], prefix)
 
 
-async def test_notify_delivers_once_on_exit(trio_on, tmp_path, deliveries):
-    start, query, kill, prefix = trio_on
+async def _ended(bid: str, session: str = "s_test", timeout: float = 15) -> None:
+    """Wait for a shell to end without querying it: the delivery has gone out
+    by the time its status is no longer running."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        entry = bgshell._registry.get(session, {}).get(bid)
+        if entry is None or entry.status != "running":
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"{bid} is still running")
+
+
+async def test_run_then_delivers_once_on_exit(then_on, tmp_path, deliveries):
+    start, query, kill, then, prefix = then_on
     ctx = _ctx(tmp_path)
-    out = await start.handler({"command": _echo(prefix, "hello-bg"), "notify": True}, ctx)
+    out = await then.handler({"command": _echo(prefix, "hello-bg"),
+                              "continue_with": "把结果写进报告"}, ctx)
     bid = out.splitlines()[0]
-    assert "sent back into this conversation" in out  # the launch says so at once
+    assert bid.startswith("bg_") and "comes back to you as a message" in out
+    assert "把结果写进报告" in out  # the launch repeats what will come back
     await query.handler({"id": bid, "wait_s": 10}, ctx)
     assert len(deliveries) == 1
     sid, text, kw = deliveries[0]
     assert sid == "s_test" and kw.get("caller") == bgshell.DELIVERY_CALLER
-    assert bid in text and "exited with code 0" in text and "hello-bg" in text
-    assert "echo" not in text  # the command itself is not echoed back
+    assert bid in text and "要接着做的事：把结果写进报告" in text
+    assert "结果码：exited 0" in text and "hello-bg" in text
+    assert "echo" not in text and "Write-Output" not in text  # the command itself is not echoed back
     await kill.handler({"id": bid}, ctx)  # already ended: no second delivery
     assert len(deliveries) == 1
 
 
-async def test_no_notify_never_delivers(trio_on, tmp_path, deliveries):
-    start, query, kill, prefix = trio_on
+async def test_a_plain_background_shell_never_delivers(then_on, tmp_path, deliveries):
+    start, query, kill, then, prefix = then_on
     ctx = _ctx(tmp_path)
     out = await start.handler({"command": _echo(prefix, "plain")}, ctx)
     bid = out.splitlines()[0]
-    assert "sent back" not in out
+    assert "comes back to you as a message" not in out
     await query.handler({"id": bid, "wait_s": 10}, ctx)
     assert deliveries == []
 
 
-async def test_kill_delivers_the_end(trio_on, tmp_path, deliveries):
-    start, query, kill, prefix = trio_on
+async def test_the_delivery_copies_the_output_and_takes_none(then_on, tmp_path, deliveries):
+    """The message is queued behind the running turn, so the query that comes
+    before it must still see everything (ADR 0117)."""
+    start, query, kill, then, prefix = then_on
     ctx = _ctx(tmp_path)
-    out = await start.handler({"command": _linger(prefix), "notify": True}, ctx)
+    out = await then.handler({"command": _echo(prefix, "still-here"),
+                              "continue_with": "接着干"}, ctx)
+    bid = out.splitlines()[0]
+    await _ended(bid)  # it ended on its own; nobody has queried it yet
+    assert len(deliveries) == 1 and "still-here" in deliveries[0][1]
+    text = await query.handler({"id": bid}, ctx)  # the query after the delivery loses nothing
+    assert "still-here" in text and "exited with code 0" in text
+
+
+async def test_kill_delivers_the_end(then_on, tmp_path, deliveries):
+    start, query, kill, then, prefix = then_on
+    ctx = _ctx(tmp_path)
+    out = await then.handler({"command": _linger(prefix), "continue_with": "收尾"}, ctx)
     bid = out.splitlines()[0]
     await kill.handler({"id": bid}, ctx)
     assert len(deliveries) == 1
     sid, text, _ = deliveries[0]
-    assert bid in text and "killed" in text
+    assert bid in text and "结果码：killed" in text and "要接着做的事：收尾" in text
 
 
-async def test_a_person_kill_delivers_too(trio_on, tmp_path, deliveries):
-    start, query, kill, prefix = trio_on
+async def test_a_person_kill_delivers_too(then_on, tmp_path, deliveries):
+    start, query, kill, then, prefix = then_on
     ctx = _ctx(tmp_path)
-    out = await start.handler({"command": _echo(prefix, "from-above"), "notify": True}, ctx)
+    out = await then.handler({"command": f"{_echo(prefix, 'from-above')}; {_linger(prefix)}",
+                              "continue_with": "换个办法"}, ctx)
     bid = out.splitlines()[0]
     await bgshell.kill("s_test", bid)
     assert len(deliveries) == 1
-    assert "from-above" in deliveries[0][1]
+    text = deliveries[0][1]
+    assert "from-above" in text and "结果码：killed" in text
+    later = await query.handler({"id": bid}, ctx)  # the model's unread output is still its own
+    assert "from-above" in later
 
 
-async def test_notify_without_the_switch_is_rejected(trio, tmp_path, deliveries):
-    start, query, kill, prefix = trio
+async def test_notify_on_the_start_tool_is_rejected(then_on, tmp_path, deliveries):
+    """The old parameter is not silently ignored: a model that still says
+    `notify` is told where the delivery went (ADR 0117)."""
+    start, query, kill, then, prefix = then_on
     assert "notify" not in start.parameters["properties"]  # the schema hides it
     ctx = _ctx(tmp_path)
-    with pytest.raises(ToolError, match="does not take notify"):
+    with pytest.raises(ToolError, match="does not take `notify`"):
         await start.handler({"command": _echo(prefix, "nope"), "notify": True}, ctx)
-    assert deliveries == []  # nothing was started, nothing was delivered
-    assert "notify" in bgshell.background_tools({}, notify=True)[0].parameters["properties"]
+    assert deliveries == [] and not bgshell._registry.get("s_test")
 
 
-async def test_kill_session_leaves_no_delivery(trio_on, tmp_path, deliveries):
-    start, query, kill, prefix = trio_on
+async def test_continue_with_is_required_and_bounded(then_on, tmp_path, deliveries):
+    start, query, kill, then, prefix = then_on
     ctx = _ctx(tmp_path)
-    await start.handler({"command": _linger(prefix), "notify": True}, ctx)
+    assert then.parameters["required"] == ["command", "continue_with"]
+    with pytest.raises(ToolError, match="`continue_with` is required"):
+        await then.handler({"command": _echo(prefix, "x")}, ctx)
+    with pytest.raises(ToolError, match="`continue_with` is required"):
+        await then.handler({"command": _echo(prefix, "x"), "continue_with": "   "}, ctx)
+    with pytest.raises(ToolError, match="at most 1000"):
+        await then.handler({"command": _echo(prefix, "x"), "continue_with": "长" * 1001}, ctx)
+    assert deliveries == [] and not bgshell._registry.get("s_test")  # nothing was started
+    out = await then.handler({"command": _echo(prefix, "x"), "continue_with": "长" * 1000}, ctx)
+    assert out.startswith("bg_")
+
+
+async def test_kill_session_leaves_no_delivery(then_on, tmp_path, deliveries):
+    start, query, kill, then, prefix = then_on
+    ctx = _ctx(tmp_path)
+    await then.handler({"command": _linger(prefix), "continue_with": "接着干"}, ctx)
     await bgshell.kill_session("s_test")  # the session is gone; nobody is left to wake
     assert deliveries == []
 
 
-def test_prompt_section_carries_the_delivery_bullet():
+def test_prompt_section_carries_the_run_then_bullet():
     names = ["read", "bash_background", "bash_output", "bash_kill"]
-    assert "notify" not in bgshell.prompt_section(names)
-    text = bgshell.prompt_section(names, notify=True)
-    assert "`notify: true`" in text and "sent back into this conversation" in text
+    assert "run_then" not in bgshell.prompt_section(names)
+    text = bgshell.prompt_section(names + ["bash_run_then"])
+    assert "bash_run_then" in text and "`continue_with`" in text
+    assert "come back into this conversation as a message" in text
 
 
 def _agent_tools(agent, session, settings, tmp_path):
@@ -365,10 +417,10 @@ def _agent_tools(agent, session, settings, tmp_path):
     return agent.toolset(session, settings, ctx)[0]
 
 
-async def test_the_switches_gate_notify(db, tmp_path):
-    """A chat turn has notify when its scheduled-task switch is on; a task turn
-    always does, behind the task setting that already gates the trio (ADR 0114).
-    A stray parameter comes back as a tool error, not a started shell."""
+async def test_the_switches_gate_run_then(db, tmp_path):
+    """A chat turn has the run_then tool when its scheduled-task switch is on;
+    a task turn always does, behind the task setting that already gates the
+    trio (ADR 0117)."""
     agent = _agent(db)
     settings = dict(DEFAULT_SETTINGS)
     chat = {"source": "chat", "options": json.dumps({})}
@@ -377,14 +429,22 @@ async def test_the_switches_gate_notify(db, tmp_path):
     prefix = next(n for n in _agent_tools(agent, chat, settings, tmp_path) if n.endswith("_background"))
     prefix = prefix[:-len("_background")]
 
-    async def start_with(row, notify=True):
+    async def start_with(row):
         ctx = ToolContext(cwd=str(tmp_path), settings=settings, task={"session_id": "s_x"})
         handlers, _ = agent.toolset(row, settings, ctx)
-        return await handlers[f"{prefix}_background"]({"command": _echo(prefix, "x"), "notify": notify})
+        return handlers, await handlers[f"{prefix}_run_then"](
+            {"command": _echo(prefix, "x"), "continue_with": "接着干"})
 
-    out = (await start_with(chat))[0]  # schedules on: the parameter is there
-    assert out.startswith("bg_") and "sent back into this conversation" in out
-    err = (await start_with(quiet))[0]  # the scheduled-task switch is off
-    assert not err.startswith("bg_") and "does not take notify" in err
-    out = (await start_with(task))[0]  # a task turn: always available
-    assert out.startswith("bg_") and "sent back into this conversation" in out
+    handlers, out = await start_with(chat)  # schedules on: the tool is there
+    assert f"{prefix}_run_then" in handlers
+    assert out[0].startswith("bg_") and "comes back to you as a message" in out[0]
+
+    quiet_handlers = _agent_tools(agent, quiet, settings, tmp_path)  # the switch is off
+    assert f"{prefix}_run_then" not in quiet_handlers
+    ctx = ToolContext(cwd=str(tmp_path), settings=settings, task={"session_id": "s_x"})
+    err = (await quiet_handlers[f"{prefix}_background"](
+        {"command": _echo(prefix, "x"), "notify": True}))[0]
+    assert not err.startswith("bg_") and "does not take `notify`" in err
+
+    handlers, out = await start_with(task)  # a task turn: always available
+    assert f"{prefix}_run_then" in handlers and out[0].startswith("bg_")

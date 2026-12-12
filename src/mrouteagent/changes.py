@@ -478,6 +478,19 @@ def repo_root(cwd: str) -> str | None:
     return proc.stdout.decode("utf-8", "replace").strip() or None if proc.returncode == 0 else None
 
 
+def _content_changed_paths(root: str) -> set[str] | None:
+    """相对 HEAD 有内容改动的路径（忽略 CR 行尾差异）；一次 git 调用取齐。
+    跨 WSL/Windows checkout 的文件会整篇变成 CRLF，git 认作改动但内容没变，
+    这类文件不该出现在仓库改动抽屉里。查询失败返回 None（不过滤，保持原样）。"""
+    try:
+        proc = _git(root, "diff", "HEAD", "--ignore-cr-at-eol", "--name-only", "-z")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {p for p in proc.stdout.decode("utf-8", "replace").split("\0") if p}
+
+
 def git_changes(db, session_id: str) -> dict:
     """工作区全部未忽略改动：已跟踪（暂存/未暂存）与未跟踪文件，含 diff 文本。"""
     session = db.get_session(session_id)
@@ -491,6 +504,7 @@ def git_changes(db, session_id: str) -> dict:
     except (OSError, subprocess.TimeoutExpired):
         return {"repo": False, "root": root, "files": []}
     files: list[dict] = []
+    changed = _content_changed_paths(root)
     tokens = status.stdout.decode("utf-8", "replace").split("\0")
     i = 0
     while i < len(tokens):
@@ -503,11 +517,14 @@ def git_changes(db, session_id: str) -> dict:
             i += 2
         else:
             i += 1
+        untracked = xy == "??"
+        # 未跟踪文件没有 HEAD 基线可比，照列；已跟踪文件只有 CR 行尾差异时不列。
+        if not untracked and changed is not None and path not in changed:
+            continue
         if "R" in xy or "C" in xy:
             staged = True
         else:
             staged = xy[0] not in " ?!"
-        untracked = xy == "??"
         files.append(_git_file_view(root, path, staged=staged, untracked=untracked))
     return {"repo": True, "root": root, "files": files}
 

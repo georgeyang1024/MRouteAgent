@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ADR 0116 原型 · 多 agent（v3.2）</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --border: #dfe3e8; --text: #1c2430; --muted: #66707d;
+  --accent: #2f6fde; --accent-text: #ffffff; --code-bg: #f1f3f6;
+  --ok: #1a7f4b; --ok-bg: #e3f5ea; --err: #c0392b; --err-bg: #fdecea;
+  --warn: #9a6400; --warn-bg: #fff4d6; --info: #2f6fde; --info-bg: #e6eefc; --idle: #5b6572; --idle-bg: #eceff3;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c; --panel: #1c2027; --border: #2e343d; --text: #e3e7ec; --muted: #98a2ae;
+    --accent: #5b93f5; --accent-text: #0e1116; --code-bg: #242a33;
+    --ok: #5fd08f; --ok-bg: #173424; --err: #f08a7e; --err-bg: #3b1c19;
+    --warn: #e8b84e; --warn-bg: #3a2e12; --info: #7fb0ff; --info-bg: #1a2a45; --idle: #a3adb9; --idle-bg: #2a303a;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5;
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+pre {
+  background: var(--code-bg); border-radius: 6px; padding: 10px 12px; margin: 6px 0; overflow: auto;
+  max-height: 420px; white-space: pre-wrap; word-break: break-word;
+}
+h2 { font-size: 16px; margin: 0 0 12px; }
+h3 { font-size: 14px; margin: 0 0 8px; }
+.muted { color: var(--muted); }
+.small { font-size: 12.5px; }
+.hint { color: var(--muted); font-size: 12.5px; margin: 4px 0 0; }
+.error-text { color: var(--err); }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.topbar {
+  display: flex; align-items: center; gap: 24px; padding: 0 20px; height: 48px; background: var(--panel);
+  border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5;
+}
+.brand { font-weight: 650; }
+.topbar nav { display: flex; gap: 4px; flex: 1; overflow-x: auto; }
+.topbar nav a { padding: 6px 12px; border-radius: 6px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+.topbar nav a:hover { text-decoration: none; color: var(--text); }
+.topbar nav a.active { background: var(--info-bg); color: var(--info); font-weight: 600; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px; }
+section.screen { display: none; }
+section.screen.active { display: block; }
+
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+.key-note { margin: 0 0 12px; padding: 8px 12px; border-radius: 6px; background: var(--warn-bg); border-left: 3px solid var(--warn); }
+.key-note strong { color: var(--warn); margin-right: 6px; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.spacer { flex: 1; }
+
+button {
+  font: inherit; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text);
+  padding: 5px 12px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+}
+button:hover { filter: brightness(1.08); }
+button.ghost { background: transparent; color: var(--text); border-color: var(--border); }
+button.danger { background: transparent; color: var(--err); border-color: var(--err); }
+button.link { background: none; border: none; color: var(--accent); padding: 0; cursor: pointer; font: inherit; }
+
+input, select, textarea {
+  font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; width: 100%;
+}
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+input[type="checkbox"] { width: auto; }
+input:disabled, select:disabled, textarea:disabled { background: var(--code-bg); color: var(--muted); cursor: not-allowed; }
+.field { display: block; margin-bottom: 12px; }
+.field > span { display: block; font-weight: 600; margin-bottom: 4px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0 16px; }
+
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 12.5px; white-space: nowrap; }
+.nowrap { white-space: nowrap; }
+
+.tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; white-space: nowrap; }
+.tag.ok { background: var(--ok-bg); color: var(--ok); }
+.tag.warn { background: var(--warn-bg); color: var(--warn); }
+.tag.err { background: var(--err-bg); color: var(--err); }
+.tag.info { background: var(--info-bg); color: var(--info); }
+.tag.idle { background: var(--idle-bg); color: var(--idle); }
+
+/* agent 胶囊（chat 输入框行内，长名截断） */
+.agent-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 12px;
+  background: var(--info-bg); color: var(--info); font-size: 12.5px; cursor: pointer;
+  border: 1px solid transparent; max-width: 200px; min-width: 0;
+}
+.agent-chip .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-chip:hover { border-color: var(--info); text-decoration: none; }
+.agent-chip.main { background: var(--idle-bg); color: var(--idle); }
+.chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 12px;
+  background: var(--info-bg); color: var(--info); font-size: 12.5px; cursor: pointer; border: 1px solid transparent;
+}
+.chip:hover { border-color: var(--info); text-decoration: none; }
+.chip.err { background: var(--err-bg); color: var(--err); }
+
+/* 弹窗 */
+.overlay {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); display: none;
+  align-items: flex-start; justify-content: center; padding: 40px 16px; z-index: 20; overflow: auto;
+}
+.overlay.open { display: flex; }
+.modal {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  width: 640px; max-width: 100%; max-height: calc(100vh - 80px);
+  display: flex; flex-direction: column;
+}
+.modal-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.modal-head h3 { margin: 0; flex: 1; }
+.modal-body { padding: 16px; overflow-y: auto; }
+.modal-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 16px; border-top: 1px solid var(--border); }
+.modal.wide { width: 860px; }
+
+/* 实际配置卡片：逐 key 的来源 */
+.kv { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.kv-row { display: flex; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--border); align-items: baseline; }
+.kv-row:last-child { border-bottom: none; }
+.kv-key { flex: none; width: 190px; font-weight: 600; font-size: 12.5px; }
+.kv-val { flex: 1; min-width: 0; word-break: break-word; }
+.src { flex: none; font-size: 12px; }
+.src.agent { color: var(--info); font-weight: 600; }
+.src.sys { color: var(--muted); }
+.kv-row.off .kv-val, .kv-row.off .kv-key { text-decoration: line-through; color: var(--muted); }
+
+/* 对话 mock：贴真实 Chat.vue 的 composer 结构 */
+.chat { max-width: 760px; margin: 0 auto; }
+.msg { margin-bottom: 14px; }
+.msg .who { font-size: 12.5px; color: var(--muted); margin-bottom: 2px; }
+.bubble { padding: 10px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); }
+.bubble.user { background: var(--info-bg); border-color: transparent; }
+.composer {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  margin-top: 12px; position: relative;
+}
+.composer textarea { border: none; padding: 4px 2px; min-height: 54px; background: transparent; resize: none; width: 100%; }
+.composer textarea:focus { outline: none; }
+.composer-row { display: flex; gap: 12px; align-items: center; margin-top: 6px; flex-wrap: nowrap; }
+.plus-btn { padding: 3px 10px; font-weight: 650; }
+.ctx-meter { flex: none; min-width: 110px; }
+.meter { height: 4px; border-radius: 2px; background: var(--code-bg); margin-top: 2px; }
+.meter div { height: 100%; border-radius: 2px; background: var(--ok); }
+.model-pick { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.model-pick select { width: auto; max-width: 260px; min-width: 150px; }
+.cache-hit { flex: none; }
+/* @ 下拉 */
+.atlist {
+  position: absolute; bottom: 100%; left: 12px; width: 400px; max-height: 280px; overflow: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.15);
+  margin-bottom: 6px; z-index: 10;
+}
+.atlist .item { display: flex; gap: 8px; align-items: center; padding: 8px 12px; cursor: pointer; }
+.atlist .item:hover { background: var(--info-bg); }
+.atlist .item .nm { font-weight: 600; white-space: nowrap; }
+.atlist .item .ds { color: var(--muted); font-size: 12.5px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atlist .divider { border-top: 1px solid var(--border); }
+
+/* 委派树 */
+.tree { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; }
+.tree .node { padding: 4px 0 4px 18px; position: relative; }
+.tree .node::before { content: '└'; position: absolute; left: 4px; color: var(--muted); }
+.tree .root { padding-left: 0; }
+.tree .root::before { content: none; }
+
+/* 多选弹窗 */
+.pick-wrap { display: grid; grid-template-columns: 1fr 300px; gap: 12px; min-height: 320px; }
+.pick-left { border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; }
+.pick-left .grp { font-weight: 600; font-size: 12.5px; color: var(--muted); margin: 8px 0 4px; }
+.pick-item { display: flex; gap: 8px; align-items: center; padding: 5px 6px; border-radius: 6px; }
+.pick-item:hover { background: var(--code-bg); }
+.pick-item .ds { color: var(--muted); font-size: 12px; flex: 1; }
+.pick-item.disabled { opacity: 0.5; }
+.pick-right { border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; }
+.pick-right .row-item { display: flex; gap: 6px; align-items: center; padding: 4px 0; border-bottom: 1px dashed var(--border); }
+.pick-right .row-item:last-child { border-bottom: none; }
+.ord { color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
+.ord:hover { color: var(--accent); }
+
+/* 表单里的定义勾选 */
+.def-row { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; border-bottom: 1px dashed var(--border); }
+.def-row:last-child { border-bottom: none; }
+.def-row input[type="checkbox"] { margin-top: 6px; }
+.def-row .k { flex: none; width: 170px; font-weight: 600; font-size: 13px; }
+.def-row .v { flex: 1; min-width: 0; }
+.def-row.off { opacity: 0.55; }
+/* 置灰项尾的 🚫 图标：悬停出提示，不占文字位 */
+.locked-ico { cursor: help; margin-left: 4px; flex: none; }
+
+/* 页签 */
+.tabs { display: flex; gap: 4px; margin-bottom: 12px; flex-wrap: wrap; }
+.tabs button.on { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.proto-note {
+  background: var(--warn-bg); border-left: 3px solid var(--warn); padding: 8px 12px; border-radius: 6px;
+  font-size: 12.5px; margin-bottom: 16px;
+}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <span class="brand">ADR 0116 原型 · 多 agent（v3.2）</span>
+  <nav id="screen-nav">
+    <a data-screen="s-chat" class="active">① 对话 · 切换与 @</a>
+    <a data-screen="s-delegate">② 对话 · 委派多 agent</a>
+    <a data-screen="s-newtask">③ 新建智能体任务</a>
+    <a data-screen="s-tasklist">④ 任务列表与详情</a>
+    <a data-screen="s-settings">⑤ Agent 设置页</a>
+    <a data-screen="s-slots">⑥ 接入与值守</a>
+  </nav>
+</div>
+
+<main>
+
+<div class="proto-note">
+  静态原型，数据写死、按钮只切画面。v3.2 按成员意见调整：① agent 胶囊嵌进真实输入框行、长名截断；② 任务列表不加 Agent 列、搜索框旁加过滤下拉；③ 任务详情「调用方」后加「agent」；④ agent 编辑的提示词改单个大输入框（placeholder 给示例）；⑤ 未勾选项显示系统当前值、置灰；⑥ 接入值守被覆盖项只加 🚫 图标悬停提示；⑦ 对话切 agent 时模型静默切换，下拉旁不显示「Agent 定义」来源标。
+</div>
+
+<!-- ============ ① 对话：切换 agent ============ -->
+<section class="screen active" id="s-chat">
+  <div class="card">
+    <h2>对话 · 会话标题旁与输入框行内的 agent 胶囊</h2>
+    <p class="hint">胶囊嵌在输入框底部那一行（贴真实 Chat.vue 的 composer-row：<code>＋</code>、上下文、<b>agent 胶囊</b>、<code>模型</code> 下拉、缓存命中、发送），
+       位置在模型下拉左边。名字过长时截断加省略号、悬停显示全名，和模型下拉对长名的处理一致；不换行、不撑高输入框。</p>
+    <div class="chat">
+      <div class="row" style="margin-bottom:10px">
+        <span class="muted small">会话标题行：</span>
+        <b>修复单测失败</b>
+        <span class="muted small">·</span>
+        <span class="chip" title="code-reviewer-长名字演示悬停看全名">🔍 code-reviewer-长名字演示…</span>
+        <span class="muted small">← 标题旁同款胶囊（主 agent 不显示）</span>
+      </div>
+      <div class="msg">
+        <div class="who">你</div>
+        <div class="bubble user">帮我评审一下最近这个改动，只读，别动文件。</div>
+      </div>
+      <div class="msg">
+        <div class="who">第 2 轮 · <span class="tag info">🔍 code-reviewer</span></div>
+        <div class="bubble">已按只读方式评审……发现 3 个问题：1）…… 2）…… 3）……</div>
+      </div>
+
+      <!-- 模拟真实 composer：＋ / 上下文 / agent 胶囊 / 模型 / 缓存命中 / 发送 -->
+      <div class="composer">
+        <div class="atlist">
+          <div class="item"><span>🤖</span><span class="nm">主 agent</span><span class="ds">不选 agent 时的默认行为</span><span class="tag idle">当前</span></div>
+          <div class="divider"></div>
+          <div class="item"><span>🔍</span><span class="nm">code-reviewer</span><span class="ds">只读评审改动，输出问题清单</span><span class="tag info">系统</span></div>
+          <div class="item"><span>🔧</span><span class="nm">build-fixer</span><span class="ds">跑构建和单测，能委派其它 agent</span><span class="tag info">系统</span></div>
+          <div class="item"><span>📝</span><span class="nm">doc-writer</span><span class="ds">按模板写发布说明与周报</span><span class="tag idle">项目</span></div>
+          <div class="item"><span>🧪</span><span class="nm">repo-tester</span><span class="ds">本仓库的冒烟测试</span><span class="tag idle">项目</span></div>
+          <div class="divider"></div>
+          <div class="item"><span>⚠️</span><span class="nm error-text">broken-agent</span><span class="ds error-text">文件有误：model 类型不对</span><span class="tag err">系统</span></div>
+        </div>
+        <textarea readonly>评审完之后 @bu</textarea>
+        <div class="composer-row">
+          <button class="ghost plus-btn" title="＋ 菜单（不放切换 agent）">＋</button>
+          <div class="ctx-meter"><div class="small muted">上下文 12k / 128k</div><div class="meter"><div style="width:9%"></div></div></div>
+          <a class="agent-chip" onclick="openModal('m-config')" title="code-reviewer（点开是 agent 选择列表）">🔍 code-reviewer-长名字演示…</a>
+          <label class="model-pick" title="会话模型（切 agent 时静默换成它的配置，不显示来源标）">
+            <span class="small muted">模型</span>
+            <select disabled><option>deepseek-chat</option></select>
+          </label>
+          <span class="cache-hit small muted" title="本轮提示词缓存命中率">命中 82.3%</span>
+          <span class="spacer"></span>
+          <button>发送</button>
+        </div>
+        <p class="hint" style="margin-top:8px"><code>@</code> 补全：开头或空白后敲 <code>@</code> 弹出列表；↑/↓ 选择，Enter/Tab 确认，Esc 关闭；
+           确认后<b>立即切换会话的 agent</b> 并删掉 <code>@…</code>，其余文字保留。没有匹配或直接空格时按普通文字处理。
+           模型是唯一例外：切 agent 时静默换成它的配置，人仍可在下拉里临时手动换，不加来源标。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ ② 委派 ============ -->
+<section class="screen" id="s-delegate">
+  <div class="card">
+    <h2>agent 委派 agent ＝ 现在的智能体任务</h2>
+    <p>委派不引入新机制：<code>submit_tasks</code> 的每一项加一个可选参数 <code>agent</code>（名字），<b>不填就是主 agent</b>，不继承发起方的 agent。
+       名字在提交时按该任务的工作目录解析：先找项目 agent，再找系统 agent；找不到或文件有误时整批拒收。</p>
+    <p class="hint">一个 agent 能不能委派，只看它 YAML 里的 <code>subagents</code> 开关。开着的 agent 在跑时拿到智能体任务工具，可以继续派——树就是这么长出来的，
+       每层的步数与时限就是它自己的配置，没有额外的层数上限。</p>
+    <pre>submit_tasks
+  tasks:
+    - prompt: 评审 docs/adr/0116 的改动        # 不指定 agent → 主 agent
+      cwd: /repo
+    - prompt: 只读评审这次 MR，输出问题清单
+      cwd: /repo
+      agent: code-reviewer                     # 指定系统 agent
+    - prompt: 跑一遍冒烟测试
+      cwd: /repo
+      agent: repo-tester                       # 指定项目 agent（按 cwd 找）
+    - prompt: 按模板写发布说明
+      cwd: /repo
+      agent: doc-writer</pre>
+  </div>
+
+  <div class="card">
+    <h2>委派段提示词（<code>{parallel_tasks}</code>）</h2>
+    <p>拿得到智能体任务工具的 agent，委派段列出这个工作目录下可用的 agent（名字＋说明）：</p>
+    <pre>你可以把独立的子工作派成智能体任务（submit_tasks），并行跑、各自收尾。
+每一项可以指定 agent：
+- code-reviewer：只读评审改动，输出问题清单
+- build-fixer：跑构建和单测，能继续委派
+- doc-writer：按模板写发布说明与周报
+- repo-tester：本仓库的冒烟测试
+不指定 agent 的项由主 agent（也就是你现在的配置）执行。</pre>
+    <p class="hint">这个 agent 自己没开 <code>subagents</code> 时，看不到委派段、也没有智能体任务工具——它就是终点。</p>
+  </div>
+</section>
+
+<!-- ============ ③ 新建智能体任务 ============ -->
+<section class="screen" id="s-newtask">
+  <div class="card">
+    <h2>面板「新建智能体任务」弹窗</h2>
+    <p class="hint">Agent 下拉列出所选工作目录下的 agent。选了 agent 时：<b>时限输入框消失</b>，改成只读显示来源；
+       agent 定义了的项锁定；<b>不选 agent 时表单和现在完全一样</b>。</p>
+    <div class="grid2">
+      <div>
+        <label class="field"><span>工作目录</span><input readonly value="/repo"></label>
+        <label class="field"><span>Agent</span>
+          <select onchange="newTaskAgent(this.value)">
+            <option value="">（不选，用主 agent）</option>
+            <option value="reviewer">🔍 code-reviewer（系统）</option>
+            <option value="tester">🧪 repo-tester（项目）</option>
+          </select>
+        </label>
+        <div id="nt-main-form">
+          <div class="grid2">
+            <label class="field"><span>时限（秒，0 不限）</span><input value="600"></label>
+            <label class="field"><span>步数上限</span><input value="90"></label>
+          </div>
+          <div class="row"><label class="toggle-row"><input type="checkbox" class="toggle" checked> 系统技能</label>
+            <label class="toggle-row"><input type="checkbox" class="toggle"> 系统 MCP</label></div>
+        </div>
+        <div id="nt-agent-card" style="display:none">
+          <div class="kv">
+            <div class="kv-row"><span class="kv-key">模型</span><span class="kv-val">deepseek-chat（钉死）</span><span class="src agent">Agent 定义</span></div>
+            <div class="kv-row"><span class="kv-key">时限</span><span class="kv-val">900 秒</span><span class="src agent">Agent 定义</span></div>
+            <div class="kv-row"><span class="kv-key">步数上限</span><span class="kv-val">40</span><span class="src agent">Agent 定义</span></div>
+            <div class="kv-row"><span class="kv-key">修改执行工具</span><span class="kv-val">关（只读）</span><span class="src agent">Agent 定义</span></div>
+            <div class="kv-row"><span class="kv-key">系统技能</span><span class="kv-val">关</span><span class="src sys">子智能体设置</span></div>
+            <div class="kv-row off"><span class="kv-key">定时任务工具</span><span class="kv-val">这个位置拿不到</span><span class="src sys">位置硬限制</span></div>
+          </div>
+          <p class="hint">选了 agent：不再单独填时限；面板建任务接口收到 <code>agent</code> 时忽略 <code>timeout_s</code>。</p>
+        </div>
+      </div>
+      <div>
+        <label class="field"><span>任务指令</span><textarea rows="6" readonly>跑一遍冒烟测试，把失败用例列出来。</textarea></label>
+        <p class="hint" id="nt-hint" style="display:none">这个 agent 列了 <code>skills</code>，全文直接放进提示词，没有 <code>load_skill</code>。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ ④ 任务列表与详情 ============ -->
+<section class="screen" id="s-tasklist">
+  <div class="card">
+    <h2>任务列表 · 搜索框旁的 agent 过滤（不加 Agent 列）</h2>
+    <div class="row" style="margin-bottom:12px">
+      <input placeholder="搜索任务…" style="max-width:420px">
+      <select style="max-width:220px" onchange="alert('原型：按 tasks.agent 过滤')">
+        <option>agent：全部</option>
+        <option>🤖 主 agent</option>
+        <option>🔍 code-reviewer</option>
+        <option>🧪 repo-tester</option>
+        <option>📝 doc-writer</option>
+        <option>🔧 build-fixer</option>
+      </select>
+      <span class="spacer"></span>
+      <button class="ghost">提示词预览</button><button>＋ 新建</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <tr><th>状态</th><th>任务</th><th>结果</th><th>用时</th></tr>
+        <tr><td><span class="tag ok">成功</span></td><td>评审 0116 改动</td><td class="ellipsis" style="max-width:320px">发现 3 个问题…</td><td>2m 11s</td></tr>
+        <tr><td><span class="tag ok">成功</span></td><td>修复失败的用例</td><td class="ellipsis" style="max-width:320px">修复 2 处，重跑通过…</td><td>8m 40s</td></tr>
+        <tr><td><span class="tag warn">有提示</span></td><td>重跑构建</td><td class="ellipsis" style="max-width:320px">构建通过…</td><td>3m 02s</td></tr>
+      </table>
+    </div>
+    <p class="hint">列表不加 Agent 列，避免变宽；要按 agent 找任务用搜索框旁的下拉。</p>
+  </div>
+
+  <div class="card">
+    <h2>任务详情 · 信息表「调用方」后加「agent」</h2>
+    <div class="table-wrap">
+      <table class="facts">
+        <thead><tr>
+          <th>创建时间</th><th>调用方</th><th>agent</th><th>模型</th><th>用时</th><th>超限</th><th>轮次</th><th>token</th>
+        </tr></thead>
+        <tbody>
+          <tr>
+            <td class="nowrap">12-11 10:02</td>
+            <td>对话·修复单测</td>
+            <td>🔍 code-reviewer</td>
+            <td>deepseek-chat</td>
+            <td class="nowrap">2m 11s</td>
+            <td class="nowrap">900s</td>
+            <td>3</td>
+            <td class="nowrap">18,220 / 1,340</td>
+          </tr>
+        </tbody>
+      </table>
+      <table class="facts" style="margin-top:8px">
+        <tbody>
+          <tr>
+            <td class="nowrap">12-11 10:09</td>
+            <td>任务#44</td>
+            <td><span class="muted">🤖 主 agent</span></td>
+            <td>自动 · 常用优先</td>
+            <td class="nowrap">3m 02s</td>
+            <td class="nowrap">默认</td>
+            <td>5</td>
+            <td class="nowrap">30,118 / 2,880</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="hint">「agent」显示这一轮实际用的（<code>tasks.agent</code>）：指定了显示「图标 名字」，主 agent 显示灰字「🤖 主 agent」，明确区分没指定的情况。</p>
+  </div>
+
+  <div class="card">
+    <h2>任务 #44 详情 · 委派链</h2>
+    <p class="hint">build-fixer 开了 <code>subagents</code>，它把「重跑构建」派回给了主 agent——树上的每一层就是一次普通的智能体任务，各自有自己的步数与时限，没有层数上限。</p>
+    <div class="tree">
+      <div class="node root">对话「修复单测」（主 agent）</div>
+      <div class="node">任务#44 修复失败的用例 · <b>🔧 build-fixer</b>（subagents: true）</div>
+      <div class="node">任务#45 重跑构建 · 🤖 主 agent（build-fixer 委派时没指定 agent）</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ ⑤ Agent 设置页 ============ -->
+<section class="screen" id="s-settings">
+  <div class="card">
+    <h2>系统设置 → Agent 设置</h2>
+    <div class="tabs">
+      <button class="on">系统 agent</button>
+      <button onclick="alert('原型：切到项目 agent 页签，先选一个目录，只读，可「复制为系统 agent」')">项目 agent</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <tr><th></th><th>名字</th><th>说明</th><th>状态</th><th>被谁用着</th><th></th></tr>
+        <tr><td>🔍</td><td class="mono">code-reviewer</td><td>只读评审改动，输出问题清单</td><td><span class="tag ok">正常</span></td><td>2 个会话</td><td><button class="link">详情</button></td></tr>
+        <tr><td>🔧</td><td class="mono">build-fixer</td><td>跑构建和单测，能委派其它 agent</td><td><span class="tag warn">有提示</span></td><td>1 个在跑的任务</td><td><button class="link">详情</button></td></tr>
+        <tr><td>📝</td><td class="mono">doc-writer</td><td>按模板写发布说明与周报</td><td><span class="tag ok">正常</span></td><td>值守</td><td><button class="link">详情</button></td></tr>
+        <tr><td>⚠️</td><td class="mono">broken-agent</td><td>—</td><td><span class="tag err">有误</span></td><td class="error-text">model 类型不对</td><td><button class="link">详情</button></td></tr>
+      </table>
+    </div>
+    <div class="row"><button>新建</button><button class="ghost" onclick="alert('原型：导入 .yaml 或填本机路径')">导入</button>
+      <span class="muted small">删除前提示谁在用：接入、值守用着时不能删；会话用着时可以删，那些会话下一轮会失败，弹窗写明个数。</span></div>
+  </div>
+
+  <div class="card">
+    <h2>agent 详情 · build-fixer（按位置看实际配置）</h2>
+    <div class="tabs">
+      <button>对话</button><button class="on">智能体任务</button><button>接入</button><button>值守</button>
+    </div>
+    <div class="kv">
+      <div class="kv-row"><span class="kv-key">description</span><span class="kv-val">跑构建和单测，能委派其它 agent</span><span class="src agent">Agent 定义</span></div>
+      <div class="kv-row"><span class="kv-key">model</span><span class="kv-val">{pin: cpa/deepseek-chat}</span><span class="src agent">Agent 定义</span></div>
+      <div class="kv-row"><span class="kv-key">modify_exec</span><span class="kv-val">true</span><span class="src agent">Agent 定义</span></div>
+      <div class="kv-row"><span class="kv-key">subagents</span><span class="kv-val">true（可以委派其它 agent）</span><span class="src agent">Agent 定义</span></div>
+      <div class="kv-row"><span class="kv-key">skills</span><span class="kv-val">ci-run（全文进提示词，合计 8k / 120000 字）</span><span class="src agent">Agent 定义</span></div>
+      <div class="kv-row"><span class="kv-key">mcp</span><span class="kv-val">codegraph、jenkins-pack</span><span class="src agent">Agent 定义</span></div>
+      <div class="kv-row"><span class="kv-key">max_steps / timeout_s</span><span class="kv-val">60 / 1200</span><span class="src agent">Agent 定义</span></div>
+      <div class="kv-row"><span class="kv-key">压缩阈值</span><span class="kv-val">0.85</span><span class="src sys">子智能体设置</span></div>
+      <div class="kv-row off"><span class="kv-key">skills 里的 ci-legacy</span><span class="kv-val">系统关掉的 Skill，不装进去，记一条说明</span><span class="src sys">系统上限</span></div>
+      <div class="kv-row off"><span class="kv-key">定时任务工具</span><span class="kv-val">智能体任务位置拿不到</span><span class="src sys">位置硬限制</span></div>
+    </div>
+    <p class="hint">状态「有提示」＝列的 ci-legacy 被系统关了：这一项不装进去，这一轮照跑，处理过程里记一条说明。</p>
+  </div>
+
+  <div class="card">
+    <h2>编辑表单 · 每行前勾「定义」；没勾的显示系统当前值、置灰</h2>
+    <div class="row" style="margin-bottom:8px">
+      <span class="small muted">系统当前值按这个位置显示：</span>
+      <select style="width:160px"><option>对话</option><option>智能体任务</option><option>接入</option><option>值守</option></select>
+      <span class="muted small">切位置，未勾行的系统值跟着换；详情页本来就是按位置的。</span>
+    </div>
+    <div class="def-row"><input type="checkbox" checked><span class="k">description</span><span class="v"><input value="跑构建和单测，能委派其它 agent"></span></div>
+    <div class="def-row"><input type="checkbox" checked><span class="k">icon</span><span class="v"><input value="🔧" style="width:80px"></span></div>
+    <div class="def-row"><input type="checkbox" checked><span class="k">prompt</span>
+      <span class="v">
+        <textarea rows="6" placeholder="示例：你是构建修复者。只跑构建与单测，改完重跑验证……\n&lt;rules&gt;\n- 只动测试与构建相关文件。\n- 失败先归因，再改。\n&lt;/rules&gt;\n（整段＝角色＋规则；可用 &lt;rules&gt; 分节；支持 {cwd} {date} {os} {session_id} 占位符）">你是构建修复者。只跑构建与单测，改完重跑验证。
+
+<rules>
+- 只动测试与构建相关文件。
+- 失败先归因，再改。
+</rules></textarea>
+        <span class="hint">一个大输入框整段编辑（角色＋规则），保存写进一个 <code>prompt</code> key；也可以改用 <code>prompt_file</code>，填了文件就忽略输入框。</span>
+      </span>
+    </div>
+    <div class="def-row"><input type="checkbox" checked><span class="k">model</span><span class="v"><input value="{pin: cpa/deepseek-chat}"></span></div>
+    <div class="def-row"><input type="checkbox" checked><span class="k">subagents</span><span class="v"><label class="toggle-row"><input type="checkbox" class="toggle" checked> 能委派其它 agent（智能体任务工具）</label></span></div>
+    <div class="def-row"><input type="checkbox" checked><span class="k">skills</span><span class="v">
+      <span class="tag info">ci-run</span> <span class="tag warn">ci-legacy（系统关了，仍保留在名单里）</span>
+      <button class="link" onclick="openModal('m-pick-skills')">选择…</button></span></div>
+    <div class="def-row"><input type="checkbox" checked><span class="k">mcp</span><span class="v">
+      <span class="tag info">codegraph</span> <span class="tag info">jenkins-pack</span>
+      <button class="link" onclick="openModal('m-pick-mcp')">选择…</button></span></div>
+    <!-- 未勾选的行：显示系统当前值，置灰只读 -->
+    <div class="def-row off"><input type="checkbox"><span class="k">memory</span>
+      <span class="v"><div class="row"><input value="关（记忆开关）" disabled style="max-width:280px"><span class="locked-ico" title="没定义，走系统配置：记忆开关（系统设置·记忆）">🚫</span></div></span></div>
+    <div class="def-row off"><input type="checkbox"><span class="k">compaction_threshold</span>
+      <span class="v"><div class="row"><input value="0.85" disabled style="max-width:120px"><span class="locked-ico" title="没定义，走系统配置：对话设置的压缩阈值">🚫</span></div></span></div>
+    <div class="def-row off"><input type="checkbox"><span class="k">tools_allow / tools_deny</span>
+      <span class="v"><div class="row"><input value="不过滤" disabled style="max-width:280px"><span class="locked-ico" title="没定义，不按名单过滤工具">🚫</span></div></span></div>
+    <p class="hint">没勾的行显示所选位置的系统当前值，置灰只读、悬停 🚫 看它走哪一页系统配置；勾上才能填。Skill、MCP 用多选弹窗选，不手输。</p>
+  </div>
+</section>
+
+<!-- ============ ⑥ 接入与值守 ============ -->
+<section class="screen" id="s-slots">
+  <div class="card">
+    <h2>接入设置 · 选了非主 agent（📝 doc-writer）</h2>
+    <p class="hint">agent 定义了的项置灰、项尾只加一个 🚫 图标（悬停显示「Agent 已覆盖：<名字>」），不插文字、不变长不变高；没定义的项照常可改。</p>
+    <div class="grid2">
+      <div>
+        <label class="field"><span>Agent</span>
+          <select><option>（主 agent）</option><option selected>📝 doc-writer</option><option>🔍 code-reviewer</option></select>
+        </label>
+        <label class="field"><span>模型 <span class="locked-ico" title="Agent 已覆盖：📝 doc-writer">🚫</span></span>
+          <select disabled><option>deepseek-chat（agent 定义的）</option></select>
+        </label>
+        <div class="grid2">
+          <label class="field"><span>步数上限 <span class="locked-ico" title="Agent 已覆盖：📝 doc-writer">🚫</span></span><input value="40" disabled></label>
+          <label class="field"><span>时限（秒） <span class="locked-ico" title="Agent 已覆盖：📝 doc-writer">🚫</span></span><input value="900" disabled></label>
+        </div>
+      </div>
+      <div>
+        <label class="field"><span>系统 MCP <span class="locked-ico" title="Agent 已覆盖：📝 doc-writer（只连 agent 列的服务器）">🚫</span></span>
+          <select disabled><option>只用 agent 列的：codegraph、jenkins-pack</option></select>
+        </label>
+        <label class="field"><span>压缩阈值</span><input value="0.2"></label>
+        <p class="hint">压缩阈值没定义 → 走接入设置自己的值，照常可改。总开关、Webhook、外发白名单这些机制类设置不归 agent 管，照常可改。</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>值守设置 · 选了非主 agent</h2>
+    <div class="grid2">
+      <div>
+        <label class="field"><span>Agent</span>
+          <select><option>（主 agent）</option><option selected>📝 doc-writer</option></select>
+        </label>
+        <label class="field"><span>模型 <span class="locked-ico" title="Agent 已覆盖：📝 doc-writer（每轮对齐模型也对齐到它）">🚫</span></span>
+          <select disabled><option>deepseek-chat（agent 定义的）</option></select>
+        </label>
+      </div>
+      <div>
+        <p class="hint">可选的 agent：系统 agent ＋ 各自固定工作目录里的项目 agent（<code>&lt;数据目录&gt;/integrations/.agents/agents/</code>、<code>&lt;数据目录&gt;/assistant/.agents/agents/</code>）。工作目录本身不变。</p>
+        <p class="hint">改了下拉，下一轮就生效。值守时间段、攒窗、巡检内容、外发白名单不归 agent 管。</p>
+      </div>
+    </div>
+    <div class="key-note"><strong>出错</strong>选中的 agent 找不到或文件有误时，这一轮失败、不退回主 agent（悄悄换回等于放宽权限）；值守和接入的这类失败照常走告警通道。列表里显示红色「⚠ 名字」。</div>
+  </div>
+</section>
+
+</main>
+
+<!-- ============ 弹窗：实际配置卡片（对话位置） ============ -->
+<div class="overlay" id="m-config" onclick="overlayClick(event,'m-config')">
+  <div class="modal">
+    <div class="modal-head"><h3>🔍 code-reviewer · 对话里的实际配置</h3><button class="ghost" onclick="closeModal('m-config')">关闭</button></div>
+    <div class="modal-body">
+      <div class="kv">
+        <div class="kv-row"><span class="kv-key">模型</span><span class="kv-val">deepseek-chat（钉死）</span><span class="src agent">Agent 定义</span></div>
+        <div class="kv-row"><span class="kv-key">修改执行工具</span><span class="kv-val">关（只读）</span><span class="src agent">Agent 定义</span></div>
+        <div class="kv-row"><span class="kv-key">智能体任务工具</span><span class="kv-val">关（subagents: false，不能再委派）</span><span class="src agent">Agent 定义</span></div>
+        <div class="kv-row"><span class="kv-key">技能</span><span class="kv-val">code-review（全文进提示词，无 load_skill）</span><span class="src agent">Agent 定义</span></div>
+        <div class="kv-row"><span class="kv-key">记忆</span><span class="kv-val">关</span><span class="src agent">Agent 定义</span></div>
+        <div class="kv-row"><span class="kv-key">压缩阈值</span><span class="kv-val">0.6</span><span class="src agent">Agent 定义</span></div>
+        <div class="kv-row"><span class="kv-key">其余 3 项</span><span class="kv-val">走对话设置，工具 12 个</span><span class="src sys">系统配置</span></div>
+      </div>
+      <p class="hint">走系统配置的项和工具清单默认折叠成一行，点开看全部。「Agent 定义」的项锁定；单次调整（会话开关）的入口隐藏。
+         模型除外：可以在输入框旁的下拉里临时换。</p>
+    </div>
+    <div class="modal-foot"><button class="ghost" onclick="closeModal('m-config')">关闭</button><button>保存（可改的项）</button></div>
+  </div>
+</div>
+
+<!-- ============ 弹窗：Skill 多选 ============ -->
+<div class="overlay" id="m-pick-skills" onclick="overlayClick(event,'m-pick-skills')">
+  <div class="modal wide">
+    <div class="modal-head"><h3>选择 Skill</h3><button class="ghost" onclick="closeModal('m-pick-skills')">取消</button></div>
+    <div class="modal-body">
+      <div class="row" style="margin-bottom:8px">
+        <select style="width:220px"><option>项目来源：/repo（当前编辑的 agent 所在仓库）</option><option>项目来源：/other-repo</option></select>
+        <input placeholder="按名字或说明过滤…" style="width:220px">
+      </div>
+      <div class="pick-wrap">
+        <div class="pick-left">
+          <div class="grp">系统 Skill（&lt;数据目录&gt;/skills）</div>
+          <div class="pick-item"><input type="checkbox" checked><span class="nm mono">ci-run</span><span class="ds">CI 流水线排查 · 8.2k 字</span></div>
+          <div class="pick-item disabled"><input type="checkbox" disabled><span class="nm mono">ci-legacy</span><span class="ds">已被系统关掉 · 不能勾</span></div>
+          <div class="grp">项目 Skill（/repo/.agents/skills）</div>
+          <div class="pick-item"><input type="checkbox"><span class="nm mono">repo-smoke</span><span class="ds">本仓库冒烟测试 · 3.1k 字</span></div>
+          <div class="grp">列表里没有的</div>
+          <div class="row"><input placeholder="补一个名字，标「这里看不到」"><button class="ghost small">添加</button></div>
+        </div>
+        <div class="pick-right">
+          <b class="small">已选（顺序＝进提示词的顺序）</b>
+          <div class="row-item"><span class="ord">↑↓</span><span class="mono">1. ci-run</span><span class="spacer"></span><button class="link">去掉</button></div>
+          <div class="row-item"><span class="ord">↑↓</span><span class="mono">2. ci-legacy ⚠</span><span class="spacer"></span><button class="link">去掉</button></div>
+          <p class="hint">合计 8.2k / 120000 字。一个都不选＝定义为空（<code>skills: []</code>）。<button class="link">清空</button></p>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="ghost" onclick="closeModal('m-pick-skills')">取消</button><button>确定</button></div>
+  </div>
+</div>
+
+<!-- ============ 弹窗：MCP 多选 ============ -->
+<div class="overlay" id="m-pick-mcp" onclick="overlayClick(event,'m-pick-mcp')">
+  <div class="modal wide">
+    <div class="modal-head"><h3>选择 MCP 服务器（不分先后）</h3><button class="ghost" onclick="closeModal('m-pick-mcp')">取消</button></div>
+    <div class="modal-body">
+      <div class="pick-wrap">
+        <div class="pick-left">
+          <div class="grp">系统 MCP（MCP 设置）</div>
+          <div class="pick-item"><input type="checkbox" checked><span class="nm mono">codegraph</span><span class="ds">代码图 · 2 个工具</span></div>
+          <div class="pick-item"><input type="checkbox" checked><span class="nm mono">jenkins-pack</span><span class="ds">Jenkins · 6 个工具</span></div>
+          <div class="pick-item disabled"><input type="checkbox" disabled><span class="nm mono">legacy-mcp</span><span class="ds">已停用 · 不能勾</span></div>
+          <div class="grp">项目 MCP（/repo/.mcp.json）</div>
+          <div class="pick-item"><input type="checkbox"><span class="nm mono">repo-devtools</span><span class="ds">仓库自带 · 4 个工具（会在本机启动其命令）</span></div>
+        </div>
+        <div class="pick-right">
+          <b class="small">已选</b>
+          <div class="row-item"><span class="mono">codegraph</span><span class="spacer"></span><button class="link">去掉</button></div>
+          <div class="row-item"><span class="mono">jenkins-pack</span><span class="spacer"></span><button class="link">去掉</button></div>
+          <p class="hint">一个都不选＝定义为空（<code>mcp: []</code>）。<button class="link">清空</button></p>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="ghost" onclick="closeModal('m-pick-mcp')">取消</button><button>确定</button></div>
+  </div>
+</div>
+
+<script>
+document.querySelectorAll('#screen-nav a').forEach(function (a) {
+  a.onclick = function () {
+    document.querySelectorAll('#screen-nav a').forEach(function (x) { x.classList.remove('active'); });
+    document.querySelectorAll('section.screen').forEach(function (s) { s.classList.remove('active'); });
+    a.classList.add('active');
+    document.getElementById(a.dataset.screen).classList.add('active');
+    window.scrollTo(0, 0);
+  };
+});
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function overlayClick(e, id) { if (e.target === e.currentTarget) closeModal(id); }
+function newTaskAgent(v) {
+  var agent = v !== '';
+  document.getElementById('nt-main-form').style.display = agent ? 'none' : '';
+  document.getElementById('nt-agent-card').style.display = agent ? '' : 'none';
+  document.getElementById('nt-hint').style.display = agent ? '' : 'none';
+}
+</script>
+</body>
+</html>

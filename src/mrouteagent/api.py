@@ -14,11 +14,12 @@ from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import httpx
+import yaml
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import SERVER_NAME, __version__, asr, attachments, assistant, changes, files, integrations, llm, ocr, skills
+from . import SERVER_NAME, __version__, agents, asr, attachments, assistant, changes, files, generation, integrations, llm, ocr, skills
 from . import modelimport
 from . import project_mcp
 from . import schedules as sched
@@ -28,7 +29,7 @@ from . import terminal
 from .assistant import ASSISTANT_CALLER
 from .db import LastAdminError
 from .tools import bgshell
-from .agent import compaction_threshold, model_label, session_options, system_instructions_file
+from .agent import compaction_threshold, model_label, session_options, system_instructions_file, turn_options
 from .auth import WRITE_METHODS, extract_token
 from .defaults import (ARCHIVE_RETENTION_MAX, ARCHIVE_RETENTION_MIN, RETENTION_MAX, RETENTION_MIN,
                        COMPACTION_THRESHOLD_MAX,
@@ -261,6 +262,53 @@ class SettingsIn(BaseModel):
     integration_timeout_s: int | None = None  # 0 = no limit
     integration_compaction_threshold: float | None = None  # a fraction of the context window (ADR 0059)
     integration_switches: dict[str, bool] | None = None
+    integration_agent: str | None = None  # '' = main agent; otherwise resolved in <data>/integrations
+
+
+class AgentWriteIn(BaseModel):
+    """A system agent definition from the settings page: raw YAML, with the
+    name in the path (ADR 0116 §8)."""
+    yaml: str
+    name: str | None = None  # only used when creating a new system agent
+
+
+class AgentImportIn(BaseModel):
+    """Import an agent from a file on the service machine. Uploads use the
+    same handler with a multipart ``file`` field instead."""
+    path: str
+    name: str | None = None
+
+
+class AgentRenderIn(BaseModel):
+    """The settings form's rows, sent back as YAML (票 04): a row is only
+    written when its 定义 box is ticked; lists keep empty definitions."""
+    rows: list[dict]
+
+    def rows_to_yaml(self) -> dict:
+        out = {}
+        for row in self.rows:
+            if not row.get("defined"):
+                continue
+            key, value = str(row.get("key") or ""), row.get("value")
+            if key not in agents.ALL_KEYS:
+                continue
+            if isinstance(value, list):
+                out[key] = [str(v).strip() for v in value if str(v or "").strip()]
+            elif value in ("", None):
+                continue
+            elif key in ("compaction_threshold", "max_steps", "timeout_s"):
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{key} 必须是数字")
+                out[key] = number if key == "compaction_threshold" else int(number)
+            elif key in agents.BOOL_KEYS:
+                out[key] = bool(value)
+            elif key == "model" and isinstance(value, dict):
+                out[key] = value
+            else:
+                out[key] = str(value)
+        return out
 
 
 class DownstreamImport(BaseModel):
@@ -308,6 +356,11 @@ class SessionUpdateIn(BaseModel):
     # the same way: omitted keeps it, null follows the chat setting
     # compaction_threshold_chat (ADR 0059).
     compaction_threshold: float | None = None
+    # The agent this conversation runs under from the next turn on (spec 0116):
+    # a name (project agent first, then a system one); '' or null is the main
+    # agent. Selecting one also sets the session's model from the agent's
+    # `model` key and rejects any session switch or single-turn limit.
+    agent: str | None = None
     marker: str | None = None  # an emoji shown in front of the turn count in the list; '' clears it
     # The mark status (ADR 0056): in_progress, follow_up, done, cancelled, or '' to clear the status shown
     # until the next turn moves (stored as "cleared"). Not part of a new session.
@@ -361,9 +414,17 @@ class ChangesCloseIn(BaseModel):
 
 # The settings fields of both bodies, everything but the working directory: what
 # a new session may be given, and what an existing one may be changed to.
-_SESSION_SETTINGS_FIELDS = ("title", "model_id", "last_model", "random_model", "auto_order", "project_mcp", "system_mcp", "mcp", "skills",
+_SESSION_SETTINGS_FIELDS = ("title", "model_id", "last_model", "random_model", "auto_order", "agent", "project_mcp", "system_mcp", "mcp", "skills",
                             "system", "skills_off", "schedules", "tasks", "bash_bg", "modify_exec", "vision", "image_gen", "video_gen", "memory", "max_steps",
                             "timeout_s", "compaction_threshold", "marker")
+
+# What a session with a selected agent may not change (ADR 0116 §6): the
+# switches and the single-turn limits belong to the agent's assembled
+# configuration, so the request carrying one is refused. Titles, marks, the
+# model (the picker beside the editor keeps working) and the agent itself are not.
+_AGENT_LOCKED_FIELDS = ("project_mcp", "system_mcp", "mcp", "skills", "system", "skills_off", "schedules", "tasks",
+                        "bash_bg", "modify_exec", "vision", "image_gen", "video_gen", "memory", "max_steps",
+                        "timeout_s", "compaction_threshold")
 
 
 # The marks a user can set on a session (ADR 0056). "cancelled" is shown like a
@@ -400,6 +461,7 @@ class TaskIn(BaseModel):
     instruction: str
     cwd: str
     timeout_s: float | None = None
+    agent: str = ""  # ADR 0116: empty = main agent; a name overrides the task's settings
 
 
 class MessageIn(BaseModel):
@@ -537,7 +599,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         total = db.one(f"SELECT COUNT(*) AS n FROM sessions s {clause}", params)["n"]
         rows = db.all(
-            f"SELECT s.id, s.title, s.cwd, s.source, s.caller, s.marker, s.flag, s.created_at, s.updated_at, "
+            f"SELECT s.id, s.title, s.cwd, s.source, s.caller, s.marker, s.flag, s.agent, s.created_at, s.updated_at, "
             f"s.options, s.ext_source, "
             f"(SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS turns, "
             f"COALESCE((SELECT status FROM tasks t WHERE t.session_id = s.id AND t.status IN ('queued', 'running') "
@@ -551,8 +613,13 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             [*params, max(1, min(limit, 200)), max(0, offset)],
         )
         defaults = {key: db.get_setting(key) for key in ("compaction_threshold_chat", "integration_compaction_threshold")}
+        cache: dict = {}  # agent file -> parsed definition, so a list of one agent reads it once
         for row in rows:
             _show_flag(row)
+            # The agent each conversation runs under (ADR 0116 §6): its icon
+            # and name in the row, red when the file is gone or invalid.
+            row["agent"] = row.get("agent") or ""
+            row["agent_info"] = (_agent_brief(row["cwd"], row["agent"], cache) if row["agent"] else None)
             # Where this conversation's next turn compacts, for the list's 🧮 marking (ADR 0059).
             row["compaction_threshold"] = compaction_threshold(
                 row, "chat" if row["source"] == "chat" else "task", defaults)
@@ -567,6 +634,86 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             "total": db.count_trash(),
             "items": db.list_trash(max(1, min(limit, 20)), max(0, offset)),
         }
+
+    def _agent_definition(cwd: str, name: str) -> dict:
+        """The selected agent's parsed definition (ADR 0116): project agents
+        first, then system ones. A name that resolves to nothing, or a file
+        that is invalid, is refused here — the turn would fail on it anyway."""
+        path = agents.find(cwd, name)
+        if path is None:
+            names = [a["name"] for a in agents.available(cwd)]
+            hint = f"；可用的 agent：{', '.join(names)}" if names else "（该目录与系统目录都没有可用的 agent）"
+            raise HTTPException(400, f"找不到 agent <{name}>：工作目录到仓库根的 .agents/agents 与系统目录都查过了{hint}")
+        try:
+            return agents.load(path, name)
+        except agents.AgentError as e:
+            raise HTTPException(400, str(e)) from e
+
+    def _agent_model_fields(cwd: str, name: str) -> dict:
+        """The session model fields an agent's `model` key becomes (ADR 0116
+        §6): `pin` pins that provider/model, `auto` stores that sort order,
+        `auto: random` draws one now and pins it (ADR 0033), and no `model` key
+        goes back to the choice of the chat settings. A pin pointing at no
+        usable model falls back to the chat setting — a note, not a failure
+        (ADR 0116 §7)."""
+        model = _agent_definition(cwd, name)["keys"].get("model")
+        if not model:
+            return {"model_id": None, "auto_order": None}
+        if "pin" in model:
+            label = model["pin"].strip()
+            row = db.one("SELECT m.id, m.enabled, p.enabled AS provider_enabled FROM models m "
+                         "JOIN providers p ON p.id = m.provider_id "
+                         "WHERE p.name || '/' || m.model = ?", (label,))
+            if row is None or not row["enabled"] or not row["provider_enabled"]:
+                return {"model_id": None, "auto_order": None}
+            return {"model_id": int(row["id"]), "auto_order": None}
+        order = str(model["auto"]).strip()
+        if order == "random":
+            return {"model_id": _draw_model()["id"], "auto_order": None}
+        if order not in Scheduler.SORT_ORDERS:
+            raise HTTPException(400, f"agent <{name}> 的 model.auto 只能是 random 或: {', '.join(Scheduler.SORT_ORDERS)}")
+        return {"model_id": None, "auto_order": order}
+
+    def _agent_brief(cwd: str, name: str, cache: dict | None = None) -> dict:
+        """A session's selected agent as the lists and the header show it
+        (ADR 0116 §6): its icon, whether the file is usable, and the reason it
+        is not. A missing or invalid agent shows in red; the turn fails on it."""
+        brief = {"name": name, "icon": "🤖", "status": "ok", "error": "", "description": ""}
+        path = agents.find(cwd, name) if name else None
+        if path is None:
+            brief.update(status="missing", error=f"agent <{name}> 找不到（工作目录与系统目录都查过了）")
+            return brief
+        try:
+            definition = (cache or {}).get(path) or agents.load(path, name)
+        except agents.AgentError as e:
+            brief.update(status="error", error=str(e))
+            return brief
+        if cache is not None:
+            cache[path] = definition
+        keys = definition["keys"]
+        brief.update(icon=keys.get("icon", "🤖"), description=keys.get("description", ""),
+                     source="project" if not path.startswith(agents.system_agents_dir()) else "system")
+        return brief
+
+    def _agent_config(session: dict, cache: dict | None = None) -> dict:
+        """The selected agent's assembled configuration for the chat position,
+        for the panel's actual-config card and the info dialog (ADR 0116 §6).
+        The full Skill text and the composed prompt are not sent: the info
+        dialog already carries the composed system prompt."""
+        name = (session.get("agent") or "")
+        if not name:
+            return {}
+        try:
+            assembled = state.agent.agent_config(session, {k: db.get_setting(k) for k in DEFAULT_SETTINGS})
+        except agents.AgentError as e:
+            brief = _agent_brief(session["cwd"], name, cache)
+            brief.update(error=str(e), status=brief.get("status") if brief.get("status") != "ok" else "error")
+            return {"brief": brief, "config": None}
+        out = {k: v for k, v in assembled.items() if k not in ("agent_skills", "prompt")}
+        return {"brief": {"name": assembled["name"], "icon": assembled["keys"].get("icon", {}).get("value", "🤖"),
+                          "status": "ok", "error": "", "source": assembled.get("source", ""),
+                          "description": assembled["keys"].get("description", {}).get("value", "")},
+                "config": out}
 
     def _draw_model() -> dict:
         """The model a "random" choice lands on (ADR 0033): uniform over the
@@ -604,6 +751,16 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if t["status"] == "queued" and t["id"] in state.tasks.queue:
                 t["queue_position"] = list(state.tasks.queue).index(t["id"]) + 1
         session["tasks"] = tasks
+        # The selected agent of the conversation (ADR 0116): what the header,
+        # the settings dialog and the composer's chip show.
+        session["agent"] = session.get("agent") or ""
+        if session["agent"]:
+            info = _agent_config(session)
+            session["agent_info"] = info.get("brief") or {}
+            session["agent_config"] = info.get("config")
+        else:
+            session["agent_info"] = None
+            session["agent_config"] = None
         return session
 
     @api.post("/sessions")
@@ -629,6 +786,13 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if last_model is None or not last_model["provider_enabled"]:
                 raise HTTPException(400, "no last-used model")
             body = body.model_copy(update={"model_id": last_id, "last_model": None})
+        if "agent" in body.model_fields_set and (body.agent or "").strip():
+            # A new conversation with an agent: it is checked before anything
+            # is created, and its model applies instead of the dialog's choice
+            # (ADR 0116 §6), so the same handler serves creation and later
+            # changes and the two can never disagree.
+            body = body.model_copy(update={"agent": body.agent.strip()[:64]})
+            _agent_model_fields(cwd, body.agent)
         session_id = state.tasks.create_session(cwd, title=(body.title or "").strip())
         body = body.model_copy(update={"flag": None})  # a new session starts unmarked (ADR 0056)
         # The settings the dialog chose go through the same handler the dialog
@@ -666,6 +830,365 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                if last_model else None),
                 **{k: v for k, v in opts.items() if not k.startswith("_")}}
 
+    # The agent settings page (spec 0116, ADR 0116 §8). These routes read the
+    # same files and the same assembly kernel a turn uses: the panel never
+    # keeps a second copy of an agent's definition.
+    def _agent_cwd(cwd: str = "", slot: str = "chat") -> str:
+        """The directory an agent name resolves in. The two background slots
+        have fixed working directories unless the caller names one."""
+        here = os.path.abspath(os.path.expanduser(local_cwd(cwd.strip()))) if cwd.strip() else ""
+        if not here and slot == "integration":
+            here = str(integrations.root(db))
+        elif not here and slot == "assistant":
+            here = str(assistant.root(db))
+        return here or "."
+
+    def _agent_slot(slot: str) -> str:
+        if slot not in agents.SLOTS:
+            raise HTTPException(400, f"slot must be one of: {', '.join(agents.SLOTS)}")
+        return slot
+
+    def _agent_session(slot: str, name: str, here: str) -> dict:
+        session = {"cwd": here, "agent": name, "source": "chat", "caller": "", "ext_source": "",
+                   "mode": "task" if slot == "task" else "chat"}
+        if slot == "integration":
+            session["ext_source"] = "api"  # 只用于选位置，不发消息
+        elif slot == "assistant":
+            session["caller"] = assistant.ASSISTANT_CALLER
+        return session
+
+    def _agent_used(name: str) -> dict:
+        """Who holds this agent (ADR 0116 §8): the two background settings are
+        booleans; sessions and turns are counted by their stored name."""
+        return {
+            "integration": str(db.get_setting("integration_agent") or "") == name,
+            "assistant": str(db.get_setting("assistant_agent") or "") == name,
+            "sessions": db.one("SELECT COUNT(*) AS n FROM sessions WHERE agent = ?", (name,))["n"],
+            "running_tasks": db.one("SELECT COUNT(*) AS n FROM tasks WHERE agent = ? "
+                                     "AND status IN ('queued', 'running')", (name,))["n"],
+        }
+
+    def _agent_warnings(cfg: dict) -> list[str]:
+        """Notes that do not fail a turn but mark the list row as 有提示."""
+        out = list(cfg.get("warnings") or [])
+        for key, entry in (cfg.get("keys") or {}).items():
+            note = entry.get("note") or ""
+            if note and not note.startswith("走系统配置") and note != "默认值" and note != "不过滤":
+                out.append(f"{key}: {note}")
+        return out
+
+    def _agent_assembled(slot: str, name: str, here: str) -> dict:
+        try:
+            return agents.resolve(slot, name, here, {k: db.get_setting(k) for k in DEFAULT_SETTINGS},
+                                  system_prompt=db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT,
+                                  outbound=slot == "assistant" and bool(state.agent.assistant
+                                                                        and state.agent.assistant.has_outbound()),
+                                  **state.agent.system_limits())
+        except agents.AgentError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @api.get("/agents")
+    def list_agents(cwd: str = ""):
+        """System agents plus the project agents of `cwd`, with their status,
+        model, notes and who uses them. A selected background agent whose file
+        is gone is listed as missing so the page can show it in red."""
+        here = _agent_cwd(cwd)
+        items = agents.list_agents(here)
+        known = {a["name"] for a in items}
+        settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
+        for name in (settings.get("integration_agent"), settings.get("assistant_agent")):
+            name = str(name or "").strip()
+            if name and name not in known:
+                items.append({"name": name, "path": "", "source": "system", "system": True,
+                              "ok": False, "errors": [f"agent <{name}> 找不到（文件已删除或改名）"],
+                              "notes": [], "description": "", "icon": "🤖", "model": None,
+                              "subagents": None, "shadowed": False})
+                known.add(name)
+        for name in [r["agent"] for r in db.all("SELECT DISTINCT agent FROM sessions WHERE agent != ''")]:
+            if name not in known:
+                items.append({"name": name, "path": "", "source": "system", "system": True,
+                              "ok": False, "errors": [f"agent <{name}> 找不到（文件已删除或改名）"],
+                              "notes": [], "description": "", "icon": "🤖", "model": None,
+                              "subagents": None, "shadowed": False})
+                known.add(name)
+        for item in items:
+            used = _agent_used(item["name"])
+            # A name resolves differently by directory: system rows shadowed
+            # by a project agent in this cwd cannot be the one a session named.
+            if item["source"] == "system" and item["shadowed"]:
+                used = {**used, "sessions": 0, "running_tasks": 0}
+            item["used"] = used
+            if not item["ok"]:
+                item["status"] = "missing" if not item.get("path") else "error"
+                continue
+            here_slot = here
+            slot = "chat"
+            if str(db.get_setting("assistant_agent") or "") == item["name"]:
+                here_slot, slot = str(assistant.root(db)), "assistant"
+            elif str(db.get_setting("integration_agent") or "") == item["name"]:
+                here_slot, slot = str(integrations.root(db)), "integration"
+            try:
+                cfg = state.agent.agent_config(_agent_session(slot, item["name"], here_slot), settings)
+                notes = _agent_warnings(cfg)
+                item["status"] = "warn" if notes else "ok"
+                item["errors"] = list(item["errors"]) + notes
+            except agents.AgentError:
+                item["status"] = "warn" if item["notes"] else "ok"
+        return {"cwd": here, "items": items, "system_dir": agents.system_agents_dir()}
+
+    @api.get("/agents/catalog")
+    def agents_catalog(cwd: str = ""):
+        """The picker's data: system/project skills and system/project MCP
+        servers, grouped by source, with the switched-off and disabled ones
+        shown but marked so the form cannot select them."""
+        here = _agent_cwd(cwd)
+        off = skills.system_off(db)
+        skill_groups = [
+            {"source": "system", "dir": str(skills.system_skills_dir()),
+             "items": [{"name": s["name"], "description": s["description"],
+                        "path": s["path"], "chars": 0, "off": s["name"] in off}
+                       for s in skills.system_skills()]},
+        ]
+        project_skills = [s for s in skills.discover(here, system=False) if not s.get("system")]
+        skill_groups.append({"source": "project", "dir": here,
+                             "items": [{"name": s["name"], "description": s["description"],
+                                        "path": s["path"], "chars": 0, "off": False}
+                                       for s in project_skills]})
+        for group in skill_groups:
+            for item in group["items"]:
+                try:
+                    with open(item["path"], encoding="utf-8", errors="replace") as f:
+                        text = f.read(agents.MAX_SKILL_CHARS + 1)
+                    if text.lstrip().startswith("---"):
+                        import re as _re
+                        m = _re.search(r"^(---|\.\.\.)[ \t]*$", text.lstrip()[3:], _re.M)
+                        if m:
+                            text = text.lstrip()[3 + m.end():]
+                    item["chars"] = len(text.strip())
+                except OSError:
+                    item["chars"] = 0
+        live = {c["name"]: c for c in state.downstream.status()}
+        system = []
+        for row in db.all("SELECT * FROM downstream ORDER BY name"):
+            conn = live.get(row["name"], {})
+            system.append({"name": row["name"], "description": (conn.get("info") or {}).get(
+                "title", ""), "tools": len(conn.get("tools") or []),
+                "disabled": not bool(row["enabled"]), "off": not bool(row["enabled"])})
+        project = [{"name": name, "description": "（本机启动的服务器）",
+                    "tools": len(cfg.get("tools") or []), "disabled": False, "source": "project"}
+                   for name, cfg in project_mcp.load(here).items()]
+        return {"cwd": here, "skills": skill_groups,
+                "mcp": [{"source": "system", "dir": "", "items": system},
+                        {"source": "project", "dir": project_mcp.mcp_path(here), "items": project}],
+                "max_skill_chars": agents.MAX_SKILLS_CHARS}
+
+    @api.post("/agents/render")
+    def render_agent(body: AgentRenderIn):
+        """Turn the settings form's key rows into YAML for validation and
+        saving (ADR 0116 §8): only checked rows are written back, unchecked
+        ones stay absent so they keep following the system configuration."""
+        out = body.rows_to_yaml()
+        return {"yaml": yaml.safe_dump(out, allow_unicode=True, sort_keys=False, width=4096)}
+
+    @api.get("/agents/{name}/raw")
+    def agent_raw(name: str, cwd: str = ""):
+        """The unmodified YAML text and parsed keys of a system or project
+        agent, for the raw-YAML tab and for copying a project agent."""
+        here = _agent_cwd(cwd)
+        path = agents.find(here, name)
+        if path is None:
+            raise HTTPException(404, f"找不到 agent <{name}>")
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError as e:
+            raise HTTPException(400, f"读不了 agent 文件（{path}）：{e}") from e
+        try:
+            keys = agents.load(path, name)["keys"]
+        except agents.AgentError:
+            keys = {}
+        return {"name": name, "path": path, "yaml": text, "keys": keys}
+
+    @api.get("/agents/{name}/preview")
+    def agent_preview(name: str, cwd: str = "", slot: str = "chat"):
+        """The full composed system prompt of one agent at one position. The
+        front end folds the Skill blocks (which are part of the text)."""
+        slot = _agent_slot(slot)
+        here = _agent_cwd(cwd, slot)
+        if agents.find(here, name) is None:
+            raise HTTPException(404, f"找不到 agent <{name}>")
+        cfg = _agent_assembled(slot, name, here)
+        settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
+        session = _agent_session(slot, name, here)
+        # A preview composes without touching a session's stored snapshot:
+        # the panel is showing what would be sent, not changing a conversation.
+        prompt = state.agent.session_system_prompt(
+            None, "task" if slot == "task" else "chat", here, [],
+            turn_options(db, session, settings, cfg), assembled=cfg)
+        return {"name": name, "slot": slot, "cwd": here,
+                "system_prompt": prompt, "tools": [], "tool_definitions": "[]",
+                "variables": ["{cwd}", "{date}", "{os}", "{session_id}"],
+                "tokens": llm.estimate_tokens(prompt), "keys": cfg["keys"],
+                "skill_files": cfg["skill_files"], "mcp": cfg["mcp"],
+                "warnings": cfg["warnings"], "notes": cfg["notes"]}
+
+    @api.get("/agents/{name}")
+    def get_agent(name: str, cwd: str = "", slot: str = "chat"):
+        """One agent at one position: the assembled per-key values with their
+        source, inactive marks, Skill/MCP statuses and the notes of a turn."""
+        slot = _agent_slot(slot)
+        here = _agent_cwd(cwd, slot)
+        brief = _agent_brief(here, name)
+        try:
+            cfg = _agent_assembled(slot, name, here)
+        except HTTPException as e:
+            brief.update(status="error", error=str(e.detail))
+            cfg = None
+        if cfg is None:
+            if agents.find(here, name) is None:
+                raise HTTPException(404, f"找不到 agent <{name}>")
+            return {"brief": brief, "config": None, "name": name, "slot": slot, "cwd": here,
+                    "scenario_limits": agents.scenario_limits()}
+        system_cfg = agents.system_config(slot, {k: db.get_setting(k) for k in DEFAULT_SETTINGS})
+        # 没勾「定义」的 prompt 行显示系统模板的前段（角色 + <rules>），让人不勾也知道现在是什么。
+        system_cfg["prompt"] = agents.split_template(
+            db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT)[0]
+        info = {"brief": brief, "config": {k: v for k, v in cfg.items()
+                                            if k not in ("agent_skills", "prompt")}}
+        info.update(name=name, slot=slot, cwd=here, system_config=system_cfg,
+                    scenario_limits=agents.scenario_limits(),
+                    warnings=cfg["warnings"], notes=cfg["notes"],
+                    skill_files=cfg["skill_files"], mcp=cfg["mcp"],
+                    used=_agent_used(name))
+        return info
+
+    def _system_agent_path(name: str) -> Path:
+        problem = agents.name_problem(name)
+        if problem:
+            raise HTTPException(400, f"agent <{name}> 不合规：{problem}")
+        return Path(agents.system_agents_dir()) / (name + ".yaml")
+
+    def _save_system_agent(name: str, text: str) -> dict:
+        try:
+            definition = agents.parse(text, name)
+        except agents.AgentError as e:
+            raise HTTPException(400, str(e)) from e
+        target = _system_agent_path(name)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        except OSError as e:
+            raise HTTPException(400, f"写不了 agent 文件（{target}）：{e}") from e
+        return {"name": name, "path": str(target), "notes": definition["notes"]}
+
+    @api.post("/agents/system")
+    def create_agent(body: AgentWriteIn):
+        name = (body.name or "").strip()
+        _system_agent_path(name)  # name rules, including the reserved main
+        if _system_agent_path(name).exists():
+            raise HTTPException(409, f"系统 agent <{name}> 已存在，不能覆盖")
+        return _save_system_agent(name, body.yaml)
+
+    @api.put("/agents/system/{name}")
+    def update_agent(name: str, body: AgentWriteIn, cwd: str = ""):
+        path = _system_agent_path(name)
+        if not path.is_file():
+            # 项目 agent 只读：项目里的同名文件不能用系统写接口盖掉
+            if agents.find(_agent_cwd(cwd), name) is not None:
+                raise HTTPException(409, f"agent <{name}> 是项目 agent，只读，不能修改")
+            raise HTTPException(404, f"找不到系统 agent <{name}>")
+        return _save_system_agent(name, body.yaml)
+
+    @api.delete("/agents/system/{name}")
+    def delete_agent(name: str, cwd: str = ""):
+        path = _system_agent_path(name)
+        if not path.is_file() and agents.find(_agent_cwd(cwd), name) is not None:
+            raise HTTPException(409, f"agent <{name}> 是项目 agent，只读，不能删除")
+        used = _agent_used(name)
+        blockers = []
+        if used["integration"]:
+            blockers.append("接入")
+        if used["assistant"]:
+            blockers.append("值守")
+        if blockers:
+            raise HTTPException(409, f"agent <{name}> 还被{'、'.join(blockers)}用着，请先在对应设置里换掉")
+        if not path.is_file():
+            # 文件已经不在了：没有东西可删，清掉还指着这个名字的会话与任务，
+            # 列表里那一行才消失（空名字 = 主 agent）。
+            with db.transaction() as tx:
+                sessions = tx.execute("UPDATE sessions SET agent = '' WHERE agent = ?", (name,)).rowcount
+                tasks = tx.execute("UPDATE tasks SET agent = '' WHERE agent = ?", (name,)).rowcount
+            return {"ok": True, "name": name, "missing": True, **used,
+                    "sessions": sessions, "tasks": tasks}
+        try:
+            path.unlink()
+        except OSError as e:
+            raise HTTPException(400, f"删不了 agent 文件（{path}）：{e}") from e
+        return {"ok": True, "name": name, **used}
+
+    def _import_agent_file(path: Path, name: str | None = None, upload: bool = False) -> dict:
+        try:
+            resolved = path.resolve(strict=True)
+            text = resolved.read_text(encoding="utf-8")
+        except UnicodeError as e:
+            raise HTTPException(400, f"agent 文件必须是 UTF-8 文本：{e}") from e
+        except OSError as e:
+            raise HTTPException(400, f"读不了 agent 文件（{path}）：{e}") from e
+        finally:
+            if upload:
+                path.unlink(missing_ok=True)
+        name = (name or "").strip() or resolved.stem
+        problem = agents.name_problem(name)
+        if problem:
+            raise HTTPException(400, f"agent <{name}> 不合规：{problem}")
+        target = _system_agent_path(name)
+        if target.exists():
+            raise HTTPException(409, f"系统 agent <{name}> 已存在，不能覆盖")
+        return _save_system_agent(name, text)
+
+    @api.post("/agents/import")
+    async def import_agent(request: Request):
+        form = None
+        if "multipart/form-data" in (request.headers.get("content-type") or ""):
+            form = await request.form()
+        file = form.get("file") if form is not None else None
+        body = {}
+        if form is not None:
+            path = str(form.get("path") or "")
+        else:
+            try:
+                body = await request.json()
+            except ValueError:
+                body = {}
+            path = str(body.get("path") or "")
+        if file is not None:
+            filename = file.filename or ""
+            if not filename.lower().endswith(agents.SUFFIXES):
+                raise HTTPException(400, "agent 文件必须是 .yaml 或 .yml")
+            name, _ = os.path.splitext(os.path.basename(filename))
+            try:
+                raw = await file.read(agents.MAX_PROMPT_CHARS + 10_000)
+            except OSError as e:
+                raise HTTPException(400, f"读不了上传的文件：{e}") from e
+            return _import_agent_file(_upload_temp(raw), name, upload=True)
+        if not path.strip():
+            raise HTTPException(400, "上传 .yaml 文件或填写本机路径")
+        return _import_agent_file(Path(os.path.abspath(os.path.expanduser(local_cwd(path.strip())))),
+                                  str(body.get("name") or "") or (str(form.get("name") or "") if form is not None else ""))
+
+    def _upload_temp(raw: bytes) -> Path:
+        """Validate the upload from a temporary file: the import handler does
+        not need to trust the browser-supplied name beyond its suffix."""
+        import tempfile
+        fd, temp = tempfile.mkstemp(prefix="agent-import-", suffix=".yaml")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+        except OSError:
+            os.unlink(temp)
+            raise
+        return Path(temp)
+
     @api.get("/sessions/{session_id}")
     def get_session(session_id: str):
         return _session(session_id)
@@ -699,6 +1222,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             "prompt_tokens": sum(t["prompt_tokens"] for t in tasks),
             "completion_tokens": sum(t["completion_tokens"] for t in tasks),
             "models": models,
+            # The agent the next turn runs under, with its per-key actual
+            # configuration (ADR 0116 §6); describe() composes the prompt the
+            # agent makes, so the dialog shows that prompt too.
+            "agent": _agent_config(session) if (session.get("agent") or "") else None,
             **state.agent.describe(session, mode),
         }
 
@@ -709,6 +1236,25 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(404, "session not found")
         _not_integration(current)
         fields: dict[str, Any] = {}
+        # The agent (ADR 0116 §6): a name selects it for the next turn, '' or
+        # None goes back to the main agent. A conversation with an agent runs
+        # under its assembled configuration, so a request that also carries a
+        # session switch or a single-turn limit is refused instead of silently
+        # ignored; the model picker beside the editor is the one exception.
+        agent_given = "agent" in body.model_fields_set
+        selected = (body.agent or "").strip()[:64] if agent_given else ""
+        agent_now = (current.get("agent") or "")
+        if selected:
+            _agent_definition(current["cwd"], selected)  # 400 when it is not usable
+        if selected or (agent_given and not selected):
+            fields["agent"] = selected
+        effective_agent = selected if agent_given else agent_now
+        if effective_agent:
+            blocked = [k for k in _AGENT_LOCKED_FIELDS if k in body.model_fields_set]
+            if blocked:
+                raise HTTPException(400, f"this session runs under agent <{effective_agent}>: "
+                                         f"{', '.join(sorted(blocked))} come from the agent's configuration "
+                                         "and cannot be set on the session (switch to the main agent first)")
         if body.title is not None:
             fields["title"] = body.title.strip()[:200]
         if body.marker is not None:
@@ -718,14 +1264,20 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if body.flag not in (*MARKS, ""):
                 raise HTTPException(400, "flag must be in_progress, follow_up, done, cancelled or '' (clear)")
             fields["flag"] = body.flag or "cleared"
-        if "model_id" in body.model_fields_set and "auto_order" in body.model_fields_set:
+        # A selected agent's own `model` key replaces whatever the body says
+        # about the model (ADR 0116 §6): the session keeps the applied choice
+        # as its own, so the picker beside the editor still works afterwards.
+        model_sync = _agent_model_fields(current["cwd"], selected) if selected else None
+        if model_sync is None and "model_id" in body.model_fields_set and "auto_order" in body.model_fields_set:
             raise HTTPException(400, "model_id and auto_order are exclusive")
-        if body.random_model:
+        if model_sync is None and body.random_model:
             # Draw now and pin (ADR 0033); the TUI's `/model random`.
             if "model_id" in body.model_fields_set or "auto_order" in body.model_fields_set:
                 raise HTTPException(400, "random_model excludes model_id and auto_order")
             body = body.model_copy(update={"model_id": _draw_model()["id"], "random_model": None})
-        if "model_id" in body.model_fields_set:
+        if model_sync is not None:
+            fields.update(model_sync)
+        elif "model_id" in body.model_fields_set:
             # A positive id pins the session to that model; there is no sentinel.
             if not body.model_id or body.model_id < 1:
                 raise HTTPException(400, "model_id must be a positive model id")
@@ -788,6 +1340,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                     project_opts.update(gen)
                     db.set_project_options(current["cwd"], json.dumps(project_opts, ensure_ascii=False))
         if fields:
+            if fields.get("agent", agent_now) != agent_now:
+                # A different agent is a different configuration: the session's
+                # stored prompt version is rebuilt on the next turn (ADR 0110,
+                # 0116 §5), even when the composed text happens to match.
+                db.mark_prompt_snapshot_stale(session_id)
             db.update_session(session_id, updated_at=current["updated_at"], **fields)
         return {"ok": True}
 
@@ -1336,12 +1893,30 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     # conclusion never changes it and has no status of its own (ADR 0101, 0103).
 
     @api.get("/tasks")
-    def list_tasks(status: str = "", q: str = "", limit: int = 50, offset: int = 0):
-        """Tasks submitted over MCP. Chat turns are tasks too, but they are shown in their sessions."""
+    def list_tasks(status: str = "", q: str = "", agent: str = "", limit: int = 50, offset: int = 0):
+        """Tasks submitted over MCP. Chat turns are tasks too, but they are shown in their sessions.
+
+        `agent` filters by the agent recorded on the turn (ADR 0116 §6): empty
+        is every task, ``main`` means the main agent (empty ``tasks.agent``),
+        any other value matches that name exactly. An unknown or deleted agent
+        name simply matches nothing; a syntactically illegal name is a 400.
+        The filter is echoed in the response so the caller can see what was
+        applied even when nothing matched.
+        """
+        agent = (agent or "").strip()
+        if agent and agent != "main":
+            problem = agents.name_problem(agent)
+            if problem:
+                raise HTTPException(400, f"agent <{agent}> 不合规：{problem}")
         where, params = ["mode = 'task'"], []
         if status:
             where.append("status = ?")
             params.append(status)
+        if agent == "main":
+            where.append("agent = ''")
+        elif agent:
+            where.append("agent = ?")
+            params.append(agent)
         for word in q.split():  # every word must appear somewhere in the task
             where.append("(instruction LIKE ? OR id LIKE ? OR caller LIKE ? OR cwd LIKE ? "
                          "OR IFNULL(result, '') LIKE ? OR IFNULL(error, '') LIKE ?)")
@@ -1349,7 +1924,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         clause = "WHERE " + " AND ".join(where)
         total = db.one(f"SELECT COUNT(*) AS n FROM tasks {clause}", params)["n"]
         rows = db.all(
-            f"SELECT id, substr(instruction, 1, 300) AS instruction, cwd, caller, status, created_at, "
+            f"SELECT id, substr(instruction, 1, 300) AS instruction, cwd, caller, agent, status, created_at, "
             f"started_at, finished_at, models, rounds, tool_calls, prompt_tokens, completion_tokens, timeout_s, gen_ms, context_tokens, context_window "
             f"FROM tasks {clause} ORDER BY created_at DESC LIMIT ? OFFSET ?",
             [*params, max(1, min(limit, 200)), max(0, offset)],
@@ -1358,7 +1933,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             r["models"] = json.loads(r["models"])
         counts = {r["status"]: r["n"] for r in db.all(
             "SELECT status, COUNT(*) AS n FROM tasks WHERE mode = 'task' GROUP BY status")}
-        return {"total": total, "items": rows, "counts": counts, "default_timeout_s": db.get_setting("task_timeout_s")}
+        return {"total": total, "items": rows, "counts": counts, "agent_filter": agent,
+                "default_timeout_s": db.get_setting("task_timeout_s")}
 
     def _stats_payload(start: str = "", end: str = "", model: str = "", date: str = "") -> dict:
         """Model usage by date, by model, and by both, with the totals. A `date`
@@ -1416,16 +1992,27 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/tasks")
     async def create_task(body: TaskIn):
-        """A task created in the panel: same thing as an MCP submit, by a person."""
+        """A task created in the panel: same thing as an MCP submit, by a person.
+
+        A selected agent is resolved against the task's working directory here,
+        before anything is created: a missing or invalid one is a 400 listing
+        the available agents (ADR 0116 §6/§7) instead of a task that fails on
+        its first turn. An agent owns the task's time limit, so `timeout_s` is
+        ignored (not stored) whenever an agent is selected.
+        """
         instruction = body.instruction.strip()
         cwd = os.path.abspath(os.path.expanduser(local_cwd(body.cwd.strip()))) if body.cwd.strip() else ""
         if not instruction:
             raise HTTPException(400, "the instruction is empty")
         if not os.path.isdir(cwd):
             raise HTTPException(400, f"not a directory: {cwd or '(empty)'}")
-        if body.timeout_s is not None and body.timeout_s <= 0:
+        agent = (body.agent or "").strip()[:64]
+        if agent:
+            _agent_definition(cwd, agent)  # 400 with the available names when unusable
+        timeout_s = None if agent else body.timeout_s
+        if timeout_s is not None and timeout_s <= 0:
             raise HTTPException(400, "the time limit must be greater than 0")
-        return {"id": state.tasks.submit(instruction, cwd, "panel", body.timeout_s, source="panel")}
+        return {"id": state.tasks.submit(instruction, cwd, "panel", timeout_s, source="panel", agent=agent)}
 
     def _task(task_id: str) -> dict:
         task = state.tasks.get(task_id)
@@ -1433,6 +2020,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(404, "task not found")
         task["models"] = json.loads(task["models"])
         task["attachments"] = _attachments_out(task.get("attachments"))  # as the session detail gives them
+        task["agent"] = task.get("agent") or ""
+        # The agent this turn actually ran under, as the detail table shows it
+        # (ADR 0116 §6): icon, status and the reason when its file is gone.
+        # Main agent has no brief at all, so it can never be mistaken for a
+        # broken one.
+        task["agent_brief"] = _agent_brief(task["cwd"], task["agent"]) if task["agent"] else None
         return task
 
     @api.get("/tasks/{task_id}")
@@ -1615,6 +2208,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         out = dict(row)
         out["api_key_set"] = bool(out.pop("api_key", ""))
         out["configured"] = bool(out["base_url"].strip())
+        out["available"] = generation.service_available(
+            {"protocol": out["protocol"], "base_url": out["base_url"], "api_key": out["api_key_set"]})
         return out
 
     def _generation_number(raw: Any, old: float, name: str, maximum: float) -> float:
@@ -1707,6 +2302,16 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         _generation_check(cfg)
         db.save_generation_service(kind, cfg)
         return _generation_out(db.get_generation_service(kind))
+
+    @api.delete("/generation/{kind}")
+    def reset_generation_service(kind: str):
+        """Restore one card to its unsaved defaults; the saved key is gone.
+
+        Clearing the switches here also fixes sessions that were saved while
+        the card only had an address (spec 0117).
+        """
+        _generation_saved(kind)  # unknown kinds still 404
+        return _generation_out(db.reset_generation_service(kind))
 
     @api.post("/generation/{kind}/test")
     async def test_generation_service(kind: str, body: GenerationServiceIn | None = None):
@@ -1894,6 +2499,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             "default_session_system_mcp", db.get_setting("default_session_mcp"))
         for key in SECRET_SETTINGS:
             out[key] = mask(out[key])
+        out["integration_agent_cwd"] = str(integrations.root(db))
         out["system_prompt"] = db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT
         out["mode_prompts"] = {m: db.get_setting(f"mode_prompt_{m}") or text for m, text in DEFAULT_MODE_PROMPTS.items()}
         out["tool_descriptions"] = tool_descriptions(db)
@@ -2054,6 +2660,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             unknown = set(data["integration_switches"]) - set(integrations.SWITCH_KEYS)
             if unknown:
                 raise HTTPException(400, f"unknown integration switches: {', '.join(sorted(unknown))}")
+        if "integration_agent" in data:
+            try:
+                data["integration_agent"] = agents.check_selection(data["integration_agent"],
+                                                                    str(integrations.root(db)))
+            except agents.AgentError as e:
+                raise HTTPException(400, str(e)) from None
         if "integration_enabled" in data:
             db.set_setting("integration_enabled", bool(data["integration_enabled"]))
         if "integration_model_sort" in data:
@@ -2069,6 +2681,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             saved = integrations.switches(db)
             saved.update({k: bool(v) for k, v in data["integration_switches"].items()})
             db.set_setting("integration_switches", saved)
+        if "integration_agent" in data:
+            db.set_setting("integration_agent", data["integration_agent"])
         state.integrations.sync_sessions()
 
     # -- access tokens ---------------------------------------------------------

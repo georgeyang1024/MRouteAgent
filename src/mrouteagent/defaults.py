@@ -128,6 +128,9 @@ DEFAULT_SETTINGS = {
     "assistant_session_id": "",
     "assistant_model_id": 0,
     "assistant_model_sort": "random",
+    # Agent settings
+    "integration_agent": "",
+    "assistant_agent": "",
 }
 
 # Factual wording shared by the wait tool's description and its parameter.
@@ -351,7 +354,11 @@ DEFAULT_TOOL_DESCRIPTIONS = {
         "itself: use paths relative to that `cwd` for files inside it and absolute paths for files "
         "outside it, not file contents; a line reference is a hint for where to start, not extracted "
         "text. A succeeded child's final "
-        "message uses only ## Conclusion and ## Evidence — no To do."
+        "message uses only ## Conclusion and ## Evidence — no To do. Each task may optionally specify "
+        "an `agent` parameter (name) to choose which agent runs it; the name is resolved against the "
+        "task's working directory (project agents first, then system agents). If omitted, the task runs "
+        "with the main agent. If the agent is not found or invalid, the entire batch is rejected with "
+        "a list of available agents."
     ),
     "wait": (
         "Wait for all named AgentTasks and return each final result or failure. Pass the whole batch in one "
@@ -404,6 +411,11 @@ TOOL_PARAM_DESCRIPTIONS = {
     ),
     "ids": "AgentTask ids returned by `submit_tasks`; pass all the ids you care about in one call.",
     "timeout_s": WAIT_TIMEOUT_NOTE,
+    "agent": (
+        "Optional agent name for this task. When omitted or empty, the task runs with the main agent. "
+        "The name is resolved against the task's working directory: project agents first, then system agents. "
+        "If the agent is not found or invalid, the entire batch is rejected with a list of available agents."
+    ),
 }
 
 # What `{scratch}` in the system prompt becomes for a turn whose tools can
@@ -535,3 +547,7 @@ need to check what was observed or where it is in the files.
 {summary}
 </progress_summary>
 """
+
+# The preview placeholders (ADR 0033)
+PREVIEW_CWD = "{cwd}"
+PREVIEW_SESSION = "{session_id}"

@@ -616,6 +616,105 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .model-pick .small { flex: none; }
 .composer .model-pick .session-model { flex: 1 1 auto; min-width: 0; }
 .cache-hit { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: help; }
+/* agent 胶囊（ADR 0116）：composer 行内可点的切换胶囊（agent-slot 内，弹层仿 plus-menu）。
+   会话列表行、标题旁与轮次头里是同一颗的只读用例；agent 坏了（文件没了或定义有误）整颗转红。 */
+.agent-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 12px; background: var(--info-bg); color: var(--info); font-size: 12.5px; cursor: pointer; border: 1px solid transparent; max-width: 200px; min-width: 0; vertical-align: middle; }
+.agent-chip .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-chip:hover { border-color: var(--info); text-decoration: none; }
+.agent-chip.main { background: var(--idle-bg); color: var(--idle); }
+.agent-chip.err { background: var(--err-bg); color: var(--err); }
+.agent-chip.err:hover { border-color: var(--err); }
+/* 只读用例（列表行/标题旁/轮次头）不可点：光标跟所在元素走 */
+.session .agent-chip, .conv-head .agent-chip, .turn-agent .agent-chip { cursor: inherit; }
+.agent-slot { position: relative; flex: none; }
+/* 胶囊弹层（ADR 0116 §6，2026-12-11 补）：位置由 popupPos.placePopup 算好后内联
+   fixed 定位，不参与文档布局、不再把页面撑长；箭头指向胶囊，水平位置跟 --agent-caret-x 走 */
+.plus-menu.agent-menu { position: fixed; bottom: auto; }
+.plus-menu.agent-menu.top::after {
+  content: ''; position: absolute; bottom: -6px; left: var(--agent-caret-x, 24px);
+  width: 11px; height: 11px; background: var(--panel);
+  border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  transform: translateX(-50%) rotate(45deg);
+}
+.plus-menu.agent-menu.bottom::after {
+  content: ''; position: absolute; top: -6px; left: var(--agent-caret-x, 24px);
+  width: 11px; height: 11px; background: var(--panel);
+  border-left: 1px solid var(--border); border-top: 1px solid var(--border);
+  transform: translateX(-50%) rotate(45deg);
+}
+/* 配置卡里可点的折叠行（AgentConfigCard 与 Agent 设置页详情共用） */
+.kv-row.rest-row { width: 100%; background: transparent; cursor: pointer; text-align: left; border: 0; border-bottom: 1px solid var(--border); font: inherit; color: inherit; }
+/* 轮次头：本轮跑在哪个 agent 下（主 agent 是空串，不渲染） */
+.turn-agent { font-size: 12px; margin: 2px 0; }
+/* 实际配置卡的简版（ADR 0116 §6）：逐 key 一行，来源用文字标注；
+   .kv 是别的 dt/dd 网格，这里只用 .kv-row 系列类名 */
+.kv-row { display: flex; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--border); align-items: baseline; }
+.kv-row:last-child { border-bottom: none; }
+.kv-key { flex: none; width: 190px; font-weight: 600; font-size: 12.5px; }
+.kv-val { flex: 1; min-width: 0; word-break: break-word; }
+.src { flex: none; font-size: 12px; }
+.src.agent { color: var(--info); font-weight: 600; }
+.src.sys { color: var(--muted); }
+.kv-row.off .kv-val, .kv-row.off .kv-key { text-decoration: line-through; color: var(--muted); }
+.agent-config-card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin: 4px 0 6px; }
+/* -- Agent 设置页（票 04）：列表状态、编辑行与多选弹窗 ---------------------- */
+.tag.ok { color: var(--ok, #2e7d32); } .tag.warn { color: #a86b00; }
+.tag.err, .tag.error { color: var(--err); }
+.tag.info { color: var(--info); background: var(--info-bg); border-radius: 4px; padding: 1px 6px; margin-right: 4px; }
+/* 编辑弹窗：分区、定义勾选、每行网格 */
+.agent-editor-mask { z-index: 22; }
+.agent-editor { max-width: 800px; max-height: 100%; overflow: auto; }
+.edit-tabs { display: flex; gap: 4px; margin: 0 0 10px; flex-wrap: wrap; align-items: center; }
+.edit-tabs button.on { background: var(--info-bg); color: var(--info); border-color: var(--info); }
+.edit-section { margin: 10px 0 4px; font-weight: 600; font-size: 13px; }
+.yaml-box { width: 100%; min-height: 360px; }
+.ovr-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.ovr-row { display: grid; grid-template-columns: 72px minmax(0, 210px) minmax(0, 1fr); gap: 8px; align-items: center; padding: 3px 6px; border-radius: 6px; }
+.ovr-row.on { background: var(--info-bg); }
+.ovr-row.wide { align-items: start; }
+.ovr-row select, .ovr-row input:not([type="checkbox"]), .ovr-row textarea { width: 100%; min-width: 0; }
+.ovr-row :disabled { opacity: 0.55; }
+.ovr-check { display: flex; align-items: center; gap: 4px; font-size: 12.5px; white-space: nowrap; cursor: pointer; }
+.ovr-label { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.ovr-control { min-width: 0; }
+/* Skills / MCP 行：chips ＋选择按钮 */
+.pick-field { display: flex; gap: 8px; align-items: flex-start; min-width: 0; }
+.pick-field > button { flex: none; }
+.pick-chips { flex: 1; min-width: 0; min-height: 32px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 4px 6px; border: 1px dashed var(--border); border-radius: 6px; background: var(--panel); }
+.pick-chip { padding: 0 8px; border-radius: 10px; font-size: 12px; line-height: 20px; background: var(--info-bg); color: var(--info); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+/* 详情（AgentCard 样式）：逐 key 一行，来源用标签；走系统配置的折进 <details> */
+.eff-table { margin: 6px 0; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; border-collapse: separate; border-spacing: 0; width: 100%; }
+.eff-table td { padding: 4px 8px; font-size: 12.5px; vertical-align: top; overflow-wrap: anywhere; }
+.eff-table td:first-child { white-space: nowrap; color: var(--muted); width: 1%; }
+.eff-table td:last-child { width: 1%; }
+.eff-table tr:last-child td { border-bottom: none; }
+.eff-table tr.off td:nth-child(2) { color: var(--muted); text-decoration: line-through; }
+.src-tag { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11px; line-height: 18px; white-space: nowrap; background: var(--idle-bg); color: var(--idle); }
+.src-tag.agent { background: var(--info-bg); color: var(--info); font-weight: 600; }
+.src-tag.sys { background: var(--idle-bg); color: var(--idle); }
+.agent-fold { margin: 6px 0; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+.agent-fold > summary { padding: 5px 8px; cursor: pointer; color: var(--muted); }
+.agent-fold[open] > summary { color: var(--text); }
+.agent-fold .eff-table { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; }
+@media (max-width: 640px) {
+  .ovr-row { grid-template-columns: 72px minmax(0, 1fr); }
+  .ovr-row > :last-child { grid-column: 1 / -1; }
+  .pick-field { flex-wrap: wrap; }
+}
+.agent-picker-modal { max-width: 900px; width: calc(100vw - 32px); max-height: calc(100vh - 48px); display: flex; flex-direction: column; min-height: 0; }
+.agent-picker-modal .modal-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.agent-picker-modal .modal-head, .agent-picker-modal .modal-foot { flex: none; }
+.pick-wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 320px); gap: 12px; min-height: 260px; }
+.pick-left { border: 1px solid var(--border); border-radius: 6px; padding: 8px; overflow: auto; max-height: 46vh; }
+.pick-right { border: 1px solid var(--border); border-radius: 6px; padding: 8px; overflow: auto; max-height: 46vh; }
+.pick-wrap .grp { color: var(--muted); font-size: 12px; font-weight: 600; margin: 8px 0 4px; }
+.pick-wrap .grp:first-child { margin-top: 0; }
+.pick-item { display: flex; gap: 8px; align-items: baseline; padding: 5px 4px; border-radius: 4px; cursor: pointer; }
+.pick-item:hover { background: var(--code-bg); }
+.pick-item.disabled { opacity: .55; cursor: not-allowed; }
+.pick-item .nm { flex: none; font-weight: 600; }
+.pick-item .ds { color: var(--muted); font-size: 12px; }
+.row-item { display: flex; align-items: baseline; gap: 6px; padding: 5px 2px; border-bottom: 1px solid var(--border); }
 .dirlist { border: 1px solid var(--border); border-radius: 6px; max-height: 300px; overflow-y: auto; overflow-x: hidden; margin: 12px 0; }
 .diritem { display: block; width: 100%; text-align: left; background: none; border: none; border-bottom: 1px solid var(--border); border-radius: 0; color: var(--text); padding: 6px 10px; overflow: hidden; text-overflow: ellipsis; }
 .recent-path { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
@@ -924,3 +1023,35 @@ button.thumb:hover { filter: brightness(0.94); }
 .badge.integration-badge { margin-right: 6px; color: var(--info); background: var(--info-bg); }
 /* 生成服务卡片（ADR 0091）：工作流与请求体是一整段 JSON，给模板框更高的默认高度 */
 .gen-template { min-height: 180px; }
+
+/* 多 agent 设置页（ADR 0116，2026-12-11 重做）：列表把来源、遮蔽、委派与被谁用着摊开，
+   详情是页内整页（列表隐藏），位置页签与逐 key 表沿用 .eff-table / .src-tag。 */
+.agent-list td { vertical-align: top; }
+.agent-list tr.dim td { color: var(--muted); }
+.agent-tabs { display: flex; gap: 4px; margin: 12px 0 8px; flex-wrap: wrap; }
+.agent-tabs button.on { background: var(--info-bg); color: var(--info); border-color: var(--info); }
+.agent-detail-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0 4px; }
+.agent-detail-head h3 { margin: 0; }
+.agent-issues { margin: 8px 0 0; padding-left: 18px; }
+.agent-issues li { margin: 2px 0; }
+.row-actions { display: flex; gap: 14px; align-items: center; }
+
+/* 编辑弹窗：确认与取消都在右上角，标题太长时先缩标题。 */
+.agent-editor .modal-head { display: flex; gap: 10px; align-items: center; }
+.agent-editor .modal-head h3 { flex: 0 1 auto; min-width: 0; }
+.agent-editor .modal-head button { flex: none; }
+
+/* 弹窗通用头尾（2026-12-12）：原来没有样式，新建/导入 agent 弹窗的按钮粘在一起。 */
+.modal-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.modal-head h3 { margin: 0; min-width: 0; }
+.modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 16px; }
+.agent-dialog { max-width: 520px; }
+.agent-dialog .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+.agent-dialog .field-label { font-size: 12.5px; color: var(--muted); }
+.agent-dialog select, .agent-dialog input, .agent-dialog textarea { width: 100%; }
+/* 场景钳制的标识：编辑表单的行尾与详情的「场景约束」共用。 */
+.clamp-mark { color: var(--warn); cursor: help; margin-left: 4px; }
+.ovr-row textarea.prompt-box { min-height: 260px; resize: vertical; }
+.agent-limits { border: 1px solid var(--border); border-radius: 8px; margin: 6px 0; }
+.agent-limits .hint { padding: 6px 12px 0; }
+.agent-limits .kv-row.limit-hit .kv-val { color: var(--warn); }

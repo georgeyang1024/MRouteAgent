@@ -222,7 +222,7 @@ mrouteagent-messenger                  # 前台运行
 | `execute_sql` | 按路径对一个 SQLite 文件执行 SQL（参数 `path`、`sql`、可选的 `params`）。相对路径按工作目录解析；文件必须已存在，不会新建，也不改它的日志模式。不设任何禁止：哪个库都能开，ATTACH、DETACH 照常执行。多条语句、整次一个事务、每条最多显示 200 行、30 秒超时。 |
 | `bash_background`、`bash_output`、`bash_kill`（Windows 上是 `powershell_background` 等） | 后台运行三件套：启动一条命令立即返回 `bg_<id>`，不等它跑完；查询工具返回自上次查询以来的新增输出和当前状态（运行中 / 已退出带退出码 / 已终止），`wait_s` 不给就立即取当前输出、给正数才等待且封顶到系统「命令超时上限」600 秒、给 0 报错；终止工具杀掉整个进程组并带回最后打印的输出。每平台一套，跟随平台自己的 shell（Linux/macOS 是 bash，Windows 上 powershell——装了 WSL 也不再加第二套后台）；长命令——dev server、构建、长时间测试——不再占住整轮或撞上命令超时。后台 shell 挂在会话上：对话里跨轮存活，任务会话随任务结束终止，会话删除一并终止，服务重启后全部消失；每会话最多同时 10 个。非零退出码如实报告，不算错误。对话由会话开关控制（新对话的初值是会话默认设置里的「后台 shell 工具」），任务由任务设置里的独立开关控制。见 [ADR 0026](docs/adr/0026-后台shell工具.md)。 |
 | `web_search`、`web_fetch` | 始终提供。填了 Tavily 或 Firecrawl 的 API key 就用该服务；没填时用免 key 的内置方式：搜索读 Bing 的结果页，失败再读 DuckDuckGo 的；抓取直接下载网页（最多 5MB）并把 HTML 转成 Markdown，网页标出了 `<main>` 时只取正文。不运行 JavaScript，也不读 PDF；填 key 后两者都能处理。 |
-| `mcp__mrouteagent__submit_tasks`、`mcp__mrouteagent__wait`、`mcp__mrouteagent__status`、`mcp__mrouteagent__cancel`、`mcp__mrouteagent__generate_conclusion` | 本服务的任务工具，与对外 MCP 上的 `submit_tasks`、`wait`、`status`、`cancel`、`generate_conclusion` 是同一套定义，名字就是接入方看到的那种写法；描述在面板的"MCP 服务"页修改。只有对话消息和面板里新建的任务提供；由 `submit_tasks` 启动的任务没有，委派只有一层。 |
+| `mcp__mrouteagent__submit_tasks`、`mcp__mrouteagent__wait`、`mcp__mrouteagent__status`、`mcp__mrouteagent__cancel`、`mcp__mrouteagent__generate_conclusion` | 本服务的任务工具，与对外 MCP 上的 `submit_tasks`、`wait`、`status`、`cancel`、`generate_conclusion` 是同一套定义，名字就是接入方看到的那种写法；描述在面板的"MCP 服务"页修改。对话消息、面板里新建的任务，以及 `subagents` 开关打开的 agent 都能拿到；后者可以继续委派，不设层数上限。 |
 | `mcp__<服务器>__<工具>` | 面板“系统 MCP”页里配置的服务器的工具（直接粘贴 Claude Code 格式的 `mcpServers` JSON；“编辑”可就地改单个服务器的名字和配置，`env`/`headers` 里打码的值不替换就保持原样；展开工具时还会显示服务器握手时给出的自我说明：名称、版本、简介和使用说明），以及仓库根 `.mcp.json` 里声明的项目服务器的工具；同名时项目优先。项目服务器不归面板管理，只加载和刷新。 |
 | `view_image` | 按附件 id 查看会话里的一张图片，或按路径打开本地图片（打开时登记成附件）：能看图的模型拿回原图，其它模型拿回本机 OCR 识别出的文字（只有文字，需要 `pip install 'mrouteagent[ocr]'`）。不调用任何模型。只在打开「图片」开关的轮次提供。见 [ADR 0053](docs/adr/0053-图片输入.md) 和 [ADR 0091](docs/adr/0091-生成图片与视频.md)。 |
 | `generate_image`、`image_status`、`generate_video`、`video_status` | 两组生成工具：`generate_image(prompt, path)` / `generate_video(prompt, path)` 提交后立刻拿到 `gen_<id>`；对应的 status 工具报告 queued / running / done / failed / lost 和产物路径（`wait_s` 不给就立即取当前状态、给正数才等待且封顶到系统「命令超时上限」600 秒、给 0 报错；不给 id 则列出本会话最近十个任务）。`generate_image` 另有 `reference`：会话附件 id 或本地图片路径。产物写到模型给的路径（相对路径按任务工作目录解析），覆盖已有文件会说明原大小，是普通文件、不是附件。每组工具只在对应服务卡片填了地址且开关打开时提供——对话默认关，智能体任务默认开。见 [ADR 0091](docs/adr/0091-生成图片与视频.md)。 |
@@ -231,7 +231,7 @@ mrouteagent-messenger                  # 前台运行
 
 命令输出只保留最后 2000 行或 50KB，完整输出另存到临时文件。
 
-委派有两道防死循环的闸：自报名字为 `mrouteagent` 的下游服务器会被拒绝接入；由 `submit_tasks` 启动的任务拿不到任务工具，不能再往下派。
+委派有一道防绕回本服务的闸：自报名字为 `mrouteagent` 的下游服务器会被拒绝接入。委派层数不设上限：没开 `subagents` 的 agent 拿不到任务工具，是链条的终点；每层有自己的步数与时限，跑飞的批次由人停掉。
 
 ## 步数上限
 
@@ -254,6 +254,63 @@ mrouteagent-messenger                  # 前台运行
 新建对话在会话产生之前先把设置问清楚：侧栏顶部的「＋ 新建对话」和组标题上的「＋」都先弹设置框——工作目录（直接输入，或用“浏览”选）、标题、模型，以及下面那些开关——点「创建」才会有这个会话。开关的初值就是服务本来会用的那套（`GET /api/sessions/defaults?cwd=`：聊天设置里的默认值，再叠上该目录留下的 Skills 开关），创建请求只把被改动过的带回去，所以一路点过设置框不会改写目录的继承值。
 
 对话页右上角的“设置”按对话设置名称，以及：项目 MCP 开关（仓库根 `.mcp.json` 里的服务器）、系统 MCP 开关（面板“系统 MCP”页的服务器）、子智能体开关（这个对话能不能派出智能体任务：五个任务工具和提示词里的并行智能体任务段落只看它，和 MCP 开关无关）、项目Skills 开关、系统 Skills 开关、每个Skills各自的开关、定时任务开关（关掉后模型拿不到定时任务三件套，已存在的照样到点触发）。Skills 开关同时按目录保存：这里新建的对话沿用（MCP 开关重新打开），改动从该对话的下一条消息起生效；对话启动的任务不跟这些开关，所有任务都只跟任务设置（见上）。设置里还有“刷新”按钮：项目文件和Skills目录在新建对话时读取一次，改动之后点它重新扫描；项目 `.mcp.json` 和Skills只加载不管理，配置都在文件里。
+
+## Agent
+
+Agent 是一个 YAML 文件定义的一组配置：在对话、智能体任务、接入、值守四个位置选中它，它就代替主 agent；定义了的 key 覆盖该位置的系统配置并锁定，没定义的 key 走系统配置、显示系统当前值并置灰。`main` 保留给内置的主 agent；不选 agent 时行为不变。见 [ADR 0116](docs/adr/0116-用YAML定义可替换主agent的Agent.md)。
+
+### 定义 agent
+
+系统 agent 放在 `<数据目录>/agents/<名字>.yaml`，在面板「设置 → 多 agent 设置」页管理；项目 agent 放在工作目录到仓库根各层的 `.agents/agents/<名字>.yaml`，面板里只读；同名时项目优先。名字只能用小写字母、数字、`-`、`_`，以字母或数字开头，最长 64 个字符；`.yaml` 和 `.yml` 都认。`prompt_file` 按 agent 文件所在目录解析，不按任务工作目录。定义了 `skills` 时各 `SKILL.md` 全文放进 `<agent_skills>`（单文件最多 40000 字、合计最多 120000 字），不走按需加载。
+
+```yaml
+# .agents/agents/code-reviewer.yaml   只写要定义的 key，其余走系统配置
+description: 只读评审改动，输出问题清单      # 必填，选择列表和委派清单里显示
+icon: 🔍                                   # 可选，不写是 🤖
+
+prompt: |                                  # 替换模板里的「角色 + <rules>」整段；也可以用 prompt_file
+  你是代码评审者。只读不改……
+model: {auto: high}                        # 或 {pin: 供应商名/模型ID}
+
+modify_exec: true                          # write、edit、bash/powershell、execute_sql
+bash_bg: false
+schedules: false
+subagents: false                           # 能否委派其它 agent（智能体任务工具）
+tools_deny: [write, edit, execute_sql]     # 只留 bash 跑 git、grep
+
+skills: [code-review]                      # 只用这几个，全文进提示词；[] 表示不用 Skill
+mcp: [codegraph, jenkins-pack]             # 只用这几个服务器；[] 表示不用 MCP
+memory: false
+
+compaction_threshold: 0.6
+max_steps: 40
+timeout_s: 900                             # 对话、任务、接入、值守每一轮的时限
+```
+
+只读评审类 agent 不要关掉 `modify_exec`：那样连 `bash` 也没了，没法跑 `git`、`grep`。按上面的写法定义 `modify_exec: true`，再用 `tools_deny: [write, edit, execute_sql]` 去掉写类工具。系统开关仍是上限：面板里系统关掉的 Skill、停用的 MCP 服务器，任何 agent 都拿不到。
+
+### 四个位置怎么选
+
+- **对话**：消息开头（或空白之后）敲 `@`，或点输入框里模型下拉左边的 agent 胶囊，两处是同一份列表，第一项是主 agent。「新建对话」和对话的「设置」里以只读方式显示选中 agent 的实际配置。终端里用 `/agent` 列出、切换，`/agent main` 切回主 agent。选择存在会话上（`sessions.agent`），下一轮生效；切换时模型静默换成 agent 的配置（仍可在输入框旁的下拉里临时手动换），历史不动。
+- **智能体任务**：新建任务弹窗有 Agent 下拉，选了之后时限输入框换成该 agent 的实际时限。经 MCP 调用时 `submit_tasks` 每一项可带可选 `agent`，不填用主 agent，绝不继承发起这一批的 agent；名字按任务的 `cwd` 解析，项目优先，找不到或有误则整批拒收。
+- **接入、值守**：分别在「接入设置」(`integration_agent`) 和「值守设置」(`assistant_agent`) 里选，列表是系统 agent 加上各自固定工作目录下的项目 agent，改了下一轮生效。
+
+### 委派
+
+`subagents: true` 的 agent 才拿到智能体任务工具；开关关着（或没定义且系统开关关着）时它是终点：没有任务工具，也没有委派段落。开着的 agent 可以再调用 `submit_tasks`，不设层数上限，每层靠自己的步数与时限收敛，跑飞的批次由人停掉。
+
+```json
+{
+  "cwd": "/work/repo",
+  "tasks": [
+    {"prompt": "只读评审改动，列出问题", "agent": "code-reviewer"},
+    {"prompt": "修掉这些问题", "agent": "build-fixer", "dependsOn": [0]},
+    {"prompt": "总结这一批的结果"}
+  ]
+}
+```
+
+最后一项没写 `agent`，所以用主 agent。面板在任务详情里记下每一轮实际用的 agent，任务列表也支持按 agent 过滤。
 
 ## 安全
 

@@ -78,12 +78,17 @@ class ProjectMcpManager:
     def _lock(self, root: str) -> asyncio.Lock:
         return self._locks.setdefault(root, asyncio.Lock())
 
-    async def ensure(self, cwd: str) -> None:
-        """Connect (or reconnect) the project servers of ``cwd``'s repository."""
+    async def ensure(self, cwd: str, only: set[str] | None = None) -> None:
+        """Connect (or reconnect) the project servers of ``cwd``'s repository.
+        ``only`` narrows the pass to those server names (ADR 0116: a task
+        running an agent that lists project servers connects just those, so
+        the agent's picks never start a command it did not name)."""
         root = repo_root(cwd)
         lock = self._lock(root)
         async with lock:
             cfgs = load(root)
+            if only is not None:
+                cfgs = {name: cfg for name, cfg in cfgs.items() if name in only}
             conns = self.roots.setdefault(root, {})
             # drop servers that disappeared from the file
             for name in [n for n in list(conns) if n not in cfgs]:

@@ -296,7 +296,9 @@ async def test_mcp_failed_task_reports_reason(db, tmp_path):
     await tm.stop()
 
 
-async def test_mcp_tool_descriptions_are_editable(db):
+async def test_mcp_tool_descriptions_are_editable(db, tmp_path, monkeypatch):
+    from mrouteagent import agents
+    monkeypatch.setattr(agents, "SYSTEM_AGENTS_ROOT", str(tmp_path / "agents"))
     tm = manager(db, FakeLLM({}))
     face = McpFace(db, tm)
     async with Client(face.server) as client:

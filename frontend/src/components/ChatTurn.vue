@@ -48,6 +48,10 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
       <MarkdownView :text="turnText(turn.task)" />
     </div>
     <div class="trace">
+      <!-- 本轮跑在哪个 agent 下（ADR 0116）：主 agent 是空串，不显示 -->
+      <div v-if="turn.task.agent" class="turn-agent">
+        <span class="agent-chip" :title="turn.task.agent"><span class="nm">{{ turn.task.agent }}</span></span>
+      </div>
       <template v-for="ev in groups" :key="ev.id">
         <template v-if="ev.type === 'model_switch'">
           <details v-if="ev.events.length > 1" class="note warn model-switch">

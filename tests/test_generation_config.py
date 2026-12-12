@@ -4,6 +4,8 @@
 以及按协议各发一次最轻的 GET（用 httpx.MockTransport 假服务，不联网）。
 """
 
+import json
+
 import httpx
 import pytest
 from starlette.testclient import TestClient
@@ -68,6 +70,21 @@ def test_round_trip_keeps_two_cards_and_never_returns_the_key(tmp_path):
     assert changed.status_code == 200 and changed.json()["api_key_set"] is True
     assert c.get("/api/generation").json()[0]["model"] == "gpt-image-2"
     assert state.db.one("SELECT api_key FROM generation_services WHERE kind = 'image'")["api_key"] == secret
+
+
+def test_blank_key_after_delete_does_not_resurrect_the_deleted_key(tmp_path):
+    """恢复默认真删密钥：之后 PUT 留空仍是「不改」，密钥不会凭空复活。"""
+    state, c = panel(tmp_path)
+    secret = "sk-deleted-secret-0123456789"
+    assert c.put("/api/generation/image", json={
+        "protocol": "openai", "base_url": "http://img.example", "api_key": secret,
+    }).status_code == 200
+    assert c.delete("/api/generation/image").json()["api_key_set"] is False
+
+    again = c.put("/api/generation/image", json={"base_url": "http://img.example", "api_key": ""})
+    assert again.status_code == 200 and again.json()["api_key_set"] is False
+    assert c.get("/api/generation").json()[0]["available"] is False
+    assert state.db.one("SELECT api_key FROM generation_services WHERE kind = 'image'")["api_key"] == ""
 
 
 def test_writes_need_a_token_and_bad_address_or_timeout_is_rejected(tmp_path):
@@ -166,3 +183,95 @@ def test_probe_can_test_an_unsaved_draft_and_rejects_a_bad_router_model(tmp_path
     r = c.post("/api/generation/video/test", json={"protocol": "comfy_router", "base_url": "http://x",
                                                     "model": "no-slash"})
     assert r.status_code == 400 and "provider/model" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("protocol,extra,available_without_key", [
+    ("openai", {"model": "gpt-image-1"}, False),
+    ("comfyui", {"workflow_template": "{}"}, True),
+    ("comfy_router", {"model": "provider/model"}, False),
+])
+def test_available_needs_a_saved_key_except_for_comfyui(tmp_path, protocol, extra, available_without_key):
+    """面板拿 available 判断能不能显示生成开关；「已填写」不等于「可用」。"""
+    _, c = panel(tmp_path)
+    card = c.put("/api/generation/image", json={
+        "protocol": protocol, "base_url": "http://gen.example", **extra,
+    })
+    assert card.status_code == 200
+    row = c.get("/api/generation").json()[0]
+    assert row["configured"] is True and row["available"] is available_without_key
+
+    assert c.put("/api/generation/image", json={"api_key": "sk-test-key-0123456789"}).status_code == 200
+    row = c.get("/api/generation").json()[0]
+    assert row["available"] is True and row["api_key_set"] is True
+
+
+def test_reset_clears_switches_with_one_statement_per_store(tmp_path):
+    """一处 SQL 清开关：json('false') 写入 JSON 布尔，不逐行 UPDATE；坏数据不动。"""
+    state, c = panel(tmp_path)
+    db = state.db
+    for i in range(3):
+        db.insert_session(f"s_{i}", str(tmp_path), "chat",
+                          options=json.dumps({"image_gen": True, "video_gen": True, "memory": False}))
+    db.insert_session("s_bad", str(tmp_path), "chat", options="not json")
+    db.set_project_options(str(tmp_path), json.dumps({"image_gen": True, "video_gen": True, "skills": True}))
+    db.set_project_options(str(tmp_path / "empty"), "")
+
+    statements = []
+    db._conn.set_trace_callback(statements.append)
+    try:
+        assert c.delete("/api/generation/image").status_code == 200
+    finally:
+        db._conn.set_trace_callback(None)
+    updates = [s for s in statements
+               if s.startswith("UPDATE sessions SET options") or s.startswith("UPDATE projects SET options")]
+    assert len(updates) == 2, updates  # sessions 与 projects 各一条，不是每行一条
+    assert all("json_set(" in s and "json('false')" in s for s in updates), updates
+
+    for sid in ("s_0", "s_1", "s_2"):
+        options = json.loads(db.get_session(sid)["options"])
+        assert options["image_gen"] is False
+        assert options["video_gen"] is True and options["memory"] is False
+    assert db.get_session("s_bad")["options"] == "not json"
+    options = json.loads(db.get_project(str(tmp_path))["options"])
+    assert options["image_gen"] is False and options["video_gen"] is True and options["skills"] is True
+    assert db.get_project(str(tmp_path / "empty"))["options"] == ""
+
+
+def test_reset_restores_defaults_removes_key_and_clears_switches(tmp_path):
+    """恢复默认：删掉卡片与密钥，并把会话/项目/任务三处开关一起置 false。"""
+    state, c = panel(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    sid = c.post("/api/sessions", json={"cwd": str(work)}).json()["id"]
+    assert c.put(f"/api/sessions/{sid}", json={"image_gen": True, "video_gen": True}).status_code == 200
+    assert c.put("/api/settings", json={"task_generate_image": True, "task_generate_video": True}).status_code == 200
+    secret = "sk-reset-secret-0123456789"
+    assert c.put("/api/generation/image", json={
+        "protocol": "openai", "base_url": "http://image.example", "api_key": secret,
+    }).status_code == 200
+    assert c.put("/api/generation/video", json={
+        "protocol": "comfyui", "base_url": "http://video.example",
+    }).status_code == 200
+
+    reset = c.delete("/api/generation/image")
+    assert reset.status_code == 200
+    out = reset.json()
+    assert (out["kind"], out["protocol"], out["base_url"], out["timeout_s"],
+            out["api_key_set"], out["configured"], out["available"]) == (
+        "image", "openai", "", 300.0, False, False, False)
+    assert state.db.one("SELECT api_key FROM generation_services WHERE kind = 'image'") is None
+    rows = {r["kind"]: r for r in c.get("/api/generation").json()}
+    assert rows["image"]["base_url"] == "" and rows["image"]["available"] is False
+    assert rows["video"]["base_url"] == "http://video.example" and rows["video"]["available"] is True
+
+    assert c.get(f"/api/sessions/{sid}").json()["options"]["image_gen"] is False
+    assert c.get(f"/api/sessions/{sid}").json()["options"]["video_gen"] is True
+    assert c.get("/api/sessions/defaults", params={"cwd": str(work)}).json()["image_gen"] is False
+    settings = c.get("/api/settings").json()
+    assert settings["task_generate_image"] is False and settings["task_generate_video"] is True
+
+    assert c.delete("/api/generation/nope").status_code == 404
+    anon = TestClient(create_app(state))
+    assert anon.delete("/api/generation/video").status_code == 401
+    assert c.delete("/api/generation/video").status_code == 200
+    assert c.get("/api/generation").json()[1]["timeout_s"] == 1200.0

@@ -176,6 +176,18 @@ class Service:
     async def models(self) -> list:
         return await self._json("GET", "/api/models")
 
+    async def agents(self, cwd: str = "") -> dict:
+        """The agents available in `cwd` (spec 0116): system plus project ones,
+        each with its status, model and notes."""
+        return await self._json("GET", "/api/agents", params={"cwd": cwd})
+
+    async def set_agent(self, session_id: str, name: str) -> None:
+        """The conversation's agent from the next turn on; '' is the main agent.
+        The service also applies the agent's model silently (spec 0116)."""
+        r = await self.http.put(f"{self.base}/api/sessions/{session_id}", json={"agent": name or ""})
+        r.raise_for_status()
+        self._remember_token()
+
     async def settings(self) -> dict:
         return await self._json("GET", "/api/settings")
 

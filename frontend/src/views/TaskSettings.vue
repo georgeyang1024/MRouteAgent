@@ -1,6 +1,6 @@
 <script setup>
 import { onMounted, ref } from 'vue'
-import { api } from '../api'
+import { api, getGenerationConfigs } from '../api'
 import { t } from '../i18n'
 
 const form = ref(null)
@@ -8,6 +8,7 @@ const modePrompt = ref('') // the task mode section
 const promptDefault = ref('')
 const error = ref('')
 const saved = ref(false)
+const genAvailable = ref({ image: false, video: false }) // 只有可用卡片才给任务开关（spec 0117）
 
 async function load() {
   try {
@@ -24,6 +25,13 @@ async function load() {
     }
     modePrompt.value = s.mode_prompts.task
     promptDefault.value = s.defaults.mode_prompts.task
+    try {
+      const cards = await getGenerationConfigs()
+      genAvailable.value = {
+        image: !!cards.find((x) => x.kind === 'image' && x.available),
+        video: !!cards.find((x) => x.kind === 'video' && x.available),
+      }
+    } catch {}
   } catch (e) {
     error.value = e.message
   }
@@ -33,6 +41,9 @@ onMounted(load)
 async function save() {
   try {
     const body = { ...form.value, mode_prompts: { task: modePrompt.value } }
+    // An unavailable service must not keep a stale switch in the saved settings.
+    if (!genAvailable.value.image) body.task_generate_image = false
+    if (!genAvailable.value.video) body.task_generate_video = false
     for (const key of ['max_concurrency', 'task_timeout_s', 'max_steps_task']) body[key] = Number(body[key])
     await api.put('/settings', body)
     error.value = ''
@@ -81,10 +92,14 @@ async function save() {
     <p class="hint">{{ t('settings.taskMemoryHint') }}</p>
     <label class="row" style="margin-top: 8px"><input v-model="form.task_vision" type="checkbox" /> {{ t('settings.taskVision') }}</label>
     <p class="hint">{{ t('settings.taskVisionHint') }}</p>
-    <label class="row" style="margin-top: 8px"><input v-model="form.task_generate_image" type="checkbox" /> {{ t('settings.taskGenerateImage') }}</label>
-    <p class="hint">{{ t('settings.taskGenerateImageHint') }}</p>
-    <label class="row" style="margin-top: 8px"><input v-model="form.task_generate_video" type="checkbox" /> {{ t('settings.taskGenerateVideo') }}</label>
-    <p class="hint">{{ t('settings.taskGenerateVideoHint') }}</p>
+    <template v-if="genAvailable.image">
+      <label class="row" style="margin-top: 8px"><input v-model="form.task_generate_image" type="checkbox" /> {{ t('settings.taskGenerateImage') }}</label>
+      <p class="hint">{{ t('settings.taskGenerateImageHint') }}</p>
+    </template>
+    <template v-if="genAvailable.video">
+      <label class="row" style="margin-top: 8px"><input v-model="form.task_generate_video" type="checkbox" /> {{ t('settings.taskGenerateVideo') }}</label>
+      <p class="hint">{{ t('settings.taskGenerateVideoHint') }}</p>
+    </template>
     <div class="callout" role="note">
       <strong>{{ t('settings.taskNoProjectTitle') }}</strong>
       <p>{{ t('settings.taskNoProject') }}</p>
