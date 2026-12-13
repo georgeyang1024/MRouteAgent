@@ -114,11 +114,10 @@ class _Entry:
     __slots__ = ("id", "shell", "proc", "out", "pending", "pending_total",
                  "status", "returncode", "new_data", "pump", "stream_done",
                  "session_id", "command", "started_at", "ended_at",
-                 "continue_with", "delivered", "ptype")
+                 "continue_with", "delivered")
 
     def __init__(self, bg_id: str, shell: str, proc: asyncio.subprocess.Process,
-                 session_id: str = "", command: str = "", continue_with: str = "",
-                 ptype: str = "") -> None:
+                 session_id: str = "", command: str = "", continue_with: str = "") -> None:
         self.id = bg_id
         self.shell = shell
         self.proc = proc
@@ -136,7 +135,6 @@ class _Entry:
         self.stream_done = False  # the process closed its output (about to exit)
         self.continue_with = continue_with  # what to do once it ends (ADR 0117)
         self.delivered = False  # the delivery was sent; at most one per entry
-        self.ptype = ptype  # an exec entry's program type; empty for a command
 
     def describe(self) -> str:
         if self.status == "running":
@@ -243,13 +241,20 @@ def _entry(args: dict, ctx: ToolContext) -> _Entry:
     return entry
 
 
+def _stop_hint(pid: int) -> str:
+    """The stop-it-sooner guidance every exec-facing message carries (ADR 0119)."""
+    return (f"To stop it sooner, run `kill {pid}` with the shell tool "
+            "(on Windows: `taskkill /PID <pid> /F`).")
+
+
 async def _register(argv: list[str], shell: str, ctx: ToolContext, command: str,
-                    continue_with: str = "", ptype: str = "") -> _Entry:
+                    continue_with: str = "", stop_hint: str = "", etype: str = "") -> _Entry:
     """Spawn one entry in the session's working directory and register it: the
     per-session cap, the pruning of old records, the process-group setup and
-    the pump are all here. `ptype` non-empty makes it an exec entry (ADR 0119)
-    with an `exec_{type}_{pid}` id; empty gives a plain background command
-    with a `bg_` id."""
+    the pump are all here. `continue_with` non-empty makes it an exec entry
+    (ADR 0119) with an `exec_{etype}_{pid}` id; empty gives a plain background
+    command with a `bg_` id. `stop_hint` names how to free a slot when the cap
+    is hit: the trio's stop tool, or a shell kill for an exec entry."""
     sid = _session_id(ctx)
     if not os.path.isdir(ctx.cwd):
         raise ToolError(f"Working directory does not exist: {ctx.cwd}")
@@ -258,7 +263,7 @@ async def _register(argv: list[str], shell: str, ctx: ToolContext, command: str,
     if alive >= MAX_PER_SESSION:
         raise ToolError(
             f"This session already has {MAX_PER_SESSION} background shells running. "
-            f"Stop one with the {prefix_of(shell)} tool before starting another.")
+            f"Stop one first: {stop_hint or 'use the stop tool'}.")
     # Make room: ended records beyond the cap are dropped, oldest first (the
     # registry dict keeps insertion order).
     ended = [k for k, v in reg.items() if v.status != "running"]
@@ -276,9 +281,8 @@ async def _register(argv: list[str], shell: str, ctx: ToolContext, command: str,
         )
     except OSError as e:
         raise ToolError(f"Could not start {argv[0]}: {e}") from e
-    if ptype:
-        entry = _Entry(f"exec_{ptype}_{proc.pid}", shell, proc, sid, command,
-                       continue_with=continue_with, ptype=ptype)
+    if continue_with:
+        entry = _Entry(f"exec_{etype}_{proc.pid}", shell, proc, sid, command, continue_with=continue_with)
     else:
         entry = _Entry("bg_" + secrets.token_hex(6), shell, proc, sid, command)
     reg[entry.id] = entry
@@ -287,16 +291,11 @@ async def _register(argv: list[str], shell: str, ctx: ToolContext, command: str,
     return entry
 
 
-def prefix_of(shell: str) -> str:
-    """The tool prefix of a shell name, for error messages: bash → bash,
-    PowerShell → powershell."""
-    return "bash" if shell == "bash" else "powershell"
-
-
 async def _run_and_poll(argv: list[str], shell: str, query: str, stop: str, ctx: ToolContext,
                         command: str = "") -> str:
     """A plain background command: the reply names the query and stop tools."""
-    entry = await _register(argv, shell, ctx, command or " ".join(argv))
+    entry = await _register(argv, shell, ctx, command or " ".join(argv),
+                            stop_hint=f"use the {stop} tool")
     return (f"{entry.id}\n"
             f"It runs on its own now; the {query} tool reports its new output and state, "
             f"the {stop} tool stops it. It ends with this session.")
@@ -367,13 +366,13 @@ async def _exec(args: dict, ctx: ToolContext) -> str:
             raise ToolError("PowerShell was not found on this machine.")
         argv = [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path]
         shell = "PowerShell"
-    entry = await _register(argv, shell, ctx, path, continue_with, ptype=ptype)
+    entry = await _register(argv, shell, ctx, path, continue_with,
+                            stop_hint=_stop_hint("<pid>"), etype=ptype)
     return (f"{entry.id}\n"
             "It runs on its own now: no polling — when it ends, its result comes back "
             "to you as a message together with this instruction, and you carry it out "
             f"then: {continue_with}\n"
-            f"To stop it sooner, run `kill {entry.proc.pid}` with the shell tool "
-            "(on Windows: `taskkill /PID <pid> /F`). It ends with this session.")
+            f"{_stop_hint(entry.proc.pid)} It ends with this session.")
 
 
 async def _settle(entry: _Entry) -> None:
@@ -392,14 +391,13 @@ async def _settle(entry: _Entry) -> None:
             return
 
 
-async def _output(args: dict, ctx: ToolContext, query: str = "", stop: str = "") -> str:
+async def _output(args: dict, ctx: ToolContext, query: str = "") -> str:
     entry = _entry(args, ctx)
     if entry.id.startswith("exec_"):
         raise ToolError(
             f"{entry.id} was started with exec_run_then, so it is never polled: when it "
             "ends, its result comes back as a message together with its `continue_with` "
-            "instruction. To stop it sooner, run `kill " + str(entry.proc.pid)
-            + "` with the shell tool.")
+            f"instruction. {_stop_hint(entry.proc.pid)}")
     wait_s = resolve_wait_s(args.get("wait_s"), ctx.settings)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_s
@@ -433,8 +431,7 @@ async def _kill(args: dict, ctx: ToolContext) -> str:
     if entry.id.startswith("exec_"):
         raise ToolError(
             f"{entry.id} was started with exec_run_then: the background tools do not stop "
-            "it. To stop it sooner, run `kill " + str(entry.proc.pid)
-            + "` with the shell tool (on Windows: `taskkill /PID <pid> /F`).")
+            f"it. {_stop_hint(entry.proc.pid)}")
     if entry.status == "running":
         await _let_output_land(entry)  # so the kill reports what was actually printed
         entry.status = "killed"
@@ -552,7 +549,7 @@ def background_tools(settings: dict | None = None, run_then: bool = False) -> li
             "(Not for a program started with exec_run_then — it delivers automatically.) "
             + shell_timeout_note(settings),
             _output_params(settings),
-            lambda args, ctx, q=query, s=stop: _output(args, ctx, q, s),
+            lambda args, ctx, q=query: _output(args, ctx, q),
         ))
         tools.append(Tool(
             stop,

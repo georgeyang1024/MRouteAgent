@@ -606,7 +606,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         total = db.one(f"SELECT COUNT(*) AS n FROM sessions s {clause}", params)["n"]
         rows = db.all(
             f"SELECT s.id, s.title, s.cwd, s.source, s.caller, s.marker, s.flag, s.agent, s.created_at, s.updated_at, "
-            f"s.options, s.ext_source, s.model_id, "
+            f"s.options, s.ext_source, "
             f"(SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS turns, "
             f"COALESCE((SELECT status FROM tasks t WHERE t.session_id = s.id AND t.status IN ('queued', 'running') "
             f"ORDER BY t.rowid LIMIT 1), "  # the turn in progress, not a message waiting behind it
@@ -2023,8 +2023,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if body.max_steps is not None and body.max_steps < 0:
             raise HTTPException(400, "the step limit must be 0 or more")
         threshold = body.compaction_threshold
-        if threshold is not None and not 0.2 <= threshold <= 0.95:
-            raise HTTPException(400, "the compaction threshold must be between 0.2 and 0.95")
+        if threshold is not None and not COMPACTION_THRESHOLD_MIN <= threshold <= COMPACTION_THRESHOLD_MAX:
+            raise HTTPException(400, f"the compaction threshold must be between "
+                                     f"{COMPACTION_THRESHOLD_MIN} and {COMPACTION_THRESHOLD_MAX}")
         return {"id": state.tasks.submit(instruction, cwd, "panel", timeout_s, source="panel", agent=agent,
                                         model_id=body.model_id, max_steps=body.max_steps,
                                         compaction_threshold=threshold)}

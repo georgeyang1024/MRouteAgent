@@ -453,6 +453,23 @@ async def test_kill_session_leaves_no_delivery(exec_on, tmp_path, deliveries):
     assert deliveries == []
 
 
+@needs_python
+async def test_a_long_output_delivery_carries_the_full_path(exec_on, tmp_path, deliveries):
+    """Output longer than what the delivery keeps is truncated in the message,
+    with the full output file path attached (ADR 0119)."""
+    start, query, kill, ex, prefix = exec_on
+    ctx = _ctx(tmp_path)
+    prog = _py(tmp_path, 'print("head-marker"); print("x" * 300_000); print("tail-marker")')
+    out = await ex.handler({"program": prog, "continue_with": "看日志"}, ctx)
+    bid = out.splitlines()[0]
+    await _ended(bid)
+    assert len(deliveries) == 1
+    text = deliveries[0][1]
+    assert "[full output: " in text and text.split("[full output: ", 1)[1].split("]")[0]
+    assert "tail-marker" in text or "head-marker" in text  # the kept tail (or head) still shows
+    assert text.count("x") < 300_000  # the middle was truncated, not echoed in full
+
+
 def test_prompt_section_carries_the_exec_bullet():
     names = ["read", "bash_background", "bash_output", "bash_kill"]
     text = bgshell.prompt_section(names)

@@ -68,9 +68,9 @@ export function taskAgentView(task, labels = {}) {
 /** 提交新建任务请求体（spec 0118，ADR 0120）：选了 agent 就只带 agent
  *  ——时限、模型、步数、压缩阈值都归 agent 装配，一个字段不发。
  *  没选 agent 时，「跟随默认」勾上（follow 默认 true）四项一项不发，
- *  全跟系统任务设置；不勾才把填了的发出去：选了模型发 model_id，
- *  步数填了发 max_steps（0 允许，解除上限），压缩阈值滑块总有值、按
- *  百分数换算成小数，时限填了发 timeout_s。留空即跟随默认。 */
+ *  全跟系统任务设置；不勾才把改了的发出去：选了模型发 model_id，
+ *  步数填了发 max_steps（0 允许，解除上限），压缩阈值改了（非默认
+ *  85）才按百分数换算成小数，时限填了发 timeout_s。留空即跟随默认。 */
 export function taskCreateBody({ instruction, cwd, minutes = '', agent = '',
                                  model_id = '', steps = '', pct = 85, follow = true } = {}) {
   const body = { instruction, cwd }
@@ -90,7 +90,8 @@ export function taskCreateBody({ instruction, cwd, minutes = '', agent = '',
     if (n >= 0) body.max_steps = n
   }
   const pctN = Number(pct)
-  if (Number.isFinite(pctN) && pctN >= 20 && pctN <= 95) {
+  // 未改（仍是默认 85）就不发：与“没改的项不传”一致，语义上和手设 85 完全等价
+  if (Number.isFinite(pctN) && pctN >= 20 && pctN <= 95 && pctN !== 85) {
     body.compaction_threshold = pctN / 100
   }
   if (minutes !== '' && minutes != null) {

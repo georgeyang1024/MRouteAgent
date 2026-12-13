@@ -796,6 +796,11 @@ def test_compaction_threshold_by_kind():
     assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 0.5})}, "task", settings) == 0.5
     # an out-of-range stored value is no value: the fixed default applies
     assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 1.5})}, "task", settings) == 0.85
+    # a selected agent's assembled value wins over the session's own (ADR 0116)
+    assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 0.3})},
+                                "chat", settings, {"compaction_threshold": 0.9}) == 0.9
+    assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 0.3})},
+                                "task", settings, {"compaction_threshold": 0.9}) == 0.9
 
 
 @pytest.mark.parametrize("case, fields, compacts", [

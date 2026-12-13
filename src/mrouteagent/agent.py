@@ -199,12 +199,12 @@ def compaction_threshold(session: dict | None, mode: str, settings: dict,
     A task session (spec 0118, ADR 0120) carries its own when the panel's
     new-task dialog set one; without it an AgentTask keeps the fixed one."""
     own = session_options(session).get("compaction_threshold")
+    if assembled is not None:  # a selected agent's value wins over everything (ADR 0116)
+        return float(assembled["compaction_threshold"])
     if own is not None and (not session or session.get("source") in ("chat", "mcp", "panel")):
         return float(own)
     if mode not in ("chat", "compact") or not session or session.get("source") != "chat":
         return TASK_COMPACTION_THRESHOLD
-    if assembled is not None:
-        return float(assembled["compaction_threshold"])
     key = "integration_compaction_threshold" if session.get("ext_source") else "compaction_threshold_chat"
     try:
         value = float(settings.get(key))
@@ -1221,8 +1221,9 @@ class Agent:
                 clean[0] = False
             shown(type_, data)
 
-        # What this turn talks with, from the session (tasks always draw from
-        # the automatic selection): either a pinned model — no failover, no
+        # What this turn talks with, from the session (a task draws from the
+        # task order unless the panel pinned a model on its session, ADR 0120):
+        # either a pinned model — no failover, no
         # compaction-driven model change, the agent retries it alone — or an order mode that steers
         # the regular tier selection. A chat turn also stays on the model the
         # previous turn used, within the tier being drawn from, to keep the

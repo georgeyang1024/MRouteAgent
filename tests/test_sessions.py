@@ -550,12 +550,13 @@ def test_api_create_task_one_off_overrides(client, tmp_path):
     assert listing["counts"] == {"succeeded": 2}
     rows = {s["title"]: s for s in client.get("/api/sessions").json()["items"]}
     pinned = rows["带配置的任务"]
-    assert pinned["model_id"] == model_id and pinned["compaction_threshold"] == 0.5
-    plain_row = rows["素任务"]
-    assert not plain_row["model_id"] and plain_row["compaction_threshold"] == 0.85
+    assert pinned["compaction_threshold"] == 0.5  # the dialog's own value beats the fixed 85%
+    assert rows["素任务"]["compaction_threshold"] == 0.85
     session_id = client.get(f"/api/tasks/{first}").json()["session_id"]
     plain_session = client.get(f"/api/tasks/{plain}").json()["session_id"]
-    assert client.get(f"/api/sessions/{session_id}").json()["options"]["max_steps"] == 12
+    detail = client.get(f"/api/sessions/{session_id}").json()
+    assert detail["model_id"] == model_id and detail["options"]["max_steps"] == 12
+    assert not client.get(f"/api/sessions/{plain_session}").json()["model_id"]
     assert client.get(f"/api/sessions/{plain_session}").json()["options"]["max_steps"] is None
 
 
