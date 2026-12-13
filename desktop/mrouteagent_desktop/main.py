@@ -1,9 +1,8 @@
 """mrouteagent as a desktop program: the panel in its own window.
 
-The window is a client of the Python service (`mrouteagent serve`) and holds
-none of it: no agent, no database, no MCP endpoint. The service runs wherever
-it was installed (this machine, WSL, a container) and keeps running when the
-window is closed.
+The window is a client of the Python service (`mrouteagent serve`) and can
+also run one itself (ADR 0065, revised 2026-12-13): no agent, no database and
+no MCP endpoint of its own until it starts one.
 
 Where the service comes from, in this order (ADR 0065):
 
@@ -15,11 +14,22 @@ Where the service comes from, in this order (ADR 0065):
    appended to `<data dir>/serve.log`.
 4. On Windows, after that: the `mrouteagent` command on the PATH of the default
    WSL distribution (its login shell), run the same way inside WSL.
-5. Otherwise a page says what was looked for and how to install one.
+5. The service bundled with this program, run in this same process, in a
+   thread beside the window's GUI loop.
 
-While 2–4 run, the window is already open and says what it is doing; once
-the service answers, the panel replaces that page. A service the window
-started is detached from it and keeps running when the window is closed.
+While 2–5 run, the window is already open and says what it is doing; once
+the service answers, the panel replaces that page. The services of steps 2–4
+are detached from the window and keep running when it closes, and the window
+never stops them; the bundled one is part of this process and stops when the
+program exits.
+
+The tray (ADR 0118): closing the window hides it to a tray icon instead of
+exiting; the tray's menu has "Show panel" (one click on the icon does that
+too) and "Exit". Exiting ends the program, which stops the bundled in-process
+service with it — the services of steps 2–4 are detached and keep running.
+Where no tray can be created (a GNOME desktop without an extension, say),
+closing exits as it always did. A second launch of the program asks the first
+one, over a loopback port, to show its window, and quits.
 
 What the window adds over a browser tab is that nobody has to type an access
 token every time. It reads one from the token file (`<data dir>/token`, the
@@ -45,8 +55,10 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,6 +76,9 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 TOKEN_KEY = "mrouteagent-token"  # the localStorage key of the panel (frontend/src/api.js)
 TITLE = "MRouteAgent"
 SERVICE_NAME = "mrouteagent"  # /api/meta name: the service's identity, not its display title
+# 单实例唤醒端口 = 服务端口 + 10（ADR 0118）：同一个服务地址共用一个桌面实例
+ACTIVATION_PORT_OFFSET = 10
+TRAY_HINT = "tray-hint-shown"  # 首次藏托盘的提示给过了的标记（数据目录里）
 
 
 def get_json(url: str, timeout: float = 3.0):
@@ -151,6 +166,39 @@ def serve_command(port: int) -> list[str]:
     return ["serve", "--port", str(port)]
 
 
+def bundled_available() -> bool:
+    """第⑤步自带服务在不在（ADR 0065 修订）：只查服务模块找不找得到，
+    不真正 import——导入会把 fastapi、识别模型运行时这些服务的依赖提前拖进
+    窗口进程，而窗口平时只是客户端，不该付这份代价。"""
+    from importlib.util import find_spec
+    try:
+        return find_spec("mrouteagent") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+class _ThreadWatch:
+    """wait_for 的 process 参数替身：poll() 在线程活着时返回 None（没退出），
+    线程结束（端口被占、启动报错）后返回非 None，等待就此打住（ADR 0065）。"""
+
+    def __init__(self, thread: threading.Thread):
+        self._thread = thread
+
+    def poll(self):
+        return None if self._thread.is_alive() else 0
+
+
+def start_bundled(port: int) -> _ThreadWatch:
+    """第⑤步：把自带的服务在窗口进程里跑起来（ADR 0065 修订）。服务在线程里
+    跑 uvicorn，与窗口的 GUI 循环并存；线程是 daemon，进程一退出它就没了——
+    从托盘退出=自带服务一并停止（ADR 0118），外部拉起的服务则不受影响。"""
+    from mrouteagent.cli import serve_server
+    server = serve_server(port=port)
+    thread = threading.Thread(target=server.run, daemon=True, name="mrouteagent-service")
+    thread.start()
+    return _ThreadWatch(thread)
+
+
 def find_local_mrouteagent() -> str | None:
     """本机 PATH 上的 mrouteagent 命令；没有时 None。只认 PATH，不猜安装目录。"""
     return shutil.which("mrouteagent")
@@ -194,7 +242,7 @@ def launch_wsl(port: int) -> subprocess.Popen:
 
 
 def log_tail(where: str, lines: int = LOG_TAIL_LINES) -> str:
-    """拉起的服务的日志最后几行（'local' 本机，'wsl' WSL 里），读不到时为空。"""
+    """拉起的服务的日志最后几行（'local'/'bundled' 本机，'wsl' WSL 里），读不到时为空。"""
     if where == "wsl":
         return (wsl_output(f'tail -n {lines} "${{MROUTEAGENT_HOME:-$HOME/.mrouteagent}}/{SERVE_LOG}"') or "").strip()
     try:
@@ -211,7 +259,7 @@ class Outcome:
     # up：服务应答了；remote：地址不是本机，不拉起；missing：哪儿都没找到；
     # failed：拉起了（或执行了配置的命令）但等不到应答，或命令本身执行失败
     state: str
-    how: str = ""  # 用的哪种办法：start（配置的启动命令）、local（本机 PATH）、wsl（WSL 里的 PATH）
+    how: str = ""  # 用的哪种办法：start（配置的启动命令）、local（本机 PATH）、wsl（WSL 里的 PATH）、bundled（自带服务）
     command: str = ""  # 执行的命令，显示给人看
     tried: list[str] = field(default_factory=list)  # 没找到时找过的地方：local、wsl
     log: str = ""  # 等不到应答时日志的最后几行（配置的命令的输出不归窗口管，没有这一项）
@@ -233,7 +281,8 @@ def wait_for(base_url: str, seconds: float, process: subprocess.Popen | None = N
 def bring_up(base_url: str, start: str | None, timeout: float,
              report: Callable[[str, str], None] = lambda how, command: None) -> Outcome:
     """服务没在应答时，按 ADR 0065 的顺序拉起它：配置的启动命令；地址是本机时，
-    本机 PATH 上的 mrouteagent；Windows 上再找 WSL 里 PATH 上的 mrouteagent。
+    本机 PATH 上的 mrouteagent；Windows 上再找 WSL 里 PATH 上的 mrouteagent；
+    最后用程序自带的服务在进程里跑（ADR 0065 修订）。
     report(how, command) 在动手前报告要做什么，给“正在启动”页显示。"""
     if start:
         # 配置的命令可能只是拉起服务就退出的脚本（如 start.sh），不按它的进程判断，也不读日志
@@ -253,6 +302,12 @@ def bring_up(base_url: str, start: str | None, timeout: float,
             return launch_and_wait(base_url, timeout, "wsl", f"wsl: {program} {' '.join(serve_command(port))}",
                                    lambda: launch_wsl(port), report)
         tried.append("wsl")
+    # 第⑤步：自带的服务（ADR 0065 修订）。到这一步说明什么都没装：程序自己
+    # 就是完整的应用。只有本机地址才会走到这里，remote 早在前面就返回了。
+    if bundled_available():
+        return launch_and_wait(base_url, timeout, "bundled", shown(["mrouteagent", *serve_command(port)]),
+                               lambda: start_bundled(port), report)
+    tried.append("bundled")
     return Outcome("missing", tried=tried)
 
 
@@ -360,6 +415,7 @@ HOW = {
     "start": ("执行配置的启动命令", "Running the start command from the settings"),
     "local": ("用本机的 mrouteagent 拉起服务", "Starting the mrouteagent installed on this machine"),
     "wsl": ("在 WSL 里拉起服务", "Starting the mrouteagent installed in WSL"),
+    "bundled": ("启动程序自带的服务", "Starting the service bundled with this program"),
 }
 
 
@@ -408,6 +464,10 @@ def failure_page(base_url: str, outcome: Outcome, timeout: float) -> str:
         elif sys.platform == "win32":
             zh_items.append("<li>WSL：没有安装，跳过</li>")
             en_items.append("<li>WSL: not installed, skipped</li>")
+        if "bundled" in outcome.tried:
+            zh_items.append("<li>程序自带的服务：这个程序没有带服务（用自包含构建，或在这个 Python 环境里装上服务）</li>")
+            en_items.append("<li>the service bundled with this program: not present here (use a "
+                            "self-contained build, or install the service into this Python environment)</li>")
         return window_page(
             f"<h2>没有找到 mrouteagent 服务</h2><p>{url} 没有应答，也没有找到能拉起的服务。找过：</p>"
             f"<ul>{''.join(zh_items)}</ul>"
@@ -610,6 +670,9 @@ def parse_args(argv: list[str] | None = None, config: dict | None = None) -> arg
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     base_url = (args.url or f"http://127.0.0.1:{args.port}").rstrip("/")
+    # 单实例（ADR 0118）：已经有实例在跑，请它把窗口亮出来，自己退出。
+    if notify_running_instance(activation_port(base_url)):
+        return 0
     try:
         import webview
     except ImportError:
@@ -620,17 +683,19 @@ def main(argv: list[str] | None = None) -> int:
     prepare_qt_app()
     size = {"width": args.width, "height": args.height, "min_size": (720, 480), "text_select": True}
     # private_mode off: the panel keeps the token, the theme and the layout in localStorage.
-    # Closing the window never stops the service, so there is nothing to confirm.
+    # Closing the window hides it to the tray; quitting happens from the tray's menu (ADR 0118).
     storage = {"private_mode": False, "storage_path": storage_dir()}
 
     if is_up(base_url):
         window = webview.create_window(TITLE, base_url + "/", **size)
+        finish_window(window, activation_port(base_url))
         open_panel(window, base_url, args.token, navigate=False)
         webview.start(**storage)
         return 0
 
     # 服务没在应答：窗口先打开，显示正在做什么；拉起服务在后台线程里做（ADR 0065）
     window = webview.create_window(TITLE, html=starting_page("", "", args.start_timeout), **size)
+    finish_window(window, activation_port(base_url))
     result = {}
 
     def show(page: str) -> None:
@@ -664,6 +729,176 @@ def open_panel(window, base_url: str, given_token: str | None, navigate: bool) -
     # Without a token the panel shows its own sign-in form, as in a browser.
     if navigate:
         window.load_url(base_url + "/")
+
+
+def show_window(window) -> None:
+    """把窗口亮出来带到前台；窗口可能正在关，失败了就随它去。"""
+    try:
+        window.show()
+    except Exception:  # noqa: BLE001 - the window may be closing
+        pass
+
+
+def ui_lang() -> str:
+    """托盘菜单和提示用哪种语言：只有中文和英文，与窗口自己的页面一致
+    （ADR 0065）。页面能问 navigator.language，托盘在 Python 这边：Windows
+    问系统 UI 语言，其它看 LANG/LC_ALL。"""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            lid = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0xFFFF
+            return "zh" if lid in (0x0004, 0x0804, 0x0C04, 0x1004, 0x1404) else "en"
+        return "zh" if (os.environ.get("LC_ALL") or os.environ.get("LANG") or "").lower().startswith("zh") else "en"
+    except Exception:  # noqa: BLE001 - 拿不到语言就英文
+        return "en"
+
+
+TRAY_LABELS = {
+    "zh": {"open": "打开面板", "exit": "退出", "hint": "已最小化到托盘；从托盘图标退出。"},
+    "en": {"open": "Show panel", "exit": "Exit", "hint": "Minimized to the tray; exit from its menu."},
+}
+
+
+def tray_icon_image():
+    """托盘用的图标：现成的应用图标（ADR 0041 的那一份），读不出就 None。"""
+    path = _icon_png_path()
+    if not path:
+        return None
+    try:
+        from PIL import Image
+        return Image.open(path)
+    except Exception:  # noqa: BLE001 - Pillow 不在或图坏了：没有托盘
+        return None
+
+
+def exit_app(window, icon) -> None:
+    """托盘菜单的「退出」（ADR 0118）：停托盘、关窗口。webview 循环随之结束，
+    main() 返回，进程退出：进程内的自带服务一并停止（ADR 0065 修订）；外部
+    拉起的服务本来就不归这个进程管，照旧继续跑。"""
+    try:
+        if icon is not None:
+            icon.stop()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        window.destroy()
+    except Exception:  # noqa: BLE001 - 正常途径走不通就硬退
+        os._exit(0)
+
+
+def make_tray(window):
+    """托盘图标（ADR 0118）：菜单「打开面板 / 退出」，左键单击托盘即打开面板。
+    建不起来（pystray 不在、图标读不出、没有托盘环境，如 GNOME 没装扩展）
+    返回 None：关闭退回旧行为（关闭即退出），不会比没有托盘更差。"""
+    try:
+        import pystray
+    except ImportError:
+        return None
+    image = tray_icon_image()
+    if image is None:
+        return None
+    labels = TRAY_LABELS[ui_lang()]
+    holder = {}
+
+    icon = pystray.Icon(SERVICE_NAME, image, TITLE, pystray.Menu(
+        pystray.MenuItem(labels["open"], lambda *_: show_window(window), default=True),
+        pystray.MenuItem(labels["exit"], lambda *_: exit_app(window, holder.get("icon"))),
+    ))
+    holder["icon"] = icon
+    try:
+        icon.run_detached()
+    except Exception:  # noqa: BLE001 - 没有托盘环境（如 GNOME 没装扩展）
+        return None
+    return icon
+
+
+def close_to_tray(window, icon):
+    """closing 事件的处理器（ADR 0118）：返回 False 取消关闭，改为藏进托盘。
+    pywebview 的 closing 事件同步执行，赶得上取消。第一次藏托盘给一条气泡
+    提示，让“程序还在跑”这件事看得见。"""
+    def on_closing():
+        try:
+            window.hide()
+        except Exception:  # noqa: BLE001 - 藏不起来就让它关
+            return None
+        tray_hint_once(icon)
+        return False
+    return on_closing
+
+
+def tray_hint_once(icon) -> None:
+    """第一次藏托盘时的气泡提示（ADR 0118）。标记文件写不出去就不提示：
+    与其每次打扰，不如一次都不打扰。"""
+    marker = os.path.join(data_dir(), TRAY_HINT)
+    if os.path.exists(marker):
+        return
+    try:
+        open(marker, "w").close()
+    except OSError:
+        return
+    try:
+        icon.notify(TRAY_LABELS[ui_lang()]["hint"], TITLE)
+    except Exception:  # noqa: BLE001 - 有的后端不支持 notify
+        pass
+
+
+def activation_port(base_url: str) -> int:
+    """单实例唤醒端口：服务端口 + 10（ADR 0118）。同一个服务地址共用一个
+    桌面实例；别的程序恰好占了这个端口时，单实例退化为没有（各自都正常跑）。"""
+    return url_port(base_url) + ACTIVATION_PORT_OFFSET
+
+
+def notify_running_instance(port: int) -> bool:
+    """已经有实例在跑：请它把窗口亮出来，返回 True（本进程该退出了）。
+    没人听就立刻连接失败，返回 False（本进程是第一个）。"""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as s:
+            s.sendall(b"show\n")
+        return True
+    except OSError:
+        return False
+
+
+def watch_activation(port: int, show) -> int | None:
+    """第一个实例听着唤醒端口：收到 show 就把窗口亮出来（ADR 0118）。绑定
+    失败（端口被占）就退回没有单实例。Windows 上不开 SO_REUSEADDR：它的
+    语义允许两个套接字绑同一个端口，单实例就漏了；POSIX 上需要它，否则
+    重启时旧连接还在 TIME_WAIT，绑定会失败。返回实际绑定的端口，失败 None。"""
+    server = socket.socket()
+    if os.name != "nt":
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        server.bind(("127.0.0.1", port))
+        server.listen(4)
+    except OSError:
+        return None
+    bound = server.getsockname()[1]
+
+    def loop():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return  # 套接字关了：进程在退出
+            try:
+                if conn.recv(64) == b"show\n":
+                    show()
+            except Exception:  # noqa: BLE001 - 一次唤醒失败不能拖垮监听
+                pass
+            finally:
+                conn.close()
+
+    threading.Thread(target=loop, daemon=True, name="single-instance").start()
+    return bound
+
+
+def finish_window(window, act_port: int) -> None:
+    """窗口的托盘与关闭行为（ADR 0118）：托盘建得起来，关闭就是藏托盘；
+    建不起来保持旧行为（关闭即退出）。第一个实例同时听着单实例唤醒端口。"""
+    watch_activation(act_port, lambda: show_window(window))
+    icon = make_tray(window)
+    if icon is not None:
+        window.events.closing += close_to_tray(window, icon)
 
 
 def _icon_png_path() -> str | None:

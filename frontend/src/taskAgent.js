@@ -67,34 +67,39 @@ export function taskAgentView(task, labels = {}) {
 
 /** 提交新建任务请求体（spec 0118，ADR 0120）：选了 agent 就只带 agent
  *  ——时限、模型、步数、压缩阈值都归 agent 装配，一个字段不发。
- *  没选 agent 时，「跟随默认」勾上（follow 默认 true）四项一项不发，
- *  全跟系统任务设置；不勾才把改了的发出去：选了模型发 model_id，
- *  步数填了发 max_steps（0 允许，解除上限），压缩阈值改了（非默认
- *  85）才按百分数换算成小数，时限填了发 timeout_s。留空即跟随默认。 */
+ *  没选 agent 时四项各自可跟随默认，照新建对话弹窗的做法：字段一直可编辑，
+ *  改了那一项才把它的 *Follow 置 false 并发出去；没改的项不传。
+ *  兼容旧的单一 follow 参数（勾上＝四项全跟默认，不勾＝四项全按填写值）。
+ */
 export function taskCreateBody({ instruction, cwd, minutes = '', agent = '',
-                                 model_id = '', steps = '', pct = 85, follow = true } = {}) {
+                                 model_id = '', steps = '', pct = 85, follow,
+                                 modelFollow, stepsFollow, timeoutFollow, pctFollow } = {}) {
   const body = { instruction, cwd }
   const name = String(agent || '').trim()
   if (name && name !== MAIN_AGENT) {
     return { ...body, agent: name }
   }
-  if (follow) {
-    return body
+  const all = follow === undefined ? null : !!follow
+  const ownModel = all !== null ? !all : modelFollow === false
+  const ownSteps = all !== null ? !all : stepsFollow === false
+  const ownTimeout = all !== null ? !all : timeoutFollow === false
+  const ownPct = all !== null ? !all : pctFollow === false
+  if (ownModel) {
+    const id = Number(model_id)
+    if (Number.isFinite(id) && id > 0) {
+      body.model_id = Math.floor(id)
+    }
   }
-  const id = Number(model_id)
-  if (Number.isFinite(id) && id > 0) {
-    body.model_id = Math.floor(id)
-  }
-  if (steps !== '' && steps != null) {
+  if (ownSteps && steps !== '' && steps != null) {
     const n = Math.floor(Number(steps) || 0)
     if (n >= 0) body.max_steps = n
   }
   const pctN = Number(pct)
   // 未改（仍是默认 85）就不发：与“没改的项不传”一致，语义上和手设 85 完全等价
-  if (Number.isFinite(pctN) && pctN >= 20 && pctN <= 95 && pctN !== 85) {
+  if (ownPct && Number.isFinite(pctN) && pctN >= 20 && pctN <= 95 && pctN !== 85) {
     body.compaction_threshold = pctN / 100
   }
-  if (minutes !== '' && minutes != null) {
+  if (ownTimeout && minutes !== '' && minutes != null) {
     body.timeout_s = Number(minutes) * 60
   }
   return body

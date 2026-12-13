@@ -99,6 +99,36 @@ test('taskCreateBody: unfollowed, the changed fields go out and pct becomes a fr
   )
 })
 
+test('taskCreateBody: each field follows default on its own — only edited ones are sent', () => {
+  // 字段一直可编辑：动了模型才钉模型，动了步数才发步数，未动的仍不传
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', model_id: 3, steps: '5', pct: 60,
+                     modelFollow: false, stepsFollow: true, timeoutFollow: true, pctFollow: true }),
+    { instruction: 'go', cwd: '/repo', model_id: 3 },
+  )
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', model_id: 3, steps: '5', pct: 60,
+                     modelFollow: true, stepsFollow: false, timeoutFollow: true, pctFollow: true }),
+    { instruction: 'go', cwd: '/repo', max_steps: 5 },
+  )
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', model_id: 3, steps: '5', pct: 60,
+                     modelFollow: true, stepsFollow: true, timeoutFollow: false, pctFollow: true }),
+    { instruction: 'go', cwd: '/repo', timeout_s: 600 },
+  )
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', model_id: 3, steps: '5', pct: 60,
+                     modelFollow: true, stepsFollow: true, timeoutFollow: true, pctFollow: false }),
+    { instruction: 'go', cwd: '/repo', compaction_threshold: 0.6 },
+  )
+  // 四项全跟默认：什么也不发（初次打开弹窗的状态）
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', model_id: 3, steps: '5', pct: 60,
+                     modelFollow: true, stepsFollow: true, timeoutFollow: true, pctFollow: true }),
+    { instruction: 'go', cwd: '/repo' },
+  )
+})
+
 test('taskCreateBody: a selected agent owns the four fields, none of them is sent', () => {
   assert.deepEqual(
     taskCreateBody({ instruction: 'go', cwd: '/repo', follow: false, minutes: '10', model_id: 3, steps: '5', pct: 60, agent: 'reviewer' }),

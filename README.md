@@ -126,7 +126,7 @@ mrouteagent-tui --continue       # continue the most recent session of this dire
 
 ## Desktop program
 
-The panel in its own window, signed in with the access token from its settings file, so there is none to type. It is a window onto a running service and holds none of it: the service stays where it is (this machine, WSL, another port), and closing the window leaves it running. When the service does not answer, it runs your start command, or else starts the `mrouteagent` it finds on the PATH (on Windows, then on the PATH inside WSL), opening the window first to show what it is doing; when it finds none, it says where it looked and how to install one. See [ADR 0065](docs/adr/0065-桌面版自动拉起已安装的服务.md).
+The panel in its own window, signed in with the access token from its settings file, so there is none to type. It is a window onto a running service; when the service does not answer, it runs your start command, or else starts the `mrouteagent` it finds on the PATH (on Windows, then on the PATH inside WSL), and when nothing is installed, it starts the service bundled with the program in its own process — on a fresh machine, the program alone is the whole application. Closing the window hides it to a tray icon; exiting happens from the tray's menu, and stops the bundled in-process service while the services it started stay running. See [ADR 0065](docs/adr/0065-桌面版自动拉起已安装的服务.md) and [ADR 0118](docs/adr/0118-桌面版托盘图标与关闭藏托盘.md).
 
 ```bash
 pip install ./desktop              # from this repository: the window only
