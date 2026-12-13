@@ -463,6 +463,11 @@ class TaskIn(BaseModel):
     cwd: str
     timeout_s: float | None = None
     agent: str = ""  # ADR 0116: empty = main agent; a name overrides the task's settings
+    # The panel's new-task dialog one-off overrides (spec 0118, ADR 0120):
+    # a field left out follows the task defaults. The MCP path passes none.
+    model_id: int | None = None
+    max_steps: int | None = None
+    compaction_threshold: float | None = None
 
 
 class MessageIn(BaseModel):
@@ -2013,7 +2018,17 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         timeout_s = None if agent else body.timeout_s
         if timeout_s is not None and timeout_s <= 0:
             raise HTTPException(400, "the time limit must be greater than 0")
-        return {"id": state.tasks.submit(instruction, cwd, "panel", timeout_s, source="panel", agent=agent)}
+        if body.model_id is not None and (body.model_id <= 0 or not db.get_model(body.model_id)):
+            raise HTTPException(400, "unknown model")
+        if body.max_steps is not None and body.max_steps < 0:
+            raise HTTPException(400, "the step limit must be 0 or more")
+        threshold = body.compaction_threshold
+        if threshold is not None and not COMPACTION_THRESHOLD_MIN <= threshold <= COMPACTION_THRESHOLD_MAX:
+            raise HTTPException(400, f"the compaction threshold must be between "
+                                     f"{COMPACTION_THRESHOLD_MIN} and {COMPACTION_THRESHOLD_MAX}")
+        return {"id": state.tasks.submit(instruction, cwd, "panel", timeout_s, source="panel", agent=agent,
+                                        model_id=body.model_id, max_steps=body.max_steps,
+                                        compaction_threshold=threshold)}
 
     def _task(task_id: str) -> dict:
         task = state.tasks.get(task_id)

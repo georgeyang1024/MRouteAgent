@@ -286,10 +286,13 @@ async function save() {
                 <input v-else-if="LIST_TEXT_KEYS.includes(row.key)" class="mono" :disabled="!row.defined"
                        :value="listText(row)" @change="setListText(row, $event.target.value)"
                        :placeholder="t('agentSettings.noFilter')" spellcheck="false" />
-                <!-- 压缩阈值：百分数 -->
-                <input v-else-if="row.key === 'compaction_threshold'" type="number" min="20" max="95" step="1"
-                       :disabled="!row.defined" :value="pctText(row)"
-                       @change="setPct(row, $event.target.value)" :placeholder="t('agentSettings.followSystem')" />
+                <!-- 压缩阈值：百分数滑块条（与对话弹窗同款） -->
+                <div v-else-if="row.key === 'compaction_threshold'" class="row" style="flex-wrap: nowrap">
+                  <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0"
+                         :disabled="!row.defined" :value="pctText(row) || 20"
+                         @input="setPct(row, $event.target.value)" />
+                  <output class="limits-pct">{{ pctText(row) ? pctText(row) + '%' : t('agentSettings.followSystem') }}</output>
+                </div>
                 <!-- 数字：步数 / 时限 -->
                 <input v-else-if="NUM_KEYS.includes(row.key)" v-model="row.value" type="number" min="0" step="1"
                        :disabled="!row.defined" :placeholder="t('agentSettings.followSystem')" />

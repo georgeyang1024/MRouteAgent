@@ -28,6 +28,52 @@ def serve_allowed_origins() -> tuple[str, ...]:
     return parse_allowed_origins(os.environ.get("MROUTEAGENT_ALLOWED_ORIGINS"))
 
 
+def serve_server(data_dir: str | Path | None = None, host: str = HOST, port: int = DEFAULT_PORT):
+    """serve 的全部启动步骤装进一个还没启动的 uvicorn.Server 返回：给桌面版
+    第⑤步自带服务在自己的进程里跑（ADR 0065 修订）。步骤与命令行的 serve 相同
+    （令牌文件、种子、识别模型），只是不占命令行、不往 stdout 打印：桌面进程
+    的 stdout 可能根本没有（打包成窗口程序时是 None），令牌写进令牌文件就够
+    桌面窗口和 TUI 自动登录了。uvicorn 的日志追加进 serve.log，与第③④步拉起的
+    服务一致，失败页才拿得到日志尾部。"""
+    import uvicorn
+
+    from .app import State, create_app
+    from .db import default_data_dir
+
+    data = Path(data_dir) if data_dir else default_data_dir()
+    data.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(data / "serve.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.close(fd)  # uvicorn 的 FileHandler 只写不建：新建时照第③④步给权限 600
+    except OSError:
+        pass
+    state = State(data / "data.db")
+    if state.db.new_default_token:
+        try:
+            write_token_file(data, state.db.new_default_token)
+        except OSError:
+            pass  # 写不成时没有终端可打印，下次启动再试
+    try:
+        seed_once(state.db)
+    except Exception:  # noqa: BLE001 - seeding is a convenience, not a step
+        pass
+    try:
+        state.asr.start_download()
+    except Exception:  # noqa: BLE001 - 语音模型不在不挡服务启动
+        pass
+    app = create_app(state, host=host, allowed_origins=())
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=5,
+                            log_config={
+                                "version": 1,
+                                "disable_existing_loggers": False,
+                                "formatters": {"default": {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},
+                                "handlers": {"file": {"class": "logging.FileHandler", "formatter": "default",
+                                                      "filename": str(data / "serve.log"), "encoding": "utf-8"}},
+                                "loggers": {"uvicorn": {"handlers": ["file"], "level": "WARNING", "propagate": False}},
+                            })
+    return uvicorn.Server(config)
+
+
 def print_seed(seeded: dict) -> None:
     """What the home copy took: nothing at all when it ran before or when the
     home had nothing, one block for the two parts it filled in."""

@@ -12,13 +12,15 @@ A background shell belongs to its session. A conversation keeps it across
 turns; a task session is one turn, so its shells die when the task ends;
 deleting the session kills everything, and nothing survives a restart.
 
-With `bash_run_then` (ADR 0117) the start comes with what to do once the
-command ends: when it ends, the service sends a message into the session —
-that instruction, the id, the result code and the new output — through the
-same ordinary path a scheduled task's prompt takes, so the conversation's
-next turn continues from it instead of the model polling. A run_then shell
-is never polled: the query tool refuses it with an error pointing at the
-delivery; the kill tool still stops it, and that end delivers too.
+With `exec_run_then` (ADR 0119) a program file (.py, .sh/.bash on POSIX,
+.ps1 on Windows) runs in the background with what to do once it ends:
+when it ends, the service sends a message into the session — that
+instruction, the id `exec_{type}_{pid}`, the result code and the new
+output — through the same ordinary path a scheduled task's prompt takes,
+so the conversation's next turn continues from it instead of the model
+polling. An exec entry is never polled and the background tools refuse
+it: to stop it sooner, the model runs `kill <pid>` with the shell tool;
+a person's kill on the panel still stops it, and that end delivers too.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import asyncio
 import logging
 import os
 import secrets
+import shutil
 import subprocess
 import time
 from datetime import datetime
@@ -70,7 +73,7 @@ deliver = None
 
 
 def _deliver(entry: "_Entry", body: str | None = None) -> None:
-    """Send one delivery for a run_then shell that has just ended. One shell
+    """Send one delivery for an exec entry that has just ended. One program
     delivers at most once. The delivery only copies what has not been reported
     yet: a query that comes before the message does must still see the output,
     so nothing is taken here (ADR 0117). A hook that is not wired, a session
@@ -86,9 +89,9 @@ def _deliver(entry: "_Entry", body: str | None = None) -> None:
     if entry.out.total > len(entry.out.tail) and entry.out.path:
         extra = f"\n\n[full output: {entry.out.path}]"
     when = datetime.fromtimestamp(entry.ended_at or time.time()).strftime("%Y-%m-%d %H:%M:%S")
-    text = (f"[后台命令完成 {entry.id}]\n"
+    text = (f"[程序运行完成 {entry.id}]\n"
             f"要接着做的事：{entry.continue_with}\n"
-            f"完成：{when}\n"
+            f"完成时间：{when}\n"
             f"结果码：{entry.code()}\n\n{out}{extra}")
     try:
         deliver(entry.session_id, text, caller=DELIVERY_CALLER)
@@ -105,8 +108,8 @@ def reset() -> None:
 
 
 class _Entry:
-    """One background shell: its process, its full output, and the part of it
-    not reported yet."""
+    """One background shell or exec program: its process, its full output, and
+    the part of it not reported yet."""
 
     __slots__ = ("id", "shell", "proc", "out", "pending", "pending_total",
                  "status", "returncode", "new_data", "pump", "stream_done",
@@ -131,7 +134,7 @@ class _Entry:
         self.pump: asyncio.Task | None = None
         self.stream_done = False  # the process closed its output (about to exit)
         self.continue_with = continue_with  # what to do once it ends (ADR 0117)
-        self.delivered = False  # the delivery was sent; at most one per shell
+        self.delivered = False  # the delivery was sent; at most one per entry
 
     def describe(self) -> str:
         if self.status == "running":
@@ -199,7 +202,7 @@ async def _pump(entry: _Entry) -> None:
             entry.returncode = proc.returncode
             entry.ended_at = time.time()
             _changed(entry.session_id)
-            _deliver(entry)  # a run_then shell that ran to its own end delivers here
+            _deliver(entry)  # an exec entry that ran to its own end delivers here
         entry.new_data.set()
     except asyncio.CancelledError:
         raise
@@ -238,8 +241,20 @@ def _entry(args: dict, ctx: ToolContext) -> _Entry:
     return entry
 
 
-async def _start(argv: list[str], shell: str, query: str, stop: str, ctx: ToolContext,
-                 command: str = "", continue_with: str = "") -> str:
+def _stop_hint(pid: int) -> str:
+    """The stop-it-sooner guidance every exec-facing message carries (ADR 0119)."""
+    return (f"To stop it sooner, run `kill {pid}` with the shell tool "
+            "(on Windows: `taskkill /PID <pid> /F`).")
+
+
+async def _register(argv: list[str], shell: str, ctx: ToolContext, command: str,
+                    continue_with: str = "", stop_hint: str = "", etype: str = "") -> _Entry:
+    """Spawn one entry in the session's working directory and register it: the
+    per-session cap, the pruning of old records, the process-group setup and
+    the pump are all here. `continue_with` non-empty makes it an exec entry
+    (ADR 0119) with an `exec_{etype}_{pid}` id; empty gives a plain background
+    command with a `bg_` id. `stop_hint` names how to free a slot when the cap
+    is hit: the trio's stop tool, or a shell kill for an exec entry."""
     sid = _session_id(ctx)
     if not os.path.isdir(ctx.cwd):
         raise ToolError(f"Working directory does not exist: {ctx.cwd}")
@@ -248,7 +263,7 @@ async def _start(argv: list[str], shell: str, query: str, stop: str, ctx: ToolCo
     if alive >= MAX_PER_SESSION:
         raise ToolError(
             f"This session already has {MAX_PER_SESSION} background shells running. "
-            f"Stop one with the {stop} tool before starting another.")
+            f"Stop one first: {stop_hint or 'use the stop tool'}.")
     # Make room: ended records beyond the cap are dropped, oldest first (the
     # registry dict keeps insertion order).
     ended = [k for k, v in reg.items() if v.status != "running"]
@@ -266,26 +281,43 @@ async def _start(argv: list[str], shell: str, query: str, stop: str, ctx: ToolCo
         )
     except OSError as e:
         raise ToolError(f"Could not start {argv[0]}: {e}") from e
-    entry = _Entry("bg_" + secrets.token_hex(6), shell, proc, sid, command or " ".join(argv),
-                   continue_with=continue_with)
+    if continue_with:
+        entry = _Entry(f"exec_{etype}_{proc.pid}", shell, proc, sid, command, continue_with=continue_with)
+    else:
+        entry = _Entry("bg_" + secrets.token_hex(6), shell, proc, sid, command)
     reg[entry.id] = entry
     entry.pump = asyncio.create_task(_pump(entry), name=f"bgshell:{entry.id}")
     _changed(sid)
-    if continue_with:  # a run_then shell is never polled; its end wakes the model
-        return (f"{entry.id}\n"
-                "It runs on its own now: no polling — when it ends, its result comes back "
-                "to you as a message together with this instruction, and you carry it out "
-                f"then: {continue_with}\n"
-                f"The {stop} tool stops it. It ends with this session.")
+    return entry
+
+
+async def _run_and_poll(argv: list[str], shell: str, query: str, stop: str, ctx: ToolContext,
+                        command: str = "") -> str:
+    """A plain background command: the reply names the query and stop tools."""
+    entry = await _register(argv, shell, ctx, command or " ".join(argv),
+                            stop_hint=f"use the {stop} tool")
     return (f"{entry.id}\n"
             f"It runs on its own now; the {query} tool reports its new output and state, "
             f"the {stop} tool stops it. It ends with this session.")
 
 
-async def _run_then(argv: list[str], shell: str, query: str, stop: str, ctx: ToolContext,
-                    command: str, continue_with) -> str:
-    """The same start as `*_background`, with what to do once the command ends.
-    That instruction is what the delivery carries back, so it must be there."""
+# How an extension maps to a program type (ADR 0119): python, bash or
+# powershell. Anything else — including no extension — is refused.
+PROGRAM_TYPES = {".py": "python", ".sh": "bash", ".bash": "bash", ".ps1": "powershell"}
+
+
+def find_python() -> str:
+    """The interpreter for `.py` programs: python3 where it exists, else python."""
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return "python3"
+
+
+def _check_continue(continue_with) -> str:
+    """`continue_with` is what the delivery carries back, so it must be there
+    and within bounds (ADR 0117)."""
     if not isinstance(continue_with, str) or not continue_with.strip():
         raise ToolError(
             "`continue_with` is required: write what you will do once the command ends, "
@@ -294,7 +326,53 @@ async def _run_then(argv: list[str], shell: str, query: str, stop: str, ctx: Too
     if len(continue_with) > CONTINUE_MAX:
         raise ToolError(f"`continue_with` is {len(continue_with)} characters; at most "
                         f"{CONTINUE_MAX} are allowed.")
-    return await _start(argv, shell, query, stop, ctx, command, continue_with)
+    return continue_with
+
+
+async def _exec(args: dict, ctx: ToolContext) -> str:
+    """Run a program file in the background with what to do once it ends (ADR
+    0119). The program type comes from the extension; the reply carries the
+    `exec_{type}_{pid}` id, the instruction and the kill-it-sooner guidance."""
+    program = args.get("program")
+    if not isinstance(program, str) or not program.strip():
+        raise ToolError("`program` is required: the path of the program file to run "
+                        "(.py, .sh/.bash on POSIX, .ps1 on Windows).")
+    continue_with = _check_continue(args.get("continue_with"))
+    path = os.path.abspath(os.path.join(ctx.cwd, program.strip()))
+    ext = os.path.splitext(path)[1].lower()
+    ptype = PROGRAM_TYPES.get(ext)
+    if ptype is None:
+        raise ToolError(
+            f"Unknown program type {ext or '(no extension)'}: exec_run_then runs .py, "
+            ".sh/.bash and .ps1 files. Write the program to a file with one of those "
+            "extensions first, or run a command with the background start tool.")
+    if ptype == "bash" and IS_WINDOWS:
+        raise ToolError(
+            ".sh/.bash programs need bash, which Windows does not offer here; "
+            "use a .py program instead.")
+    if ptype == "powershell" and not IS_WINDOWS:
+        raise ToolError(
+            ".ps1 programs need PowerShell, which this platform does not offer; "
+            "use a .py or .sh program instead.")
+    if ptype == "python":
+        argv = [find_python(), path]
+        shell = "python"
+    elif ptype == "bash":
+        argv = [find_bash(), path]
+        shell = "bash"
+    else:
+        exe = find_powershell()
+        if not exe:
+            raise ToolError("PowerShell was not found on this machine.")
+        argv = [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path]
+        shell = "PowerShell"
+    entry = await _register(argv, shell, ctx, path, continue_with,
+                            stop_hint=_stop_hint("<pid>"), etype=ptype)
+    return (f"{entry.id}\n"
+            "It runs on its own now: no polling — when it ends, its result comes back "
+            "to you as a message together with this instruction, and you carry it out "
+            f"then: {continue_with}\n"
+            f"{_stop_hint(entry.proc.pid)} It ends with this session.")
 
 
 async def _settle(entry: _Entry) -> None:
@@ -313,14 +391,13 @@ async def _settle(entry: _Entry) -> None:
             return
 
 
-async def _output(args: dict, ctx: ToolContext, query: str = "", stop: str = "") -> str:
+async def _output(args: dict, ctx: ToolContext, query: str = "") -> str:
     entry = _entry(args, ctx)
-    if entry.continue_with:
+    if entry.id.startswith("exec_"):
         raise ToolError(
-            f"{entry.id} was started with the run_then tool, so it is never polled: when it "
+            f"{entry.id} was started with exec_run_then, so it is never polled: when it "
             "ends, its result comes back as a message together with its `continue_with` "
-            + (f"instruction. Use the {stop} tool to stop it sooner." if stop
-               else "instruction."))
+            f"instruction. {_stop_hint(entry.proc.pid)}")
     wait_s = resolve_wait_s(args.get("wait_s"), ctx.settings)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_s
@@ -351,6 +428,10 @@ async def _output(args: dict, ctx: ToolContext, query: str = "", stop: str = "")
 
 async def _kill(args: dict, ctx: ToolContext) -> str:
     entry = _entry(args, ctx)
+    if entry.id.startswith("exec_"):
+        raise ToolError(
+            f"{entry.id} was started with exec_run_then: the background tools do not stop "
+            f"it. {_stop_hint(entry.proc.pid)}")
     if entry.status == "running":
         await _let_output_land(entry)  # so the kill reports what was actually printed
         entry.status = "killed"
@@ -384,20 +465,24 @@ def _start_params(what: str) -> dict:
     }
 
 
-def _run_then_params(what: str) -> dict:
+def _exec_params() -> dict:
     return {
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": f"{what} command to run in the background"},
+            "program": {
+                "type": "string",
+                "description": "Path of the program file to run (.py, .sh/.bash on POSIX, .ps1 on "
+                               "Windows); relative paths resolve against the working directory.",
+            },
             "continue_with": {
                 "type": "string",
-                "description": "What you will do once the command ends. When it ends, its result code "
+                "description": "What you will do once the program ends. When it ends, its result code "
                                "and new output come back into this conversation as a message together "
                                "with this text, and you carry it out then — no polling needed. At most "
                                f"{CONTINUE_MAX} characters.",
             },
         },
-        "required": ["command", "continue_with"],
+        "required": ["program", "continue_with"],
     }
 
 
@@ -408,9 +493,9 @@ def _start_handler(starter, argv_of, shell: str, query: str, stop: str, name: st
         if "notify" in args:
             raise ToolError(
                 f"{name} does not take `notify` any more. To have the result sent back "
-                f"together with what to do next, start the command with the "
-                f"{name[:-len('_background')]}_run_then tool, which takes `command` and "
-                f"`continue_with`; otherwise start it here and poll the {query} tool.")
+                f"together with what to do next, run a program file with the exec_run_then "
+                f"tool, which takes `program` and `continue_with`; otherwise start it here "
+                f"and poll the {query} tool.")
         return await starter(argv_of(args["command"]), shell, query, stop, ctx, str(args["command"]))
     return handler
 
@@ -441,12 +526,12 @@ def _kill_params() -> dict:
 def background_tools(settings: dict | None = None, run_then: bool = False) -> list[Tool]:
     """The background trio for this platform's own shell, mirroring
     `shell_tools`: POSIX bash; Windows powershell. One set, never two.
-    `run_then` adds the fourth tool of the family (ADR 0117): the same start,
-    with what to do once the command ends. Without it the tool is not offered
-    at all, so a session whose switches keep it away never sees it."""
+    `run_then` adds the fifth tool of the family (ADR 0119): exec_run_then,
+    a program file that carries on when it ends. Without it the tool is not
+    offered at all, so a session whose switches keep it away never sees it."""
     tools: list[Tool] = []
 
-    def add(prefix: str, shell: str, what: str, starter, argv_of, then: bool) -> None:
+    def add(prefix: str, shell: str, what: str, argv_of) -> None:
         start_name, query, stop = f"{prefix}_background", f"{prefix}_output", f"{prefix}_kill"
         tools.append(Tool(
             start_name,
@@ -454,17 +539,17 @@ def background_tools(settings: dict | None = None, run_then: bool = False) -> li
             f"servers, builds and tests do not hold the turn. Read what it prints with the "
             f"{query} tool, stop it with the {stop} tool. {what}.",
             _start_params(what),
-            _start_handler(starter, argv_of, shell, query, stop, start_name),
+            _start_handler(_run_and_poll, argv_of, shell, query, stop, start_name),
         ))
         tools.append(Tool(
             query,
             f"Report what a background {shell} command printed since the last call (the new "
             f"output only), plus its state: running, exited with its code, or killed. "
             f"`wait_s` makes the call wait that long for new output or the exit first. "
-            "(Not for a shell started with the run_then tool — it delivers automatically.) "
+            "(Not for a program started with exec_run_then — it delivers automatically.) "
             + shell_timeout_note(settings),
             _output_params(settings),
-            lambda args, ctx, q=query, s=stop: _output(args, ctx, q, s),
+            lambda args, ctx, q=query: _output(args, ctx, q),
         ))
         tools.append(Tool(
             stop,
@@ -472,21 +557,10 @@ def background_tools(settings: dict | None = None, run_then: bool = False) -> li
             f"printed last is reported. Its record stays queryable until the session ends.",
             _kill_params(), _kill,
         ))
-        if then:
-            tools.append(Tool(
-                f"{prefix}_run_then",
-                f"Start a {shell} command in the background and have its result sent back to you "
-                f"when it ends, together with what you write in `continue_with`: end the turn and "
-                f"you are woken to carry it out, no polling needed. {what}.",
-                _run_then_params(what),
-                lambda args, ctx, s=starter, av=argv_of, sh=shell, q=query, st=stop:
-                    _run_then(av(args["command"]), sh, q, st, ctx, str(args["command"]),
-                              args.get("continue_with")),
-            ))
 
     if not IS_WINDOWS:
         add("bash", "bash", "It starts in the task working directory, which every relative path and command resolves against",
-            _start, lambda cmd: [find_bash(), "-c", cmd], run_then)
+            lambda cmd: [find_bash(), "-c", cmd])
     else:
         # One background trio per platform, the platform's own shell: on
         # Windows that is powershell, even when WSL would offer a bash —
@@ -495,8 +569,17 @@ def background_tools(settings: dict | None = None, run_then: bool = False) -> li
         if exe:
             def ps_argv(cmd: str, _exe: str = exe) -> list[str]:
                 return [_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _PS_PREFIX + cmd]
-            add("powershell", "PowerShell", "It starts in the task working directory",
-                _start, ps_argv, run_then)
+            add("powershell", "PowerShell", "It starts in the task working directory", ps_argv)
+    if run_then:
+        tools.append(Tool(
+            "exec_run_then",
+            "Start a program file (.py, .sh/.bash on POSIX, .ps1 on Windows) in the background "
+            "and have its result sent back to you when it ends, together with what you write "
+            "in `continue_with`: end the turn and you are woken to carry it out, no polling "
+            "needed. It is not queryable or stoppable with the background tools: to stop it "
+            "sooner, run `kill <pid>` with the shell tool (the start reply names the pid).",
+            _exec_params(), _exec,
+        ))
     return tools
 
 
@@ -610,16 +693,16 @@ def prompt_section(tool_names: list[str]) -> str:
     """The text for `{background_funs}`: what the background tools do. Empty
     when this turn has none, so the variable is removed from the prompt.
     There is at most one trio per platform, so `start` names it. The two
-    ways to run a command — poll it, run it to completion — are laid out
-    only when the run_then tool is offered; without it the section describes
-    the poll path alone (ADR 0117)."""
+    ways to run something — poll a command, run a program to completion —
+    are laid out only when exec_run_then is offered; without it the section
+    describes the poll path alone (ADR 0119)."""
     trios = [n for n in ("bash_background", "powershell_background") if n in tool_names]
     if not trios:
         return ""
     start = trios[0]
     prefix = start[:-len("_background")]
-    query, stop, then = f"{prefix}_output", f"{prefix}_kill", f"{prefix}_run_then"
-    offered = then in tool_names
+    query, stop = f"{prefix}_output", f"{prefix}_kill"
+    offered = "exec_run_then" in tool_names
     head = ("You also have background shell tools: a long command does not have to hold "
             "the turn, in one of two ways."
             if offered else
@@ -632,20 +715,23 @@ def prompt_section(tool_names: list[str]) -> str:
         f"makes it wait that long first; with no `wait_s` it takes what is there at once. "
         f"The stop tool ({stop}) kills the whole process group and reports what it printed "
         f"last.")
-    run_then_bullet = (
-        f"\n- Run it to completion ({then}): the same start plus `continue_with` — what you "
-        "will do once it ends. When the command ends, its result code and new output come "
-        "back into this conversation as a message together with that text — end the turn "
-        "and you will be woken to carry it out, no polling; a shell started this way is not "
-        f"queryable with {query}, {stop} still stops it. A delivery only happens while this "
-        "session is alive: in a task, a command still running when the task ends is stopped "
-        "and delivers nothing."
+    exec_bullet = (
+        "\n- Run a program to completion (exec_run_then): give it a program file (.py, "
+        ".sh/.bash on POSIX, .ps1 on Windows) and `continue_with` — what you will do once "
+        "it ends; write the program to a file first when it does not exist. When the program "
+        "ends, its result code and new output come back into this conversation as a message "
+        "together with that text — end the turn and you will be woken to carry it out, no "
+        "polling. A program started this way is not queryable with the background tools and "
+        "they do not stop it either: to stop it sooner, run `kill <pid>` with the shell tool "
+        "(the start reply names the pid). A delivery only happens while this session is "
+        "alive: in a task, a program still running when the task ends is stopped and "
+        "delivers nothing."
         if offered else "")
     return f"""\
 <background_shells>
 {head}
 
-{poll_bullet}{run_then_bullet}
+{poll_bullet}{exec_bullet}
 
 A background shell lives as long as this conversation does: for a task, until the task ends. \
 At most {MAX_PER_SESSION} run at once. A non-zero exit code is reported, not an error — judge it yourself.

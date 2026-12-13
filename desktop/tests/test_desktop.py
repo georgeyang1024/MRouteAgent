@@ -52,6 +52,7 @@ def test_token_comes_from_the_token_file_not_from_the_service(tmp_path, monkeypa
     assert not hasattr(desktop, "fetch_token")  # the service is never asked for a token
     monkeypatch.delenv("MROUTEAGENT_TOKEN", raising=False)
     monkeypatch.setenv("MROUTEAGENT_HOME", str(tmp_path))
+    monkeypatch.setattr(desktop, "read_wsl", lambda name: None)  # only this machine's file counts here
     assert desktop.load_token() == ""
     (tmp_path / "token").write_text("nat_from_file\n")
     assert desktop.load_token() == "nat_from_file"
@@ -219,13 +220,15 @@ def test_only_a_service_on_this_machine_is_started():
     assert desktop.serve_command(8731) == ["serve", "--port", "8731"]
 
 
-def fake_launches(monkeypatch, local=None, wsl=None, platform="linux", up_after=None):
+def fake_launches(monkeypatch, local=None, wsl=None, platform="linux", up_after=None, bundled=False):
     """bring_up 的各个外部动作换成记录：哪条路找到了什么、拉起了什么。"""
     done = []
     monkeypatch.setattr(desktop.sys, "platform", platform)
     monkeypatch.setattr(desktop.shutil, "which", lambda name: "C:/Windows/wsl.exe" if name == "wsl" else None)
     monkeypatch.setattr(desktop, "find_local_mrouteagent", lambda: local)
     monkeypatch.setattr(desktop, "find_wsl_mrouteagent", lambda: wsl)
+    monkeypatch.setattr(desktop, "bundled_available", lambda: bundled)
+    monkeypatch.setattr(desktop, "start_bundled", lambda port: done.append(("bundled", port)))
     monkeypatch.setattr(desktop, "start_service", lambda command: done.append(("start", command)))
     monkeypatch.setattr(desktop, "launch_local", lambda program, port: done.append(("local", program, port)))
     monkeypatch.setattr(desktop, "launch_wsl", lambda port: done.append(("wsl", port)))
@@ -278,13 +281,47 @@ def test_on_windows_the_mrouteagent_in_wsl_comes_after_this_machine(monkeypatch)
     # elsewhere WSL is not looked at
     done = fake_launches(monkeypatch, wsl="/home/u/.local/bin/mrouteagent", platform="linux")
     outcome = desktop.bring_up("http://127.0.0.1:8730", None, 60)
-    assert outcome.state == "missing" and outcome.tried == ["local"] and done == []
+    assert outcome.state == "missing" and outcome.tried == ["local", "bundled"] and done == []
+
+
+def test_the_bundled_service_is_the_last_resort(monkeypatch):
+    """第⑤步（ADR 0065 修订）：什么都没装时，程序自己就是完整的应用；
+    本机装了的服务仍在它前面。"""
+    done = fake_launches(monkeypatch, platform="win32", bundled=True, up_after="bundled")
+    reported = []
+    outcome = desktop.bring_up("http://127.0.0.1:8730", None, 60, report=lambda how, cmd: reported.append(how))
+    assert outcome.state == "up" and outcome.how == "bundled" and done == [("bundled", 8730)]
+    assert reported[-1] == "bundled"
+    done = fake_launches(monkeypatch, platform="win32", local="/x/mrouteagent", bundled=True, up_after="local")
+    outcome = desktop.bring_up("http://127.0.0.1:8730", None, 60)
+    assert outcome.how == "local" and done == [("local", "/x/mrouteagent", 8730)]
+
+
+def test_a_bundled_start_that_never_answers_brings_the_log(monkeypatch):
+    fake_launches(monkeypatch, platform="win32", bundled=True)
+    outcome = desktop.bring_up("http://127.0.0.1:8730", None, 60)
+    assert outcome.state == "failed" and outcome.how == "bundled" and outcome.log == "log of bundled"
+
+
+def test_the_bundled_service_logs_beside_the_window(tmp_path, monkeypatch):
+    """进程内服务的 uvicorn 日志也追加进本机数据目录的 serve.log（cli.serve_server），
+    失败页拿得到日志尾部。"""
+    monkeypatch.setenv("MROUTEAGENT_HOME", str(tmp_path))
+    (tmp_path / "serve.log").write_text("address already in use", encoding="utf-8")
+    assert desktop.log_tail("bundled") == "address already in use"
+
+
+def test_the_missing_page_says_the_bundled_service_is_not_here(monkeypatch):
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    page = desktop.failure_page("http://127.0.0.1:8730",
+                                desktop.Outcome("missing", tried=["local", "wsl", "bundled"]), 60)
+    assert "程序自带的服务" in page and "self-contained build" in page
 
 
 def test_nothing_found_or_a_remote_address_starts_nothing(monkeypatch):
     done = fake_launches(monkeypatch, platform="win32")
     outcome = desktop.bring_up("http://127.0.0.1:8730", None, 60)
-    assert outcome.state == "missing" and outcome.tried == ["local", "wsl"] and done == []
+    assert outcome.state == "missing" and outcome.tried == ["local", "wsl", "bundled"] and done == []
     done = fake_launches(monkeypatch, local="/usr/bin/mrouteagent")
     assert desktop.bring_up("http://192.168.1.20:8730", None, 60).state == "remote" and done == []
 
@@ -363,14 +400,20 @@ def test_a_frozen_window_hands_the_service_the_original_library_path(monkeypatch
 
 class FakeWindow:
     def __init__(self):
-        self.pages, self.handlers = [], []
+        self.pages, self.handlers, self.closing_handlers = [], [], []
+        self.hidden, self.destroyed = 0, 0
 
         class Loaded:
             def __iadd__(inner, handler):
                 self.handlers.append(handler)
                 return inner
 
-        self.events = type("events", (), {"loaded": Loaded()})
+        class Closing:
+            def __iadd__(inner, handler):
+                self.closing_handlers.append(handler)
+                return inner
+
+        self.events = type("events", (), {"loaded": Loaded(), "closing": Closing()})
 
     def load_html(self, html):
         self.pages.append(("html", html))
@@ -378,8 +421,18 @@ class FakeWindow:
     def load_url(self, url):
         self.pages.append(("url", url))
 
+    def hide(self):
+        self.hidden += 1
+
+    def show(self):
+        pass
+
+    def destroy(self):
+        self.destroyed += 1
+
 
 def fake_webview(monkeypatch, opened):
+    monkeypatch.setattr(desktop, "notify_running_instance", lambda port: False)  # the tests are the first instance
     window = FakeWindow()
 
     class Webview:
@@ -441,11 +494,12 @@ def test_the_sign_in_script_only_runs_on_the_panel():
     assert window.pages == [("url", "http://127.0.0.1:9/")]
 
 
-def test_the_window_holds_no_part_of_the_service():
-    """It is a client: importing it must not pull the service in, and it has no way to run one."""
+def test_the_service_is_imported_only_when_the_bundled_start_runs():
+    """自带服务（ADR 0065 修订）是第⑤步才 import 的：窗口平时只是客户端，
+    import 本模块不得把服务的依赖拖进进程。"""
     import sys
 
-    assert not hasattr(desktop, "EmbeddedService")
+    assert hasattr(desktop, "start_bundled") and hasattr(desktop, "bundled_available")
     assert not any(name == "mrouteagent" or name.startswith("mrouteagent.") for name in sys.modules)
 
 
@@ -505,3 +559,93 @@ class _DropEvents:
     def __iadd__(self, handler):
         self.handlers.append(handler)
         return self
+
+
+# -- tray icon, close-to-tray and the single instance (ADR 0118) ------------------
+
+class FakeIcon:
+    def __init__(self):
+        self.notes, self.stopped = [], False
+
+    def notify(self, message, title):
+        self.notes.append((title, message))
+
+    def stop(self):
+        self.stopped = True
+
+
+def test_closing_hides_to_the_tray_and_the_hint_shows_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("MROUTEAGENT_HOME", str(tmp_path))
+    window, icon = FakeWindow(), FakeIcon()
+    on_closing = desktop.close_to_tray(window, icon)
+    assert on_closing() is False and window.hidden == 1  # False 取消关闭：窗口藏进托盘
+    assert icon.notes and ("托盘" in icon.notes[0][1] or "tray" in icon.notes[0][1])  # the balloon says where the exit is
+    assert (tmp_path / desktop.TRAY_HINT).exists()
+    on_closing()
+    assert window.hidden == 2 and len(icon.notes) == 1  # the hint shows once, not every time
+
+
+def test_a_window_without_a_tray_gets_no_closing_handler(service, tmp_path, monkeypatch):
+    """托盘建不起来（这里没有 pystray，或没有托盘环境）：关闭保持旧行为。"""
+    monkeypatch.setenv("MROUTEAGENT_HOME", str(tmp_path))
+    window = fake_webview(monkeypatch, {})
+    assert desktop.main(["--url", service, "--token", "nat_good"]) == 0
+    assert window.closing_handlers == []  # nothing subscribed: closing exits, as it always did
+
+
+def test_the_window_with_a_tray_hides_on_close(service, tmp_path, monkeypatch):
+    monkeypatch.setenv("MROUTEAGENT_HOME", str(tmp_path))
+    window = fake_webview(monkeypatch, {})
+    monkeypatch.setattr(desktop, "make_tray", lambda w: FakeIcon())
+    assert desktop.main(["--url", service, "--token", "nat_good"]) == 0
+    assert len(window.closing_handlers) == 1
+    assert window.closing_handlers[0]() is False and window.hidden == 1
+
+
+def test_the_tray_exit_stops_the_icon_and_closes_the_window():
+    """托盘菜单的「退出」：停托盘、关窗口——webview 循环结束，进程退出，
+    进程内的自带服务随之停止（ADR 0065 修订）。"""
+    window, icon = FakeWindow(), FakeIcon()
+    desktop.exit_app(window, icon)
+    assert icon.stopped and window.destroyed == 1
+
+
+def test_the_tray_language_follows_the_system(monkeypatch):
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    monkeypatch.delenv("LANG", raising=False)
+    assert desktop.ui_lang() == "zh"
+    monkeypatch.setenv("LC_ALL", "C")
+    assert desktop.ui_lang() == "en"
+
+
+def test_the_activation_port_rides_on_the_service_port():
+    assert desktop.activation_port("http://127.0.0.1:8731") == 8741
+    assert desktop.activation_port("http://localhost") == 90  # 80 + 10
+
+
+def test_a_second_instance_wakes_the_first_one():
+    """第二个实例给唤醒端口发 show 就退出；第一个实例把窗口亮出来（ADR 0118）。"""
+    show = []
+    bound = desktop.watch_activation(0, lambda: show.append(1))
+    assert bound and bound != 0
+    assert desktop.notify_running_instance(bound) is True
+    deadline = desktop.time.monotonic() + 2
+    while not show and desktop.time.monotonic() < deadline:
+        desktop.time.sleep(0.05)
+    assert show == [1]
+    assert desktop.notify_running_instance(activation_port_of(9)) is False  # nobody listens: refused at once
+
+
+def activation_port_of(port):
+    return desktop.activation_port(f"http://127.0.0.1:{port}")
+
+
+def test_a_busy_port_degrades_to_no_single_instance():
+    import socket as s
+    holder = s.socket()
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    port = holder.getsockname()[1]
+    assert desktop.watch_activation(port, lambda: None) is None  # the port is taken: nothing breaks
+    holder.close()

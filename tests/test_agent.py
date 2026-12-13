@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 from types import SimpleNamespace
 import json
 import random
@@ -46,6 +47,29 @@ async def run_chat(agent, tmp_path, model_id=0, auto_order=None, instruction="he
     except TaskFailed as e:
         return e, events
     return result, events
+
+
+async def run_task(agent, tmp_path, instruction="do it", model_id=0, options=None, **session_fields):
+    """A task turn in a task session that may pin a model or carry its own
+    overrides in options (spec 0118, ADR 0120)."""
+    n = next(run_task.seq)
+    sid, tid = f"s_task_{n}", f"t_{n}"
+    agent.db.insert_session(sid, str(tmp_path), "panel", "panel task",
+                            options=json.dumps(options) if isinstance(options, dict) else (options or "{}"))
+    if session_fields:
+        agent.db.update_session(sid, **session_fields)
+    if model_id:
+        agent.db.update_session(sid, model_id=model_id)
+    agent.db.insert_task(tid, instruction, str(tmp_path), "panel", sid, "task")
+    events = []
+    try:
+        result = await agent.run(agent.db.get_task(tid), lambda t, d: t != "delta" and events.append((t, d)))
+    except TaskFailed as e:
+        return e, events
+    return result, events
+
+
+run_task.seq = itertools.count(1)
 
 
 def types(events):
@@ -752,7 +776,8 @@ async def test_compacts_in_place_at_85_percent(db, tmp_path):
 
 def test_compaction_threshold_by_kind():
     """ADR 0059: a conversation's own threshold, else the default of its kind;
-    an AgentTask's is fixed at 85%, whatever the settings say."""
+    an AgentTask's is fixed at 85% unless the task carries its own (spec 0118,
+    ADR 0120)."""
     settings = {"compaction_threshold_chat": 0.6, "integration_compaction_threshold": 0.2}
     chat = {"source": "chat", "ext_source": "", "options": "{}"}
     assert compaction_threshold(chat, "chat", settings) == 0.6
@@ -767,6 +792,15 @@ def test_compaction_threshold_by_kind():
     assert compaction_threshold({"source": "mcp", "ext_source": "", "options": "{}"}, "task", settings) == 0.85
     assert compaction_threshold(None, "task", settings) == 0.85
     assert compaction_threshold(chat, "task", settings) == 0.85
+    # a panel task's own threshold (spec 0118, ADR 0120) beats the fixed 85%
+    assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 0.5})}, "task", settings) == 0.5
+    # an out-of-range stored value is no value: the fixed default applies
+    assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 1.5})}, "task", settings) == 0.85
+    # a selected agent's assembled value wins over the session's own (ADR 0116)
+    assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 0.3})},
+                                "chat", settings, {"compaction_threshold": 0.9}) == 0.9
+    assert compaction_threshold({**chat, "options": json.dumps({"compaction_threshold": 0.3})},
+                                "task", settings, {"compaction_threshold": 0.9}) == 0.9
 
 
 @pytest.mark.parametrize("case, fields, compacts", [
@@ -809,6 +843,39 @@ async def test_an_agent_task_keeps_the_fixed_threshold(db, tmp_path):
     assert result == "done on small"
     assert "compaction" not in types(events) and "escalation" not in types(events)
     assert all(r["model"] == "small" for r in fake.requests)
+
+
+async def test_a_panel_task_compacts_at_its_own_threshold(db, tmp_path):
+    """A panel task can carry its own compaction threshold (spec 0118, ADR 0120):
+    it beats the fixed 85% an AgentTask otherwise keeps."""
+    add_model(db, "small", tier=1, context_window=20_000)
+    add_model(db, "big", tier=9, context_window=200_000)
+    fake = FakeLLM({
+        "small": [compaction_step(usage_tool_call(11_000), sse("done on small"))],
+        "big": [sse("done on big")],
+    })
+    result, events = await run_task(make(db, fake), tmp_path,
+                                    options={"compaction_threshold": 0.25})
+    assert result == "done on small", events
+    assert "compaction" in types(events) and "escalation" not in types(events)
+    assert all(r["model"] == "small" for r in fake.requests)
+
+
+async def test_a_panel_task_pins_its_model(db, tmp_path):
+    """A panel task can pin a model (spec 0118, ADR 0120): the turn talks only
+    with it even when the auto order would pick another. A task session without
+    a pin still follows the task order."""
+    cheap = add_model(db, "cheap", tier=1)
+    chosen = add_model(db, "chosen", tier=9)
+    fake = FakeLLM({"chosen": [sse("done on chosen")], "cheap": [sse("done on cheap")]})
+    result, events = await run_task(make(db, fake, seed=0), tmp_path, model_id=chosen)
+    assert result == "done on chosen", events
+    assert [r["model"] for r in fake.requests] == ["chosen"]
+    fake2 = FakeLLM({"chosen": [sse("done on chosen")], "cheap": [sse("done on cheap")]})
+    result, events = await run_task(make(db, fake2, seed=0), tmp_path)
+    assert result == "done on cheap"  # no pin: the order picks the best tier
+    assert [r["model"] for r in fake2.requests] == ["cheap"]
+    assert cheap != chosen
 
 
 async def test_compacts_in_place_when_no_larger_model(db, tmp_path):

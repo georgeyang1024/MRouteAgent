@@ -1,16 +1,20 @@
 """Compile mrouteagent-desktop into a self-contained executable with PyInstaller.
 
-The result needs no Python on the machine it runs on; the service is still a
-separate program (see README.md). Run it with the python of the environment
-that has PyInstaller:
+The result needs no Python on the machine it runs on, and it carries the
+service: a machine with only this program is a complete mrouteagent desktop
+(ADR 0065, revised 2026-12-13). It builds from the Python environment that has
+PyInstaller AND the service installed (the window imports the service lazily,
+PyInstaller still needs to see it to pack it):
 
-    python build.py              # a directory under dist/, starts fast
-    python build.py --onefile    # one big file, unpacks itself on every start
-    python build.py --install    # after building, install for the current user:
-                                 # the binary into ~/.local/bin, the icon into
-                                 # the icon theme, the menu entry into
-                                 # ~/.local/share/applications. On Windows it
-                                 # only reports where the result is.
+    pip install .. ./desktop[build]     # service and window into one venv
+    python build.py                     # a directory under dist/, starts fast
+    python build.py --onefile           # one big file, unpacks itself on start
+    python build.py --no-service        # window only, as the builds used to be
+    python build.py --install           # after building, install for the current
+                                        # user: the binary into ~/.local/bin, the
+                                        # icon into the icon theme, the menu entry
+                                        # into ~/.local/share/applications. On
+                                        # Windows it only reports where the result is.
 
 Re-running is safe: PyInstaller overwrites, --install overwrites.
 """
@@ -41,13 +45,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--onefile", action="store_true",
                         help="pack everything into one file instead of a directory; "
                              "starts slower because it unpacks itself every time")
+    parser.add_argument("--no-service", action="store_true",
+                        help="build the window only, without the bundled service: "
+                             "the window then cannot start a service on its own")
     parser.add_argument("--install", action="store_true",
                         help="after building, install the binary, the icon and the "
                              "menu entry for the current user")
     return parser.parse_args(argv)
 
 
-def pyinstaller_args(onefile: bool) -> list[str]:
+def pyinstaller_args(onefile: bool, with_service: bool = True) -> list[str]:
     args = [
         "--name", NAME,
         "--noconsole",  # no console window on Windows
@@ -57,6 +64,15 @@ def pyinstaller_args(onefile: bool) -> list[str]:
         "--hidden-import", "bottle",
         "--hidden-import", "waitress",
         "--hidden-import", "proxy_tools",
+        # 自带服务（ADR 0065 修订）：窗口进程里要跑服务本体，整个带进构建。
+        # uvicorn 用 importlib 动态挑事件循环和协议实现，PyInstaller 看不见；
+        # websockets（网页终端）与 sherpa-onnx（语音识别，原生库，ADR 0060）同理。
+        *([] if not with_service else [
+            "--collect-all", "mrouteagent",
+            "--collect-all", "uvicorn",
+            "--collect-all", "websockets",
+            "--collect-all", "sherpa_onnx",
+        ]),
         "--distpath", str(DIST),
         "--workpath", str(HERE / "build"),
         "--specpath", str(HERE / "build" / "spec"),  # the spec is a byproduct of the arguments
@@ -79,13 +95,19 @@ def product(onefile: bool) -> Path:
     return DIST / NAME / f"{NAME}{exe}"
 
 
-def build(onefile: bool) -> int:
+def build(onefile: bool, with_service: bool = True) -> int:
     try:
         import PyInstaller  # noqa: F401
     except ImportError:
         print("PyInstaller is not installed: pip install pyinstaller", file=sys.stderr)
         return 1
-    done = subprocess.run([sys.executable, "-m", "PyInstaller"] + pyinstaller_args(onefile))
+    if with_service:
+        from importlib.util import find_spec
+        if find_spec("mrouteagent") is None:
+            print("The service is not importable from this environment: install it first "
+                  "(pip install ..), or pass --no-service for a window-only build.", file=sys.stderr)
+            return 1
+    done = subprocess.run([sys.executable, "-m", "PyInstaller"] + pyinstaller_args(onefile, with_service))
     return done.returncode
 
 
@@ -163,7 +185,7 @@ def install(onefile: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    code = build(args.onefile)
+    code = build(args.onefile, with_service=not args.no_service)
     if code != 0:
         return code
     if args.install:

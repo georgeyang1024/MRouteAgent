@@ -19,6 +19,19 @@ def test_collects_webview():
     assert args[args.index("--collect-all") + 1] == "webview"
 
 
+def test_bundles_the_service_by_default():
+    """自带服务（ADR 0065 修订）：构建整个带上服务本体和它动态挑选的包。"""
+    args = build.pyinstaller_args(onefile=False)
+    pairs = [args[i + 1] for i, a in enumerate(args) if a == "--collect-all"]
+    assert pairs == ["webview", "mrouteagent", "uvicorn", "websockets", "sherpa_onnx"]
+
+
+def test_no_service_builds_the_window_only():
+    args = build.pyinstaller_args(onefile=False, with_service=False)
+    pairs = [args[i + 1] for i, a in enumerate(args) if a == "--collect-all"]
+    assert pairs == ["webview"] and "sherpa_onnx" not in args
+
+
 def test_onefile_flag():
     assert "--onefile" in build.pyinstaller_args(onefile=True)
 
@@ -35,7 +48,7 @@ def test_product_paths():
 
 
 def test_desktop_entry_content():
-    text = build.desktop_entry(Path("/home/x/.local/bin/mrouteagent-desktop"))
+    text = build.desktop_entry("/home/x/.local/bin/mrouteagent-desktop")  # a str: on Windows Path would use backslashes
     assert "Exec=/home/x/.local/bin/mrouteagent-desktop" in text
     assert "StartupWMClass=mrouteagent-desktop" in text
     assert "Icon=mrouteagent" in text
