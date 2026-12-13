@@ -215,12 +215,25 @@ class TaskManager:
 
     # -- caller-facing operations --------------------------------------------
     def submit(self, instruction: str, cwd: str, caller: str = "", timeout_s: float | None = None,
-               source: str = "mcp", agent: str | None = None) -> str:
+               source: str = "mcp", agent: str | None = None, model_id: int | None = None,
+               max_steps: int | None = None, compaction_threshold: float | None = None) -> str:
         """A stand-alone task, from MCP or from the panel: a new session with this one turn.
         `timeout_s` overrides the default time limit for this task only. An
         `agent` names the agent this turn runs under (ADR 0116): a selected
-        agent owns the time limit, so callers pass no `timeout_s` with it."""
-        session_id = self.create_session(cwd, source=source, title=_title(instruction), caller=caller)
+        agent owns the time limit, so callers pass no `timeout_s` with it.
+        The panel's new-task dialog can also pin a model and set the step
+        limit and the compaction threshold (spec 0118, ADR 0120): the model
+        lands on the task session, the two limits in its options; a field
+        left out follows the task defaults, and the MCP path passes none."""
+        overrides = {}
+        if max_steps is not None:
+            overrides["max_steps"] = max_steps
+        if compaction_threshold is not None:
+            overrides["compaction_threshold"] = compaction_threshold
+        session_id = self.create_session(cwd, source=source, title=_title(instruction), caller=caller,
+                                         options=json.dumps(overrides) if overrides else None)
+        if model_id:
+            self.db.update_session(session_id, model_id=model_id)
         return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s, agent=agent)
 
     def new_session_switches(self, cwd: str = "", source: str = "chat") -> dict:

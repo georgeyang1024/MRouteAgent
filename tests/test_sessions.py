@@ -523,6 +523,42 @@ def test_api_create_task_and_search(client, tmp_path):
     assert client.get("/api/sessions?source=chat").json()["total"] == 0  # panel tasks are not chats
 
 
+def test_api_create_task_one_off_overrides(client, tmp_path):
+    """The panel's new-task dialog can pin a model and set the step limit and
+    the compaction threshold of one task (spec 0118, ADR 0120): they land on
+    the task session; a field left out follows the task defaults."""
+    import time
+
+    model_id = client.get("/api/models").json()[0]["id"]
+    # validation: an unknown model, an out-of-range threshold and a negative
+    # step limit are refused before anything is created
+    assert client.post("/api/tasks", json={"instruction": "x", "cwd": str(tmp_path),
+                                           "model_id": 99999}).status_code == 400
+    assert client.post("/api/tasks", json={"instruction": "x", "cwd": str(tmp_path),
+                                           "compaction_threshold": 0.1}).status_code == 400
+    assert client.post("/api/tasks", json={"instruction": "x", "cwd": str(tmp_path),
+                                           "max_steps": -1}).status_code == 400
+    first = client.post("/api/tasks", json={
+        "instruction": "带配置的任务", "cwd": str(tmp_path), "model_id": model_id,
+        "max_steps": 12, "compaction_threshold": 0.5}).json()["id"]
+    plain = client.post("/api/tasks", json={"instruction": "素任务", "cwd": str(tmp_path)}).json()["id"]
+    for _ in range(100):
+        listing = client.get("/api/tasks").json()
+        if listing["counts"].get("succeeded") == 2:
+            break
+        time.sleep(0.05)
+    assert listing["counts"] == {"succeeded": 2}
+    rows = {s["title"]: s for s in client.get("/api/sessions").json()["items"]}
+    pinned = rows["带配置的任务"]
+    assert pinned["model_id"] == model_id and pinned["compaction_threshold"] == 0.5
+    plain_row = rows["素任务"]
+    assert not plain_row["model_id"] and plain_row["compaction_threshold"] == 0.85
+    session_id = client.get(f"/api/tasks/{first}").json()["session_id"]
+    plain_session = client.get(f"/api/tasks/{plain}").json()["session_id"]
+    assert client.get(f"/api/sessions/{session_id}").json()["options"]["max_steps"] == 12
+    assert client.get(f"/api/sessions/{plain_session}").json()["options"]["max_steps"] is None
+
+
 def test_last_used_model_dialog_option(client, tmp_path):
     """The new-session dialog offers "last used model" only when a record exists;
     choosing it pins the new conversation to a snapshot of the record (ADR 0027)."""

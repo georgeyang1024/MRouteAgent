@@ -191,18 +191,20 @@ def session_options(session: dict | None) -> dict:
 def compaction_threshold(session: dict | None, mode: str, settings: dict,
                          assembled: dict | None = None) -> float:
     """The fraction of the context window at which a turn compacts in place
-    with the current model (ADR 0059, 0102). An AgentTask has a fixed one. A
-    chat turn (or compaction) of a conversation
+    with the current model (ADR 0059, 0102). A chat turn (or compaction) of a
+    conversation
     takes the conversation's own, else the default of its kind: the
     integration setting for an integration session, the chat setting for
-    any other. A selected agent's assembled threshold wins over both (ADR 0116)."""
+    any other. A selected agent's assembled threshold wins over both (ADR 0116).
+    A task session (spec 0118, ADR 0120) carries its own when the panel's
+    new-task dialog set one; without it an AgentTask keeps the fixed one."""
+    own = session_options(session).get("compaction_threshold")
+    if own is not None and (not session or session.get("source") in ("chat", "mcp", "panel")):
+        return float(own)
     if mode not in ("chat", "compact") or not session or session.get("source") != "chat":
         return TASK_COMPACTION_THRESHOLD
     if assembled is not None:
         return float(assembled["compaction_threshold"])
-    own = session_options(session).get("compaction_threshold")
-    if own is not None:
-        return float(own)
     key = "integration_compaction_threshold" if session.get("ext_source") else "compaction_threshold_chat"
     try:
         value = float(settings.get(key))
@@ -1090,9 +1092,14 @@ class Agent:
     def _session_choice(task: dict, session: dict | None, settings: dict) -> dict:
         """What a chat turn talks with, from the session: either a pinned model
         (no automatic switching; the agent retries it alone) or an order mode
-        for the regular automatic selection. `"order"` is None for tasks (they
-        always use the automatic selection)."""
+        for the regular automatic selection. `"order"` is None for tasks, which
+        follow the task order — unless the panel pinned a model on the task
+        session (spec 0118, ADR 0120)."""
         if (task.get("mode") or "task") not in ("chat", "compact") or not session:
+            # A task turn is automatic like before — unless the panel's
+            # new-task dialog pinned a model on its session (spec 0118, ADR 0120).
+            if session and session.get("model_id") and int(session["model_id"]) > 0:
+                return {"pinned": int(session["model_id"]), "order": None}
             return {"pinned": None, "order": None}
         if session["model_id"] and session["model_id"] > 0:
             return {"pinned": int(session["model_id"]), "order": None}
@@ -1278,7 +1285,7 @@ class Agent:
         # agent carries its assembled limit instead — the single-turn session
         # limits do not apply to it (ADR 0116).
         session_limit = (int(assembled["max_steps"]) if assembled is not None
-                         else session_options(session).get("max_steps") if session and session["source"] == "chat" else None)
+                         else session_options(session).get("max_steps") if session else None)
         # A session limit of 0 lifts the cap; otherwise None or 0 falls back to
         # the system default for the mode.
         limit_steps = int(session_limit) if isinstance(session_limit, int) and session_limit > 0 or session_limit == 0 else int(settings["max_steps_chat" if mode == "chat" else "max_steps_task"] or 0)

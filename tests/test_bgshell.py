@@ -4,6 +4,8 @@ per-session cap, the switches, and the prompt's {background_funs} section."""
 import asyncio
 import json
 import random
+import re
+import shutil
 import sys
 import time
 
@@ -267,7 +269,7 @@ def test_prompt_migration_adds_the_variable(db, tmp_path):
     assert text.index("Shell: bash") < text.index("<background_shells>")  # after {shell}
 
 
-# -- run_then: the start that carries on when the command ends (ADR 0117) ---
+# -- exec_run_then: a program file that carries on when it ends (ADR 0119) ---
 
 @pytest.fixture
 def deliveries(monkeypatch):
@@ -278,20 +280,37 @@ def deliveries(monkeypatch):
 
 
 @pytest.fixture
-def then_on():
-    """The platform's background family with the run_then tool:
-    (start, query, kill, then, prefix)."""
+def exec_on():
+    """The platform's background family with the exec tool:
+    (start, query, kill, exec, prefix)."""
     tools = bgshell.background_tools({}, run_then=True)
     if not tools:
         pytest.skip("no shell on this platform can run in the background")
     by_name = {t.name: t for t in tools}
     prefix = tools[0].name[:-len("_background")]
     return (by_name[f"{prefix}_background"], by_name[f"{prefix}_output"], by_name[f"{prefix}_kill"],
-            by_name[f"{prefix}_run_then"], prefix)
+            by_name["exec_run_then"], prefix)
+
+
+def _py(tmp_path, body, name="prog.py"):
+    p = tmp_path / name
+    p.write_text(body)
+    return str(p)
+
+
+def _sh(tmp_path, body, name="prog.sh"):
+    p = tmp_path / name
+    p.write_text(body)
+    return str(p)
+
+
+needs_python = pytest.mark.skipif(
+    shutil.which("python3") is None and shutil.which("python") is None,
+    reason="no python on this machine")
 
 
 async def _ended(bid: str, session: str = "s_test", timeout: float = 15) -> None:
-    """Wait for a shell to end without querying it: the delivery has gone out
+    """Wait for a program to end without querying it: the delivery has gone out
     by the time its status is no longer running."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -302,28 +321,33 @@ async def _ended(bid: str, session: str = "s_test", timeout: float = 15) -> None
     raise AssertionError(f"{bid} is still running")
 
 
-async def test_run_then_delivers_once_on_exit(then_on, tmp_path, deliveries):
-    start, query, kill, then, prefix = then_on
+async def test_exec_run_then_delivers_once_on_exit(exec_on, tmp_path, deliveries):
+    start, query, kill, ex, prefix = exec_on
     ctx = _ctx(tmp_path)
-    out = await then.handler({"command": _echo(prefix, "hello-bg"),
-                              "continue_with": "把结果写进报告"}, ctx)
+    prog = _py(tmp_path, 'print("hello-exec")')
+    out = await ex.handler({"program": prog, "continue_with": "把结果写进报告"}, ctx)
     bid = out.splitlines()[0]
-    assert bid.startswith("bg_") and "comes back to you as a message" in out
-    assert "把结果写进报告" in out  # the launch repeats what will come back
-    assert f"{prefix}_output" not in out  # a run_then shell is not polled
+    assert re.fullmatch(r"exec_python_\d+", bid)
+    assert "comes back to you as a message" in out and "把结果写进报告" in out
+    assert f"{prefix}_output" not in out and f"{prefix}_kill" not in out
+    assert re.search(r"kill \d+", out)  # the launch carries the stop-it-sooner guidance
     await _ended(bid)  # it ended on its own; nobody polled it
     assert len(deliveries) == 1
     sid, text, kw = deliveries[0]
     assert sid == "s_test" and kw.get("caller") == bgshell.DELIVERY_CALLER
-    assert bid in text and "要接着做的事：把结果写进报告" in text
-    assert "结果码：exited 0" in text and "hello-bg" in text
-    assert "echo" not in text and "Write-Output" not in text  # the command itself is not echoed back
-    await kill.handler({"id": bid}, ctx)  # already ended: no second delivery
-    assert len(deliveries) == 1
+    assert text.startswith(f"[程序运行完成 {bid}]")
+    assert "要接着做的事：把结果写进报告" in text
+    assert "完成时间：" in text and "结果码：exited 0" in text
+    assert "hello-exec" in text
+    assert "print(" not in text  # the program source is not echoed back
+    with pytest.raises(ToolError):  # the tools refuse exec ids even after the end
+        await kill.handler({"id": bid}, ctx)
+    assert len(deliveries) == 1  # one delivery, once
 
 
-async def test_a_plain_background_shell_never_delivers(then_on, tmp_path, deliveries):
-    start, query, kill, then, prefix = then_on
+@needs_python
+async def test_a_plain_background_shell_never_delivers(exec_on, tmp_path, deliveries):
+    start, query, kill, ex, prefix = exec_on
     ctx = _ctx(tmp_path)
     out = await start.handler({"command": _echo(prefix, "plain")}, ctx)
     bid = out.splitlines()[0]
@@ -332,45 +356,68 @@ async def test_a_plain_background_shell_never_delivers(then_on, tmp_path, delive
     assert deliveries == []
 
 
-async def test_a_run_then_shell_is_never_polled(then_on, tmp_path, deliveries):
-    """The query tool refuses a shell started with the run_then tool: its end
-    delivers, it is not polled (ADR 0117, revised 2026-12-12)."""
-    start, query, kill, then, prefix = then_on
+@pytest.mark.skipif(bgshell.IS_WINDOWS, reason=".sh programs are POSIX-only")
+async def test_an_exec_program_is_never_polled_nor_stopped_by_the_tools(exec_on, tmp_path, deliveries):
+    """The query and kill tools refuse an exec id: the end delivers, and the
+    model stops it sooner through the shell (ADR 0119). A person's kill on the
+    panel still delivers."""
+    start, query, kill, ex, prefix = exec_on
     ctx = _ctx(tmp_path)
-    out = await then.handler({"command": _linger(prefix), "continue_with": "接着干"}, ctx)
+    prog = _sh(tmp_path, "echo started-now; sleep 30")
+    out = await ex.handler({"program": prog, "continue_with": "接着干"}, ctx)
     bid = out.splitlines()[0]
-    with pytest.raises(ToolError, match="is never polled"):
+    assert re.fullmatch(r"exec_bash_\d+", bid)
+    with pytest.raises(ToolError, match="never polled"):
         await query.handler({"id": bid}, ctx)
-    assert deliveries == []  # the refused query took nothing and delivered nothing
-
-
-async def test_kill_delivers_the_end(then_on, tmp_path, deliveries):
-    start, query, kill, then, prefix = then_on
-    ctx = _ctx(tmp_path)
-    out = await then.handler({"command": _linger(prefix), "continue_with": "收尾"}, ctx)
-    bid = out.splitlines()[0]
-    await kill.handler({"id": bid}, ctx)
+    with pytest.raises(ToolError, match=r"kill \d+"):
+        await kill.handler({"id": bid}, ctx)
+    assert deliveries == []  # the refused calls took nothing and delivered nothing
+    await bgshell.kill("s_test", bid)  # a person stops it; the model still learns of the end
     assert len(deliveries) == 1
-    sid, text, _ = deliveries[0]
-    assert bid in text and "结果码：killed" in text and "要接着做的事：收尾" in text
+    text = deliveries[0][1]
+    assert "started-now" in text and "结果码：killed" in text and "要接着做的事：接着干" in text
 
 
-async def test_a_person_kill_delivers_too(then_on, tmp_path, deliveries):
-    start, query, kill, then, prefix = then_on
+async def test_extension_and_platform_errors(exec_on, tmp_path):
+    """The program type comes from the extension: unknown ones are refused
+    before anything is spawned, and so are types the platform lacks."""
+    start, query, kill, ex, prefix = exec_on
     ctx = _ctx(tmp_path)
-    out = await then.handler({"command": f"{_echo(prefix, 'from-above')}; {_linger(prefix)}",
-                              "continue_with": "换个办法"}, ctx)
+    txt = tmp_path / "prog.txt"
+    txt.write_text("x")
+    with pytest.raises(ToolError, match="Unknown program type .txt"):
+        await ex.handler({"program": str(txt), "continue_with": "x"}, ctx)
+    noext = tmp_path / "prog"
+    noext.write_text("x")
+    with pytest.raises(ToolError, match="no extension"):
+        await ex.handler({"program": str(noext), "continue_with": "x"}, ctx)
+    if not bgshell.IS_WINDOWS:
+        with pytest.raises(ToolError, match="PowerShell"):
+            await ex.handler({"program": _py(tmp_path, "x", name="prog.ps1"), "continue_with": "x"}, ctx)
+    else:
+        with pytest.raises(ToolError, match="bash"):
+            await ex.handler({"program": _py(tmp_path, "x", name="prog.sh"), "continue_with": "x"}, ctx)
+    assert not bgshell._registry.get("s_test")  # nothing was started
+
+
+@needs_python
+async def test_kill_delivers_the_end(exec_on, tmp_path, deliveries):
+    start, query, kill, ex, prefix = exec_on
+    ctx = _ctx(tmp_path)
+    prog = _py(tmp_path, 'print("from-above"); import time; time.sleep(30)')
+    out = await ex.handler({"program": prog, "continue_with": "换个办法"}, ctx)
     bid = out.splitlines()[0]
     await bgshell.kill("s_test", bid)
     assert len(deliveries) == 1
     text = deliveries[0][1]
-    assert "from-above" in text and "结果码：killed" in text
+    assert bid in text and "结果码：killed" in text and "要接着做的事：换个办法" in text
 
 
-async def test_notify_on_the_start_tool_is_rejected(then_on, tmp_path, deliveries):
+@needs_python
+async def test_notify_on_the_start_tool_is_rejected(exec_on, tmp_path, deliveries):
     """The old parameter is not silently ignored: a model that still says
     `notify` is told where the delivery went (ADR 0117)."""
-    start, query, kill, then, prefix = then_on
+    start, query, kill, ex, prefix = exec_on
     assert "notify" not in start.parameters["properties"]  # the schema hides it
     ctx = _ctx(tmp_path)
     with pytest.raises(ToolError, match="does not take `notify`"):
@@ -378,38 +425,42 @@ async def test_notify_on_the_start_tool_is_rejected(then_on, tmp_path, deliverie
     assert deliveries == [] and not bgshell._registry.get("s_test")
 
 
-async def test_continue_with_is_required_and_bounded(then_on, tmp_path, deliveries):
-    start, query, kill, then, prefix = then_on
+@needs_python
+async def test_continue_with_is_required_and_bounded(exec_on, tmp_path, deliveries):
+    start, query, kill, ex, prefix = exec_on
     ctx = _ctx(tmp_path)
-    assert then.parameters["required"] == ["command", "continue_with"]
+    assert ex.parameters["required"] == ["program", "continue_with"]
+    prog = _py(tmp_path, "print(1)")
     with pytest.raises(ToolError, match="`continue_with` is required"):
-        await then.handler({"command": _echo(prefix, "x")}, ctx)
+        await ex.handler({"program": prog}, ctx)
     with pytest.raises(ToolError, match="`continue_with` is required"):
-        await then.handler({"command": _echo(prefix, "x"), "continue_with": "   "}, ctx)
+        await ex.handler({"program": prog, "continue_with": "   "}, ctx)
     with pytest.raises(ToolError, match="at most 1000"):
-        await then.handler({"command": _echo(prefix, "x"), "continue_with": "长" * 1001}, ctx)
+        await ex.handler({"program": prog, "continue_with": "长" * 1001}, ctx)
+    with pytest.raises(ToolError, match="`program`"):
+        await ex.handler({"continue_with": "x"}, ctx)
     assert deliveries == [] and not bgshell._registry.get("s_test")  # nothing was started
-    out = await then.handler({"command": _echo(prefix, "x"), "continue_with": "长" * 1000}, ctx)
-    assert out.startswith("bg_")
+    out = await ex.handler({"program": prog, "continue_with": "长" * 1000}, ctx)
+    assert out.startswith("exec_")
 
 
-async def test_kill_session_leaves_no_delivery(then_on, tmp_path, deliveries):
-    start, query, kill, then, prefix = then_on
+@pytest.mark.skipif(bgshell.IS_WINDOWS, reason=".sh programs are POSIX-only")
+async def test_kill_session_leaves_no_delivery(exec_on, tmp_path, deliveries):
+    start, query, kill, ex, prefix = exec_on
     ctx = _ctx(tmp_path)
-    await then.handler({"command": _linger(prefix), "continue_with": "接着干"}, ctx)
+    await ex.handler({"program": _sh(tmp_path, "sleep 30"), "continue_with": "接着干"}, ctx)
     await bgshell.kill_session("s_test")  # the session is gone; nobody is left to wake
     assert deliveries == []
 
 
-def test_prompt_section_carries_the_run_then_bullet():
+def test_prompt_section_carries_the_exec_bullet():
     names = ["read", "bash_background", "bash_output", "bash_kill"]
     text = bgshell.prompt_section(names)
-    assert "run_then" not in text and "two ways" not in text  # poll path alone
-    full = bgshell.prompt_section(names + ["bash_run_then"])
-    assert "bash_run_then" in full and "`continue_with`" in full
-    assert "come back into this conversation as a message" in full
-    assert "two ways" in full and "Poll it" in full and "Run it to completion" in full
-    assert "not queryable with bash_output" in full and "bash_kill still stops it" in full
+    assert "exec_run_then" not in text and "two ways" not in text  # poll path alone
+    full = bgshell.prompt_section(names + ["exec_run_then"])
+    assert "exec_run_then" in full and "`continue_with`" in full
+    assert "two ways" in full and "Poll it" in full and "Run a program to completion" in full
+    assert "kill" in full  # the exec path stops it through the shell, not the kill tool
 
 
 def _agent_tools(agent, session, settings, tmp_path):
@@ -417,8 +468,8 @@ def _agent_tools(agent, session, settings, tmp_path):
     return agent.toolset(session, settings, ctx)[0]
 
 
-async def test_the_switches_gate_run_then(db, tmp_path):
-    """A chat turn has the run_then tool when its scheduled-task switch is on;
+async def test_the_switches_gate_exec(db, tmp_path):
+    """A chat turn has the exec tool when its scheduled-task switch is on;
     a task turn always does, behind the task setting that already gates the
     trio (ADR 0117)."""
     agent = _agent(db)
@@ -426,25 +477,6 @@ async def test_the_switches_gate_run_then(db, tmp_path):
     chat = {"source": "chat", "options": json.dumps({})}
     quiet = {"source": "chat", "options": json.dumps({"schedules": False})}
     task = {"source": "mcp", "options": json.dumps({})}
-    prefix = next(n for n in _agent_tools(agent, chat, settings, tmp_path) if n.endswith("_background"))
-    prefix = prefix[:-len("_background")]
-
-    async def start_with(row):
-        ctx = ToolContext(cwd=str(tmp_path), settings=settings, task={"session_id": "s_x"})
-        handlers, _ = agent.toolset(row, settings, ctx)
-        return handlers, await handlers[f"{prefix}_run_then"](
-            {"command": _echo(prefix, "x"), "continue_with": "接着干"})
-
-    handlers, out = await start_with(chat)  # schedules on: the tool is there
-    assert f"{prefix}_run_then" in handlers
-    assert out[0].startswith("bg_") and "comes back to you as a message" in out[0]
-
-    quiet_handlers = _agent_tools(agent, quiet, settings, tmp_path)  # the switch is off
-    assert f"{prefix}_run_then" not in quiet_handlers
-    ctx = ToolContext(cwd=str(tmp_path), settings=settings, task={"session_id": "s_x"})
-    err = (await quiet_handlers[f"{prefix}_background"](
-        {"command": _echo(prefix, "x"), "notify": True}))[0]
-    assert not err.startswith("bg_") and "does not take `notify`" in err
-
-    handlers, out = await start_with(task)  # a task turn: always available
-    assert f"{prefix}_run_then" in handlers and out[0].startswith("bg_")
+    assert "exec_run_then" in _agent_tools(agent, chat, settings, tmp_path)
+    assert "exec_run_then" not in _agent_tools(agent, quiet, settings, tmp_path)
+    assert "exec_run_then" in _agent_tools(agent, task, settings, tmp_path)

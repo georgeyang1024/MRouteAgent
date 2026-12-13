@@ -138,9 +138,21 @@ function startNew() {
   try {
     cwd = localStorage.getItem('taskCwd') || ''
   } catch {}
-  form.value = { instruction: '', cwd, minutes: '', agent: '' }
+  // 跟随默认勾上：模型自动、步数/压缩阈值/时限跟系统任务设置（spec 0118，ADR 0120）。
+  form.value = { instruction: '', cwd, minutes: '', agent: '', model_id: '', steps: '', pct: 85, follow: true }
   formConfig.value = null
   loadFormAgents(cwd)
+  loadFormModels()
+}
+
+// 弹窗的模型下拉：自动（默认）+ 已启用的模型（spec 0118）。
+const formModels = ref([])
+async function loadFormModels() {
+  try {
+    formModels.value = (await api.get('/models')).filter((m) => m.enabled)
+  } catch {
+    formModels.value = []
+  }
 }
 async function create() {
   const f = form.value
@@ -298,11 +310,38 @@ async function copyPreview() {
         </select>
       </label>
       <template v-if="!form.agent || form.agent === 'main'">
-        <label class="field" style="max-width: 260px">
-          <span>{{ t('tasks.timeout') }}</span>
-          <input v-model="form.minutes" type="number" min="0.1" step="any" :placeholder="String(Math.round(data.default_timeout_s / 60))" />
+        <label class="field" style="max-width: 520px">
+          <span>{{ t('tasks.followDefault') }}</span>
+          <input type="checkbox" v-model="form.follow" style="width: auto" />
         </label>
-        <p class="hint" style="margin: -8px 0 12px">{{ t('tasks.timeoutHint', { n: Math.round(data.default_timeout_s / 60) }) }}</p>
+        <div class="row" style="gap: 12px; align-items: flex-start">
+          <label class="field" style="flex: 1; max-width: 280px">
+            <span>{{ t('tasks.model') }}</span>
+            <select v-model="form.model_id" :disabled="form.follow">
+              <option value="">{{ t('tasks.modelAuto') }}</option>
+              <option v-for="m in formModels" :key="m.id" :value="m.id">{{ m.label || m.model }}</option>
+            </select>
+          </label>
+          <label class="field" style="flex: 1; max-width: 170px">
+            <span>{{ t('tasks.steps') }}</span>
+            <input v-model="form.steps" type="number" min="0" step="1" :disabled="form.follow" />
+          </label>
+          <label class="field" style="flex: 1; max-width: 170px">
+            <span>{{ t('tasks.timeout') }}</span>
+            <input v-model="form.minutes" type="number" min="0.1" step="any" :disabled="form.follow"
+                   :placeholder="String(Math.round(data.default_timeout_s / 60))" />
+          </label>
+        </div>
+        <p class="hint" style="margin: -8px 0 12px">{{ t('tasks.stepsHint') }} {{ t('tasks.timeoutHint', { n: Math.round(data.default_timeout_s / 60) }) }}</p>
+        <label class="field" style="max-width: 520px">
+          <span>{{ t('tasks.compaction') }}</span>
+          <div class="row" style="flex-wrap: nowrap">
+            <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0" v-model.number="form.pct"
+                   :disabled="form.follow" />
+            <output class="limits-pct">{{ form.pct }}%</output>
+          </div>
+        </label>
+        <p class="hint" style="margin: -8px 0 12px">{{ t('tasks.compactionHint') }}</p>
       </template>
       <template v-else>
         <p class="hint" style="margin: -4px 0 8px">{{ t('tasks.agentPickHint') }}</p>

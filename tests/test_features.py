@@ -56,6 +56,20 @@ async def test_task_must_conclude_at_the_step_limit(db, tmp_path):
     await tm.stop()
 
 
+async def test_a_panel_task_can_carry_its_own_step_limit(db, tmp_path):
+    """The panel's new-task dialog can set a task's own step limit (spec 0118,
+    ADR 0120); a task without one follows max_steps_task."""
+    add_model(db, "m")
+    db.set_setting("max_steps_task", 50)
+    fake = FakeLLM({"m": [tool_round(1), sse("conclusion from what I have")]})
+    tm = manager(db, fake)
+    await tm.start()
+    task = await tm.wait(tm.submit("dig", str(tmp_path), source="panel", max_steps=1), 5)
+    assert task["status"] == "over_limit" and task["error"] == "Reached the limit of 1 steps."
+    assert task["rounds"] == 2  # the step, then the wrap-up conclusion
+    await tm.stop()
+
+
 async def test_model_that_ignores_the_limit_still_cannot_act(db, tmp_path):
     """A wrap-up that still calls tools gets them answered as not run and is
     asked once more; calling tools again leaves the turn without a conclusion."""

@@ -59,17 +59,53 @@ test('taskAgentView: missing or invalid agent shows red ⚠ name', () => {
   assert.equal(invalid.cls, 'error-text')
 })
 
+test('taskCreateBody: follow (default) sends none of the four one-off fields (spec 0118)', () => {
+  // 跟随默认勾上：模型、步数、压缩阈值、时限全跟系统任务设置，一个字段都不发
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', model_id: 3, steps: '5', pct: 60 }),
+    { instruction: 'go', cwd: '/repo' },
+  )
+})
+
 test('taskCreateBody: with agent, timeout_s is not sent; without it, minutes become seconds', () => {
   assert.deepEqual(
     taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', agent: 'reviewer' }),
     { instruction: 'go', cwd: '/repo', agent: 'reviewer' },
   )
   assert.deepEqual(
-    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', agent: '' }),
-    { instruction: 'go', cwd: '/repo', timeout_s: 600 },
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '10', agent: '', follow: false }),
+    { instruction: 'go', cwd: '/repo', compaction_threshold: 0.85, timeout_s: 600 },
   )
   assert.deepEqual(
-    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '', agent: MAIN_AGENT }),
-    { instruction: 'go', cwd: '/repo' },
+    taskCreateBody({ instruction: 'go', cwd: '/repo', minutes: '', agent: MAIN_AGENT, follow: false }),
+    { instruction: 'go', cwd: '/repo', compaction_threshold: 0.85 },
+  )
+})
+
+test('taskCreateBody: unfollowed, the filled fields go out and pct becomes a fraction', () => {
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', follow: false, minutes: '10', model_id: 3, steps: '5', pct: 60 }),
+    { instruction: 'go', cwd: '/repo', model_id: 3, max_steps: 5, compaction_threshold: 0.6, timeout_s: 600 },
+  )
+  // 自动模型（留空）与留空的步数/时限不发；压缩阈值滑块总有值，照发
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', follow: false }),
+    { instruction: 'go', cwd: '/repo', compaction_threshold: 0.85 },
+  )
+  // 0 允许（解除上限）；负数被拒之门外
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', follow: false, steps: '0' }),
+    { instruction: 'go', cwd: '/repo', max_steps: 0, compaction_threshold: 0.85 },
+  )
+})
+
+test('taskCreateBody: a selected agent owns the four fields, none of them is sent', () => {
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', follow: false, minutes: '10', model_id: 3, steps: '5', pct: 60, agent: 'reviewer' }),
+    { instruction: 'go', cwd: '/repo', agent: 'reviewer' },
+  )
+  assert.deepEqual(
+    taskCreateBody({ instruction: 'go', cwd: '/repo', follow: false, model_id: 3, agent: MAIN_AGENT }),
+    { instruction: 'go', cwd: '/repo', model_id: 3, compaction_threshold: 0.85 },
   )
 })
