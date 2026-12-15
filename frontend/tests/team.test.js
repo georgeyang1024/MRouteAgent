@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
-import { isTeamChoice, isTeamSession, mergeSessions, mergeTeamMessages, teamAfter,
+import { isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
   teamCreateBody, teamOptions, teamRows, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
@@ -57,6 +57,17 @@ test('teamAfter and mergeTeamMessages keep one copy of each increment, in id ord
   )
   // 后到的同一条会覆盖旧值（例如群里补写了内容）
   assert.equal(mergeTeamMessages(first, [{ id: 3, kind: 'reply', text: 'new' }])[1].text, 'new')
+})
+
+test('the team module exposes the mention list: general plus the cached members', () => {
+  const list = mentionList([
+    { agent: '', name: '', status: 'ok' },
+    { agent: 'a1', name: 'a1', icon: '🔧', status: 'ok' },
+  ], { general: '通用 agent' })
+  assert.deepEqual(list.map((x) => x.name), ['main', 'a1'])
+  assert.equal(list[0].label, '通用 agent')
+  assert.equal(list[1].icon, '🔧')
+  assert.equal(list[1].disabled, false)
 })
 
 test('teamRows names general and member replies, and leaves user messages unnamed', () => {

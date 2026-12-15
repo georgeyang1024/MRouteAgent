@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS team_messages (
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at);
+-- 接力队列（ADR 0121，票 04）：一条带有效点名的群消息一个 job，按 mentions 顺序
+-- 逐个派给成员。position 是下一个要派的下标；receipts 按 position 记已派发轮次，
+-- 监听用 task_id 反查它属于哪个 job（存库，可重启）。job 做完即删行。
+CREATE TABLE IF NOT EXISTS team_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL,  -- 群时间线 user 行的 id
+  mentions TEXT NOT NULL DEFAULT '[]',  -- JSON 列表，成员 agent 名（'' = 通用成员）
+  position INTEGER NOT NULL DEFAULT 0,
+  receipts TEXT NOT NULL DEFAULT '[]',  -- JSON 列表，与 mentions 同长的回执（未派为 ''）
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_jobs_group ON team_jobs(group_id, id);
 CREATE TABLE IF NOT EXISTS providers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -136,6 +149,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   ext_conversation TEXT NOT NULL DEFAULT '',
   -- agent 团队（ADR 0121）：成员会话存群容器的 id；群容器自身为 ''。
   team_id TEXT NOT NULL DEFAULT '',
+  team_seen INTEGER NOT NULL DEFAULT 0,
   options TEXT NOT NULL DEFAULT '{}',
   messages TEXT NOT NULL DEFAULT '[]',
   created_at REAL NOT NULL,
@@ -541,6 +555,9 @@ class Database:
         # agent 团队（ADR 0121）：成员会话指向群容器的 id。
         if session_cols and "team_id" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN team_id TEXT NOT NULL DEFAULT ''")
+        # 成员会话的群时间线已见游标（票 04）：只注入 id 大于它的 user/reply 行。
+        if session_cols and "team_seen" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN team_seen INTEGER NOT NULL DEFAULT 0")
         # The outside conversation an integration session belongs to (ADR 0057); '' for every other session.
         if session_cols and "ext_source" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN ext_source TEXT NOT NULL DEFAULT ''")
@@ -614,6 +631,18 @@ class Database:
               created_at REAL NOT NULL
             )""")
             self._conn.execute("CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at)")
+        tjob_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_jobs)")]
+        if "id" not in tjob_cols:
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS team_jobs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+              message_id INTEGER NOT NULL,
+              mentions TEXT NOT NULL DEFAULT '[]',
+              position INTEGER NOT NULL DEFAULT 0,
+              receipts TEXT NOT NULL DEFAULT '[]',
+              created_at REAL NOT NULL
+            )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS team_jobs_group ON team_jobs(group_id, id)")
         # A delivered turn's wall-clock time, which the "delivery" order ranks
         # by (ADR 0052); rows written before it carry 0 and stay out.
         delivery_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(model_delivery)")]
@@ -1022,13 +1051,102 @@ class Database:
     def team_members(self, group_id: str, deleted: bool | None = None) -> list[dict]:
         """群里的成员会话（建群顺序即通用 agent 在前）；deleted=None 全部（级联删除用），
         False 只看在世的。"""
-        sql = "SELECT id, agent, deleted_at FROM sessions WHERE team_id = ?"
+        sql = "SELECT id, agent, deleted_at, team_id, team_seen FROM sessions WHERE team_id = ?"
         if deleted is False:
             sql += " AND deleted_at IS NULL"
         return self.all(sql + " ORDER BY created_at, id", (group_id,))
 
     def purge_team_messages(self, group_id: str) -> None:
         self.execute("DELETE FROM team_messages WHERE group_id = ?", (group_id,))
+
+    def add_team_job(self, group_id: str, message_id: int, mentions: list[str]) -> int:
+        """一条带有效点名的群消息建一个接力 job；position 从 0 开始，回执同步占位。"""
+        receipts = [""] * len(mentions)
+        row = self.one(
+            "INSERT INTO team_jobs (group_id, message_id, mentions, receipts, created_at) "
+            "VALUES (?, ?, ?, ?, ?) RETURNING id",
+            (group_id, message_id, json.dumps(mentions, ensure_ascii=False), json.dumps(receipts), time.time()))
+        return int(row["id"])
+
+    def team_jobs_for_group(self, group_id: str) -> list[dict]:
+        """群上所有未完成 job（按创建顺序）；JSON 列解开成列表，调用方只读不改。"""
+        rows = self.all("SELECT * FROM team_jobs WHERE group_id = ? ORDER BY id", (group_id,))
+        for row in rows:
+            row["mentions"] = json.loads(row["mentions"] or "[]")
+            row["receipts"] = json.loads(row["receipts"] or "[]")
+        return rows
+
+    def set_team_job_receipt(self, job_id: int, position: int, receipt: str) -> None:
+        """派发成功时立刻记下该位置的回执（终态监听靠它反查 job；票 04）。"""
+        with self._lock:
+            row = self.one("SELECT receipts FROM team_jobs WHERE id = ?", (job_id,))
+            if row is None:
+                return
+            receipts = json.loads(row["receipts"] or "[]")
+            if 0 <= position < len(receipts):
+                receipts[position] = receipt
+                self._conn.execute("UPDATE team_jobs SET receipts = ? WHERE id = ?",
+                                   (json.dumps(receipts), job_id))
+
+    def team_job_for_receipt(self, group_id: str, receipt: str) -> dict | None:
+        """按成员轮的回执反查它属于哪个 job；不靠内存字典，重启后表也在。
+        回执在派发时（而非终态时）就写进了 receipts，所以这里查得到。"""
+        for job in self.team_jobs_for_group(group_id):
+            if receipt in job["receipts"]:
+                return job
+        return None
+
+    def advance_team_job(self, job_id: int, receipt: str) -> dict | None:
+        """成员轮终态时把 job 的 position 前移（回执已在派发时写入）；下一成员由
+        调用方派发。race（同一回执的两个终态事件）由 position 条件挡住：回执的
+        下标不等于当前 position 说明已推进过，返回 None。"""
+        with self._lock:
+            row = self.one("SELECT * FROM team_jobs WHERE id = ?", (job_id,))
+            if row is None:
+                return None
+            mentions = json.loads(row["mentions"] or "[]")
+            receipts = json.loads(row["receipts"] or "[]")
+            position = int(row["position"])
+            if position >= len(mentions) or position >= len(receipts) or receipts[position] != receipt:
+                return None
+            if position + 1 >= len(mentions):
+                self._conn.execute("DELETE FROM team_jobs WHERE id = ?", (job_id,))
+                next_position = None
+            else:
+                self._conn.execute(
+                    "UPDATE team_jobs SET position = ? WHERE id = ?", (position + 1, job_id))
+                next_position = position + 1
+            return {"id": job_id, "group_id": row["group_id"], "message_id": row["message_id"],
+                    "mentions": mentions, "next_position": next_position,
+                    "next_agent": mentions[next_position] if next_position is not None else None}
+
+    def team_context(self, group_id: str, after: int) -> tuple[str, int]:
+        """成员轮注入用的群增量（只要 user/reply，不含 notice/工具输出）。
+        返回 (文本, 已见最大 id)；预算从最旧的行开始丢，并注明省略。"""
+        from .api import TEAM_CONTEXT_LIMIT  # 常量只有这一处定义（避免循环导入在函数内取）
+        rows = self.all(
+            "SELECT id, kind, speaker, text FROM team_messages "
+            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') ORDER BY id",
+            (group_id, max(0, int(after))))
+        if not rows:
+            return "", int(after)
+        rendered = [(r["id"], self._team_context_line(r)) for r in rows]
+        omitted = 0
+        total = sum(len(line) for _, line in rendered)
+        while len(rendered) > 1 and total > TEAM_CONTEXT_LIMIT:
+            _, line = rendered.pop(0)
+            total -= len(line)
+            omitted += 1
+        text = "".join(line for _, line in rendered)
+        if omitted:
+            text = f"（更早的群聊消息已省略 {omitted} 条）\n" + text
+        return text, max(r["id"] for r in rows)
+
+    @staticmethod
+    def _team_context_line(row: dict) -> str:
+        speaker = row["speaker"] or "通用 agent"
+        label = "用户" if row["kind"] == "user" else f"成员 {speaker}"
+        return f"[{label}] {row['text']}\n"
 
     # -- system prompt versions and snapshots (ADR 0110) --------------------
     # The prompt a session's turns use is a stored version of the composed

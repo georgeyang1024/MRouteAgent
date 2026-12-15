@@ -52,6 +52,43 @@ export function applyAgent(draft) {
   return { text: body, caret: body.length }
 }
 
+// 群聊 @ 点名（票 04）：确认补全时把正在输入的 @… 换成完整的 `@名字 `，名字
+// 留在消息里让服务端按名路由，光标落在插入后的末尾。保留 @ 前的空白和其它文字；
+// 没有正在输入的 @ 时原文返回（和 applyAgent 一样不动草稿）。单聊仍用 applyAgent。
+export function applyMention(draft, name) {
+  const text = draft || ''
+  const m = /(?:^|\s)@[^\s@]*$/.exec(text)
+  if (!m) return text
+  const at = m.index + (/^\s/.test(m[0]) ? 1 : 0) // 引入 @ 的空白不属于名字，保留它
+  return `${text.slice(0, at)}@${name || ''} `
+}
+
+// 群聊的补全列表（票 04）：数据来自 GET /sessions/{id}/team-members。通用成员
+// （agent=''）只出一次，点名名用 main——服务端把 @main 解析到通用成员；显示名由
+// labels.general 传入。坏成员（status 非 ok）按 agentOptions 的约定记为 error，
+// 置灰不可选并在名字末尾标 ⚠，原因写在描述里。
+export function mentionList(members, labels = {}) {
+  const general = {
+    name: MAIN_AGENT_NAME, label: labels.general || '通用 agent',
+    icon: '🤖', description: labels.generalHint || '',
+    source: 'main', status: 'ok', error: '', disabled: false,
+  }
+  const rest = (members || []).filter((m) => m && m.agent).map((m) => {
+    const who = m.name || m.agent
+    const broken = m.status !== 'ok'
+    const reason = broken
+      ? (labels.broken || '{name} 不可用：{error}').replace('{name}', who)
+        .replace('{error}', m.error || labels.invalid || '')
+      : (m.description || '')
+    return {
+      name: m.agent, label: broken ? `${who} ⚠` : who,
+      icon: m.icon || '🤖', description: reason, source: m.source || '',
+      status: broken ? 'error' : 'ok', error: broken ? reason : '', disabled: broken,
+    }
+  })
+  return [general, ...rest]
+}
+
 // The name a chip shows: the agent's own, cut with an ellipsis when it is too
 // long for the input row (the CSS truncates too; this keeps the plain-text
 // fallbacks — titles, the session list — short).

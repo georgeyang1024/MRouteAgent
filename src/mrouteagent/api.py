@@ -8,6 +8,7 @@ import json
 import math
 import os
 import platform
+import re
 import time
 from typing import Any, Iterable
 from pathlib import Path
@@ -51,17 +52,68 @@ OLD_MASK = "…"
 SECRET_SETTINGS = ("tavily_api_key", "firecrawl_api_key")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 # agent 团队（ADR 0121）：群容器会话的 source 与群里通用成员（agent=''）的展示名。
+# @main 与通用成员等价；保留名 main 与前端 agentComplete.js 的 MAIN_AGENT_NAME 一致。
+MAIN_AGENT_NAME = "main"
+# 成员会话不设 ext_source（那会把装配切到接入位置）：隐藏靠 team_id 过滤。
 TEAM_SOURCE = "team"
 TEAM_TITLE = "👥 agent团队"
-MEMBER_EXT_SOURCE = "member"
 
 # 群时间线里没有错误文本时的兜底文案（失败、已取消、超限无结论）。
 _TEAM_NOTICE_TEXT = {"failed": "The turn failed.", "cancelled": "The turn was cancelled.",
                      "over_limit": "The turn reached its limit without a conclusion.",
                      "succeeded": "The turn ended without a reply."}
 
+# 成员轮注入的群增量预算（字符数，票 04）：超出从最旧一行开始丢，并注明省略。
+TEAM_CONTEXT_LIMIT = 16000
+# 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
+TEAM_CONTEXT_META_KEY = "team_context"
+_MENTION_RE = re.compile(r"(?:^|\s)@([^\s@]+)")
 
-def team_timeline_listener(db):
+
+def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
+    """服务端点名解析（票 04）：只认开头或空白后的 @；名字精确匹配成员 agent 名，
+    @main 映射到通用成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
+    known = {m["agent"]: m["agent"] for m in members}
+    mentions: list[str] = []
+    for name in _MENTION_RE.findall(text or ""):
+        # 正则按捕获组返回名字，@ 前面那个空白不计入；同名的多种写法不会漏掉。
+        target = "" if name == MAIN_AGENT_NAME else known.get(name)
+        if target is None or target in mentions:
+            continue
+        mentions.append(target)
+    return mentions
+
+
+def team_turn_meta(db, member: dict, message_id: int | None = None) -> dict:
+    """派发前取该成员上次见过之后的群 user/reply 增量；派发成功由调用方把游标
+    推到返回的最大 id。文本走任务 meta，不进系统提示词。meta 也携带本次群消息
+    的 id：Agent.run 可把它作为已见下界，保证同一消息上的接力每位都能看到前一位。"""
+    context, seen = db.team_context(member["team_id"], member["team_seen"] or 0)
+    meta = {}
+    if context:
+        meta[TEAM_CONTEXT_META_KEY] = context
+    if seen:
+        meta["team_seen"] = seen
+    if message_id:
+        meta["team_message_id"] = message_id
+    return meta
+
+
+def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, caller: str,
+                  attachments: list[str] | None = None, meta: dict | None = None) -> str:
+    """把一条群消息投给某个成员会话，带上它的群增量；成功后推进已见游标。
+    tasks 是 TaskManager（监听器与请求处理器都拿得到它）。"""
+    db = tasks.db
+    task_id = tasks.send(
+        member["id"], group_message, caller=caller, attachments=attachments, meta=meta)
+    if meta and meta.get("team_seen"):
+        current = (db.get_session(member["id"]) or {}).get("team_seen") or 0
+        if meta["team_seen"] > current:
+            db.update_session(member["id"], team_seen=meta["team_seen"])
+    return task_id
+
+
+def team_timeline_listener(db, state=None):
     """群时间线回流（ADR 0121，票 03）：挂在 tasks.listeners 上（先例：接入的
     on_trace），成员会话的聊天轮到终态时把结果写回它所属的群。
 
@@ -78,6 +130,7 @@ def team_timeline_listener(db):
         if (not session or session["deleted_at"] or session["source"] != "chat"
                 or not session["team_id"]):
             return
+        group_id = session["team_id"]
         result = (task.get("result") or "").strip()
         error = (task.get("error") or "").strip()
         # 成功、超限有结论（部分结论）是回复；失败、已取消、超限无结论是错误气泡。
@@ -85,7 +138,29 @@ def team_timeline_listener(db):
             kind, text = "reply", result
         else:
             kind, text = "notice", error or _TEAM_NOTICE_TEXT.get(task["status"], task["status"])
-        db.add_team_message(session["team_id"], kind, session["agent"] or "", receipt, text)
+        db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
+        # 接力（票 04）：该轮若是某个未完成 job 的当前位置，推进到下一个成员。
+        # 写时间线在前，所以下一位的群增量一定含这条回复/错误行；失败也照推。
+        job = db.team_job_for_receipt(group_id, receipt)
+        if job is None or state is None:
+            return
+        advanced = db.advance_team_job(job["id"], receipt)
+        if advanced is None or advanced["next_position"] is None:
+            return
+        following = next((m for m in db.team_members(group_id, deleted=False)
+                          if m["agent"] == advanced["next_agent"]), None)
+        if following is None:
+            return  # 成员已删（v1 不可删）：停止这条队列，不悄悄换人
+        message = db.one("SELECT text FROM team_messages WHERE id = ?", (advanced["message_id"],))
+        if message is None:
+            return
+        meta = team_turn_meta(db, following, advanced["message_id"])
+        try:
+            next_receipt = team_dispatch(state, group_id, message["text"], following,
+                                         caller="panel", meta=meta)
+            db.set_team_job_receipt(advanced["id"], advanced["next_position"], next_receipt)
+        except LookupError:
+            log.exception("could not dispatch the next team member of job %s", advanced["id"])
 
     return on_trace
 
@@ -634,7 +709,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # Deleted sessions live in the recycle bin (GET /trash), not in any list here;
         # integration sessions only on the integration page (ADR 0057), the
         # assistant's session only on the assistant tab (ADR 0073).
-        where, params = ["s.deleted_at IS NULL", "s.ext_source = ''", "s.caller != 'assistant'"], []
+        where, params = ["s.deleted_at IS NULL", "s.ext_source = ''", "s.caller != 'assistant'", "s.team_id = ''"], []
         if source:
             where.append("s.source = ?")
             params.append(source)
@@ -842,8 +917,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             _agent_model_fields(cwd, body.agent)
         if body.team:
             # agent 团队（ADR 0121）：建群＝一条群容器会话（source='team'，列表可见，
-            # 永不跑轮次）加每个成员一条真实会话（ext_source='member'，不进列表，
-            # team_id 指回群容器）。成员是建群时刻全部可用的 agent 全量拉入，
+            # 永不跑轮次）加每个成员一条真实会话（不进列表，team_id 指回群容器，
+            # ext_source 留空：成员按对话位置装配）。成员是建群时刻全部可用的 agent 全量拉入，
             # 通用 agent（agent=''）隐式在场、排第一。
             gid = state.tasks.create_session(cwd, source=TEAM_SOURCE,
                                              title=(body.title or "").strip() or TEAM_TITLE)
@@ -855,7 +930,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                     member_agents.append(a["name"])
             for name in member_agents:
                 mid = state.tasks.create_session(cwd, title=name or TEAM_TITLE)
-                db.update_session(mid, agent=name, ext_source=MEMBER_EXT_SOURCE, team_id=gid)
+                db.update_session(mid, agent=name, team_id=gid)
             return _session(gid)
 
         # Regular session creation (existing behavior)
@@ -1712,26 +1787,35 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(400, "the message is empty")
         session = db.get_session(session_id)
         if session and session["source"] == TEAM_SOURCE:
-            # agent 团队（ADR 0121，票 03）：消息原样落群时间线（@ 保留不剔除，
-            # 解析点名是票 04），再投给通用成员会话跑一轮；轮次终态由
-            # team_timeline_listener 把回复/错误写回群时间线。
+            # agent 团队（ADR 0121，票 04）：消息原样落群时间线（@ 保留不剔除）；
+            # 有效点名按出现顺序排队接力（含 @main→通用成员），全无效或无 @ 投通用成员。
             text = body.text.strip()
-            general = next((m for m in db.team_members(session_id, deleted=False) if not m["agent"]), None)
+            members = db.team_members(session_id, deleted=False)
+            general = next((m for m in members if not m["agent"]), None)
             if general is None:
                 # 建群时通用成员一定在；真缺了就报错，别落一条永远没有回复的消息。
                 raise HTTPException(409, "this team has no general member session")
-            ids = _check_images(general["id"], body.attachments) if body.attachments else []
+            mentions = parse_mentions(text, members)
+            first = next((m for m in members if m["agent"] == (mentions[0] if mentions else "")), None)
+            if first is None:
+                first = general  # 点名了一个当时不在的成员：不静默丢弃这条消息
+            ids = _check_images(first["id"], body.attachments) if body.attachments else []
             mid = db.add_team_message(session_id, "user", "", "", text)
+            job_id = db.add_team_job(session_id, mid, mentions) if len(mentions) > 1 else None
             # A person's message clears any mark, follow-up and in progress too; a
             # scheduled message (which does not come this way) leaves those (ADR 0056).
             db.clear_flag(session_id)
             try:
-                task_id = state.tasks.send(general["id"], text, caller=body.caller.strip() or "panel",
-                                           interrupt=body.interrupt, attachments=ids)
+                meta = team_turn_meta(db, first, mid)
+                task_id = team_dispatch(state.tasks, session_id, text, first,
+                                        caller=body.caller.strip() or "panel",
+                                        attachments=ids, meta=meta)
+                if job_id is not None:
+                    db.set_team_job_receipt(job_id, 0, task_id)
             except LookupError as e:
                 raise HTTPException(404, str(e)) from e
             return {"kind": "user", "team_message_id": mid, "task_id": task_id, "is_team": True,
-                    "waiting": state.tasks.is_waiting(task_id)}
+                    "mentions": mentions, "waiting": state.tasks.is_waiting(task_id)}
         ids = _check_images(session_id, body.attachments) if body.attachments else []
         try:
             task_id = state.tasks.send(session_id, body.text.strip(), caller=body.caller.strip() or "panel",
@@ -1763,7 +1847,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         items = []
         for member in db.team_members(session_id, deleted=False):
             items.append({"session_id": member["id"], "agent": member["agent"],
-                          "team_id": session_id, "ext_source": MEMBER_EXT_SOURCE,
+                          "team_id": session_id,
                           **_agent_brief(cwd, member["agent"], cache)})
         return {"items": items}
 

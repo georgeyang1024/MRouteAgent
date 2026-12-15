@@ -4,7 +4,8 @@
 // or a broken agent is shown.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MAIN_AGENT_NAME, agentQuery, filterAgents, completionList, applyAgent, chipName, chipText, chipTitle, agentModelText } from '../src/agentComplete.js'
+import { MAIN_AGENT_NAME, agentQuery, filterAgents, completionList, applyAgent, applyMention, mentionList,
+  chipName, chipText, chipTitle, agentModelText } from '../src/agentComplete.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'main agent' },
@@ -45,6 +46,45 @@ test('confirming deletes the typed mention and keeps the rest of the message', (
   assert.deepEqual(applyAgent('@co'), { text: '', caret: 0 })
   assert.deepEqual(applyAgent('@co 剩下的字'), { text: '@co 剩下的字', caret: 8 }) // no mention open: untouched
   assert.deepEqual(applyAgent(''), { text: '', caret: 0 })
+})
+
+test('in a team, confirming keeps the @name in the draft and puts the caret after it', () => {
+  assert.equal(applyMention('@co', 'code-reviewer'), '@code-reviewer ')
+  assert.equal(applyMention('评审完之后 @bu', 'build-fixer'), '评审完之后 @build-fixer ')
+  assert.equal(applyMention('@', 'main'), '@main ') // 通用成员：服务端把 @main 解析到 agent=''
+  assert.equal(applyMention('  @writer', 'a1'), '  @a1 ') // @ 前的空白和其它文字保留
+  assert.equal(applyMention('@a @bu', 'b2'), '@a @b2 ') // 只替换正在输入的那一个
+  assert.equal(applyMention('@co 剩下的字', 'x'), '@co 剩下的字') // 没有正在输入的 @：原文返回
+  assert.equal(applyMention('', 'x'), '')
+  assert.equal(applyMention(null, 'x'), '')
+})
+
+test('the team mention list is general first, members with icon, broken ones disabled', () => {
+  const labels = { general: '通用 agent', generalHint: '点名它即由通用 agent 处理',
+    broken: '{name} 不可用：{error}', invalid: '定义有误' }
+  const list = mentionList([
+    { agent: '', name: '', icon: '🤖', status: 'ok' }, // 通用成员只出一次
+    { agent: 'writer', name: 'writer', icon: '📝', status: 'ok', description: 'writes' },
+    { agent: 'broken', name: 'broken', icon: '💥', status: 'missing', error: 'not found' },
+    { agent: 'bad', name: 'bad', icon: '💥', status: 'error' },
+  ], labels)
+  assert.equal(list.length, 4)
+  assert.deepEqual(list[0], { name: MAIN_AGENT_NAME, label: '通用 agent', icon: '🤖',
+    description: labels.generalHint, source: 'main', status: 'ok', error: '', disabled: false })
+  assert.equal(list[1].name, 'writer')
+  assert.equal(list[1].label, 'writer')
+  assert.equal(list[1].icon, '📝')
+  assert.equal(list[1].disabled, false)
+  assert.equal(list[2].label, 'broken ⚠')
+  assert.equal(list[2].status, 'error')
+  assert.equal(list[2].disabled, true)
+  assert.equal(list[2].error, 'broken 不可用：not found')
+  assert.equal(list[3].error, 'bad 不可用：定义有误')
+  // 与单聊共用同一套过滤：照名字或显示名筛，坏成员仍在列表里但被禁用
+  assert.deepEqual(filterAgents(list, 'writer').map((a) => a.name), ['writer'])
+  assert.deepEqual(filterAgents(list, '通').map((a) => a.name), [MAIN_AGENT_NAME])
+  assert.deepEqual(mentionList(null).map((a) => a.name), [MAIN_AGENT_NAME])
+  assert.equal(mentionList([{ agent: 'w', status: 'ok' }])[0].label, '通用 agent') // 默认中文文案
 })
 
 test('a long name is cut with an ellipsis for the chip', () => {

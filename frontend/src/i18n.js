@@ -216,6 +216,9 @@ const messages = {
       teamName: '👥 agent团队',
       teamPickHint: 'Create a team: every available agent joins, with the General agent always present. No agent chip appears in the group.',
       teamGeneral: 'General agent', teamEmpty: 'No messages in this team yet. Send one to start the timeline.',
+      // 群聊 @ 点名（票 04）：补全列表的通用条目与坏成员提示
+      mentionGeneral: 'General agent', mentionGeneralHint: 'Mention this one to have the General agent handle the message',
+      mentionBroken: '{name} is unavailable: {error}',
       teamTools: 'Tools {n}',
       teamDeleteTitle: 'Delete this agent team?',
       teamDeleteText: 'The team goes to the recycle bin and all of its member conversations go with it.',
@@ -925,6 +928,9 @@ const messages = {
       teamName: '👥 agent团队',
       teamPickHint: '选中即建群：建群时全部可用的 agent 与通用 agent 一起加入，群内不再显示 agent 胶囊。',
       teamGeneral: '通用 agent', teamEmpty: '群里还没有消息，发一条开始群时间线。',
+      // 群聊 @ 点名（票 04）：补全列表的通用条目与坏成员提示
+      mentionGeneral: '通用 agent', mentionGeneralHint: '点名它即由通用 agent 处理这条消息',
+      mentionBroken: '{name} 不可用：{error}',
       teamTools: '工具 {n}',
       teamDeleteTitle: '删除这个 agent 团队？',
       teamDeleteText: '群会进回收站，全部成员会话也会一起删除。',

@@ -24,8 +24,8 @@ import UiSelect from '../components/UiSelect.vue'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
 import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
-import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMention, chipName, chipText, chipTitle,
-  completionList as agentCompletionList } from '../agentComplete'
+import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMention, applyMention, chipName, chipText,
+  chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
 import { isTeamChoice, isTeamSession, mergeSessions, mergeTeamMessages, teamAfter, teamCreateBody, teamOptions,
@@ -697,13 +697,19 @@ const agentTitle = computed(() => chipTitle(agentInfo.value, t('chat.agentMain')
 
 // "@" completion: the same interaction as the "/" skill popup (ADR 0090), on
 // its own trigger — a mention at the start of the message or after whitespace.
-const agentCompletion = computed(() => agentCompletionList(draft.value, agentOptions.value))
+// 群聊（票 04）换成建群时缓存的成员列表；普通会话仍是原来的 agent 列表。
+const mentionOptions = computed(() => mentionList(teamMembers.value, {
+  general: t('chat.mentionGeneral'), generalHint: t('chat.mentionGeneralHint'),
+  broken: t('chat.mentionBroken'), invalid: t('chat.agentInvalid'),
+}))
+const agentCompletion = computed(() => agentCompletionList(draft.value,
+  isTeam.value ? mentionOptions.value : agentOptions.value))
 const agentActive = ref(0)
 const agentDismissed = ref(null) // Esc closes it until the typed name changes again
 const agentOpen = computed(() => !!(agentCompletion.value && agentCompletion.value.query !== agentDismissed.value))
 watch(() => agentCompletion.value?.query, () => { agentActive.value = 0 })
 watch(draft, (d) => { if (agentQuery(d) === null) agentDismissed.value = null })
-watch(agentOpen, (open) => { if (open && !agentsReady.value) loadAgents() })
+watch(agentOpen, (open) => { if (open && !isTeam.value && !agentsReady.value) loadAgents() })
 const agentMenuEl = ref(null)
 watch(agentActive, () => nextTick(() => {
   agentMenuEl.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
@@ -724,9 +730,22 @@ async function switchAgent(name) {
 }
 // One pick from either list: through "@" the typed mention goes (the rest of
 // the message stays); through the chip nothing in the editor changes.
+// 群聊里点名不切 agent，@名字 留在草稿里交给服务端路由（票 04）。
 async function pickAgent(name) {
   const typing = agentCompletion.value !== null
   agentMenu.value = false
+  if (isTeam.value) {
+    if (!typing) return
+    if (agentCompletion.value.items.some((a) => a.name === name && a.disabled)) return
+    draft.value = applyMention(draft.value, name)
+    agentDismissed.value = null
+    const text = draft.value
+    nextTick(() => {
+      editor.value?.focus()
+      editor.value?.setSelectionRange(text.length, text.length)
+    })
+    return
+  }
   if (typing) {
     const { text, caret } = applyAgentMention(draft.value)
     agentDismissed.value = null
@@ -755,7 +774,7 @@ function takeAgentKey(e) {
     agentActive.value = moveActive(agentCompletion.value.items.length, agentActive.value, action === 'up' ? -1 : 1)
   } else if (action === 'confirm') {
     const item = agentCompletion.value.items[agentActive.value]
-    if (item) pickAgent(item.name)
+    if (item && !item.disabled) pickAgent(item.name)
   } else if (action === 'close') {
     agentDismissed.value = agentCompletion.value.query
   }
@@ -2895,10 +2914,11 @@ async function confirmPurge() {
             <div v-if="agentOpen" ref="agentMenuEl" class="skill-menu" role="listbox">
               <template v-if="agentCompletion.items.length">
                 <button v-for="(a, i) in agentCompletion.items" :key="a.name" type="button" role="option" class="plus-item"
-                        :class="{ active: i === agentActive }" :title="a.status === 'error' ? a.error : a.description"
+                        :class="{ active: i === agentActive }" :disabled="!!a.disabled"
+                        :title="a.status === 'error' ? a.error : a.description"
                         @mousedown.prevent="pickAgent(a.name)">
                   <span class="plus-icon">{{ a.icon }}</span>
-                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span class="small muted"> · {{ agentListModel(a) }}</span></span></span>
+                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span v-if="!isTeam" class="small muted"> · {{ agentListModel(a) }}</span></span></span>
                 </button>
               </template>
               <p v-else class="muted small" style="margin: 6px">{{ t('chat.agentCompleteEmpty') }}</p>

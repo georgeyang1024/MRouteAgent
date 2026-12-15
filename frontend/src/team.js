@@ -2,6 +2,9 @@
 // 这里不碰浏览器和 Vue，便于 node --test 直接覆盖；Chat.vue 只负责把结果画出来。
 import { MAIN_AGENT_NAME } from './agentComplete.js'
 
+// 群聊 @ 点名的补全项与单聊的 agent 列表同住一个模块；这里再导出一次，方便群相关代码从 team 取。
+export { mentionList } from './agentComplete.js'
+
 // select 的专用哨兵值：不是 agent 名，提交建群时不会发给服务端。
 export const TEAM_VALUE = '__team__'
 
