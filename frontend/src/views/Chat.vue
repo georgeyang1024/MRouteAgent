@@ -30,7 +30,8 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, mergeSessions, teamCreateBody, teamMemberEntries,
-  teamOptions, teamQueueView, teamRows, teamRunCards, teamStreamApply, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
+  teamOptions, teamQueueView, teamRows, teamRunCards, teamStreamApply, teamSummaryView, teamTracePaths,
+  teamTraceView, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -462,6 +463,7 @@ const teamRowsView = computed(() => teamRows(teamLive.value.rows, teamMembers.va
 const teamRunView = computed(() => teamRunCards(teamLive.value, teamMembers.value, { general: t('chat.teamGeneral') }))
 // 排队列表（票 06）：待处理消息由服务端判定，前端只画 @ 标记与操作按钮。
 const teamQueue = computed(() => teamQueueView(teamLive.value, teamMembers.value))
+const teamSummary = computed(() => teamSummaryView(teamLive.value.summary))
 const teamBusy = computed(() => (teamLive.value.members || []).some((m) => m?.task && ['running', 'queued'].includes(m.task.status)))
 const teamCompacting = computed(() => (teamLive.value.members || []).some((m) => m?.task?.mode === 'compact' && m.task.status === 'running'))
 const TEAM_BATCH = 500
@@ -2971,6 +2973,10 @@ async function confirmPurge() {
             <p v-if="teamError" class="error-text small">{{ teamError }}</p>
             <div v-if="teamLoading" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
             <template v-if="!teamLoading">
+              <!-- 群聊摘要（票 09）：旧行仍留在时间线，但成员收到的是摘要；这里给出边界提示 -->
+              <div v-if="teamSummary" class="team-summary" :title="t('chat.teamSummaryHint')">
+                {{ t('chat.teamSummaryNotice', { n: teamSummary.count }) }}
+              </div>
               <!-- 成员列表（票 07）：每个成员都在自己的会话里，点进去就能继续单聊 -->
               <div v-if="teamMemberList.length" class="team-member-list">
                 <a v-for="m in teamMemberList" :key="m.session_id" class="team-member" :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">

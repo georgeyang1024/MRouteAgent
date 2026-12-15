@@ -14,9 +14,9 @@ import traceback
 from collections import deque
 from typing import Any, Iterable
 
-from .agent import Agent, OverLimit, TaskFailed, load_settings, over_limit_reason, session_options
+from .agent import Agent, OverLimit, TaskFailed, load_settings, model_label, over_limit_reason, session_options
 from .assistant import ASSISTANT_CALLER
-from .defaults import CONCLUSION_PROMPT
+from .defaults import CONCLUSION_PROMPT, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
 from . import files, skills, project_mcp, scratch
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
@@ -45,6 +45,8 @@ _TEAM_NOTICE_TEXT = {"failed": "The turn failed.", "cancelled": "The turn was ca
 
 # 成员轮注入的群增量预算（字符数，票 04）：超出从最旧一行开始丢，并注明省略。
 TEAM_CONTEXT_LIMIT = 16000
+# 群聊摘要的单次生成预算（票 09）：无工具调用，只写一段可注入的文本。
+TEAM_SUMMARY_MAX_TOKENS = 1500
 # 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
 TEAM_CONTEXT_META_KEY = "team_context"
 _MENTION_RE = re.compile(r"(?:^|\s)@([^\s@]+)")
@@ -124,6 +126,12 @@ def team_timeline_listener(db, state=None):
             row = db.team_message(group_id, mid)
             if row is not None:
                 state.publish_team_message(group_id, row)
+            # 票 09：活跃内容过阈值时排一次群聊摘要（每群同时最多一次、写库后不再重压）。
+            # 摘要生成失败只记日志，不阻断群时间线与接力。
+            try:
+                state.schedule_team_summary(group_id)
+            except Exception:
+                log.exception("could not schedule a team summary for %s", group_id)
         # 接力（票 04）：该轮若是某个未完成 job 的当前位置，推进到下一个成员。
         # 写时间线在前，所以下一位的群增量一定含这条回复/错误行；失败也照推。
         job = db.team_job_for_receipt(group_id, receipt)
@@ -239,6 +247,7 @@ class TaskManager:
         self._cancelling: set[str] = set()  # running tasks already asked to stop
         self._generating: dict[str, asyncio.Event] = {}  # one conclusion generation per receipt
         self._conclusion_errors: dict[str, str] = {}  # transient failure shown to callers, never stored
+        self._team_summary_tasks: dict[str, asyncio.Task] = {}  # one in-flight team summary per group
         self._stopping = False
         # Called with (receipt, type, data) for every stored trace event, after
         # it is stored and published; the integrations (ADR 0057) listen here.
@@ -750,6 +759,134 @@ class TaskManager:
             raise TurnNotInterruptible("a compaction in progress cannot be interrupted")
         self.cancel(receipt)
         return {"ok": True, "receipt": receipt, "status": "cancelling"}
+
+    # -- agent 团队：群聊摘要（票 09）---------------------------------------
+    def _should_summarize_team(self, group_id: str) -> bool:
+        """活跃内容（未撤回的 user/reply 字符数）过阈值才排摘要。首次摘要前
+        比全量；已有摘要时比上次游标之后的新内容，免得越过阈值后每条都重压。
+        内存里的在飞标记挡同一时刻的重复，库里的游标挡同一段历史的重复。"""
+        summary = self.db.get_team_summary(group_id)
+        cursor = int(summary["through_id"]) if summary else 0
+        stats = self.db.team_timeline_stats(group_id)
+        if not stats["count"] or stats["last_id"] <= cursor:
+            return False
+        threshold = max(1, int(self.db.get_setting("team_summary_threshold_chars")))
+        if stats["chars"] <= threshold:
+            return False
+        if summary:
+            fresh = self.db.team_timeline_stats(group_id, after=cursor)
+            if fresh["chars"] < threshold:
+                return False
+        return True
+
+    def schedule_team_summary(self, group_id: str) -> None:
+        """从群时间线写入后调用；在事件循环里排一次摘要生成。非循环线程也能调
+        （群消息接口跑在线程池里），转给 TaskManager 自己的循环。"""
+        if group_id in self._team_summary_tasks:
+            return
+
+        def start() -> None:
+            if group_id in self._team_summary_tasks or not self._should_summarize_team(group_id):
+                return
+            try:
+                task = asyncio.create_task(self._generate_team_summary(group_id),
+                                           name=f"team-summary:{group_id}")
+            except RuntimeError:
+                return  # loop is gone: a restart can pick it up from the stored timeline
+            self._team_summary_tasks[group_id] = task
+
+            def done(fut: asyncio.Task) -> None:
+                if self._team_summary_tasks.get(group_id) is fut:
+                    self._team_summary_tasks.pop(group_id, None)
+
+            task.add_done_callback(done)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(start)
+            return
+        start()
+
+    async def _generate_team_summary(self, group_id: str) -> dict | None:
+        """一次无工具调用：通用成员按自己的模型/设置把游标前的活跃时间线压成
+        一份群聊摘要，连同游标写在群上。失败不落库，下一条消息还能重试。"""
+        summary = self.db.get_team_summary(group_id)
+        cursor = int(summary["through_id"]) if summary else 0
+        source, through, count = self.db.team_summary_source(group_id, cursor)
+        if not through or not source.strip():
+            return None
+        general = next((m for m in self.db.team_members(group_id, deleted=False) if not m["agent"]), None)
+        if general is None:
+            return None
+        general_session = self.db.get_session(general["id"])
+        anchor = self.db.one(
+            "SELECT * FROM tasks WHERE session_id = ? ORDER BY rowid DESC LIMIT 1", (general["id"],))
+        pieces = []
+        if summary and str(summary["text"] or "").strip():
+            pieces.append("<previous_summary>\n" + str(summary["text"]).strip() + "\n</previous_summary>")
+        pieces.append(f'<new_messages from_id="{cursor + 1}" through_id="{through}">\n'
+                      + source + "\n</new_messages>")
+        prompt = TEAM_SUMMARY_PROMPT.format(count=count, transcript="\n".join(pieces))
+        start_label = ""
+        if anchor is not None:
+            start_label = self._last_model_label(anchor, self.db.list_events(anchor["id"]))
+        if general_session is not None:
+            for field in ("model_id", "last_model_id"):
+                model_id = int(general_session.get(field) or 0)
+                pinned = self.db.get_model(model_id) if model_id else None
+                if pinned is not None:
+                    start_label = model_label(pinned)
+                    break
+        task = anchor or {"id": "", "session_id": general["id"]}
+        limit = resolve_call_limit_s(load_settings(self.db))
+        try:
+            text = await self.agent.one_shot(
+                task, lambda _type, _data: None, prompt, system=TEAM_SUMMARY_SYSTEM,
+                start_label=start_label, deadline_s=limit, max_tokens=TEAM_SUMMARY_MAX_TOKENS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("team summary generation failed for %s: %s: %s", group_id, type(e).__name__, e)
+            return None
+        text = (text or "").strip()
+        if not text:
+            log.warning("team summary generation returned no text for %s", group_id)
+            return None
+        try:
+            if not self.db.save_team_summary(group_id, text, through, count):
+                return None  # a newer generation already moved the cursor
+        except Exception as e:
+            # The group may have been hard-deleted while the model was answering.
+            log.warning("could not save the team summary for %s: %s: %s", group_id, type(e).__name__, e)
+            return None
+        info = self.db.team_summary_info(group_id)
+        if info:
+            self.publish_team_summary(group_id, info)
+        return self.db.get_team_summary(group_id)
+
+    def _push_group_event(self, event: dict) -> None:
+        """Push one event to the '*' stream (the group SSE), from any thread."""
+        def push() -> None:
+            for q in self._subs.get("*", ()):
+                try:
+                    q.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass  # a stalled panel connection must not block the group
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(push)
+            return
+        push()
+
+    def publish_team_summary(self, group_id: str, info: dict) -> None:
+        """摘要落库后推给群视图：时间线没有新行，但提示条要立刻出现。"""
+        self._push_group_event({"id": None, "task_id": None, "session_id": group_id,
+                                "ts": time.time(), "type": "team_summary", "data": info})
 
     def _settle_next_turn(self, session_id: str | None) -> None:
         """Let the session's oldest waiting turn go ahead, if nothing is in its way any more."""

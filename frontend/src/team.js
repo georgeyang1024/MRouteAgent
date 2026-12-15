@@ -57,7 +57,13 @@ export function mergeTeamMessages(items, incoming) {
 // state = { rows: 已去重的时间线行, members: team_state 的成员快照,
 //           tails: { [session_id]: { content, reasoning } } 成员回复的流式尾巴 }
 export function emptyTeamStreamState() {
-  return { rows: [], members: [], tails: {}, queue: [] }
+  return { rows: [], members: [], tails: {}, queue: [], summary: null }
+}
+
+// 群聊摘要提示（票 09）：摘要正文只进成员注入，前端只拿边界与覆盖条数。
+export function teamSummaryView(summary) {
+  if (!summary || !(Number(summary.count) > 0)) return null
+  return { count: Number(summary.count), through_id: Number(summary.through_id) || 0 }
 }
 
 export function teamStreamApply(state, ev) {
@@ -78,9 +84,13 @@ export function teamStreamApply(state, ev) {
       ? s.queue.filter((x) => x && x.id !== row.id) : s.queue
     return { ...s, rows: mergeTeamMessages(s.rows, [row]), tails, queue }
   }
+  if (ev.type === 'team_summary') {
+    return { ...s, summary: ev.data || s.summary }
+  }
   if (ev.type === 'team_state') {
     const members = (ev.data?.members || []).filter((m) => m && m.session_id)
     const queue = Array.isArray(ev.data?.queue) ? ev.data.queue : s.queue
+    const summary = 'summary' in (ev.data || {}) ? ev.data.summary : s.summary
     let tails = s.tails
     // 轮次换了（结束或下一个排队）同样清掉旧尾巴；快照没变则保留正在流的文本。
     for (const m of members) {
@@ -90,7 +100,7 @@ export function teamStreamApply(state, ev) {
         delete tails[m.session_id]
       }
     }
-    return { ...s, members, tails, queue }
+    return { ...s, members, tails, queue, summary }
   }
   if (ev.type === 'delta') {
     const sid = ev.session_id

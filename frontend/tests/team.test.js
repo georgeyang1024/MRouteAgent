@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
   teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunCards,
-  teamStreamApply, teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
+  teamStreamApply, teamSummaryView, teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'General agent', icon: '🤖' },
@@ -208,6 +208,22 @@ test('teamStreamApply folds team messages, member states and deltas into one sta
     data: { kind: 'reset', text: '' } }).tails, {}) // 失败轮丢掉流式尾巴
   assert.equal(teamStreamApply(s7, { type: 'caught_up' }), s7)
   assert.equal(teamStreamApply(null, null).rows.length, 0)
+})
+
+test('the team summary notice reads the boundary from SSE without replaying the text', () => {
+  const s0 = emptyTeamStreamState()
+  assert.equal(s0.summary, null)
+  assert.equal(teamSummaryView(s0.summary), null)
+  assert.equal(teamSummaryView({ count: 0, through_id: 4 }), null)
+  const info = { count: 2, through_id: 4, created_at: 1 }
+  const s1 = teamStreamApply(s0, { type: 'team_summary', data: info })
+  assert.deepEqual(s1.summary, info)
+  assert.equal(s0.summary, null)
+  assert.deepEqual(teamSummaryView(s1.summary), { count: 2, through_id: 4 })
+  // 重连快照带着摘要；没有 summary 字段的旧快照不清掉已知摘要
+  const s2 = teamStreamApply(s1, { type: 'team_state', data: { members: [], summary: info } })
+  assert.deepEqual(s2.summary, info)
+  assert.deepEqual(teamStreamApply(s2, { type: 'team_state', data: { members: [] } }).summary, info)
 })
 
 test('teamRunCards lists only active members with speaker, state, queue and start point', () => {

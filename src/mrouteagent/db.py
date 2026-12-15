@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS team_jobs (
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_jobs_group ON team_jobs(group_id, id);
+-- 群聊摘要（ADR 0121，票 09）：一群一行。through_id 是已摘要到的时间线 id，
+-- text 是注入成员用的摘要，count 是它覆盖的活跃行数（群视图据此提示）。
+-- 摘要文本留在群上，不写回 team_messages。
+CREATE TABLE IF NOT EXISTS team_summaries (
+  group_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  through_id INTEGER NOT NULL DEFAULT 0,
+  count INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS providers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -1214,14 +1224,22 @@ class Database:
 
     def team_context(self, group_id: str, after: int) -> tuple[str, int]:
         """成员轮注入用的群增量（只要 user/reply，不含 notice/工具输出）。
-        返回 (文本, 已见最大 id)；预算从最旧的行开始丢，并注明省略。"""
+        返回 (文本, 已见最大 id)；预算从最旧的行开始丢，并注明省略。
+
+        票 09：摘要游标之前的区间用群上的摘要代替原行；之后的新行照旧注入。
+        摘要只进这段注入文本，不写回时间线。返回的 id 取 max(已摘要游标, 本段末行 id)，
+        因此成员下一轮不会第二次收到同一份摘要。"""
         from .tasks import TEAM_CONTEXT_LIMIT  # 常量只有这一处定义（避免循环导入在函数内取）
-        rows = self.all(
-            "SELECT id, kind, speaker, text FROM team_messages "
-            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') AND withdrawn = 0 ORDER BY id",
-            (group_id, max(0, int(after))))
-        if not rows:
-            return "", int(after)
+        lower = max(0, int(after))
+        summary = self.get_team_summary(group_id)
+        through = int(summary["through_id"]) if summary else 0
+        prefix = ""
+        if summary and lower < through and str(summary["text"] or "").strip():
+            prefix = (f"[群聊摘要：覆盖前 {int(summary['count'])} 条消息]\n"
+                      f"{str(summary['text']).strip()}\n")
+        rows = self._active_team_rows(group_id, max(lower, through))
+        if not rows and not prefix:
+            return "", lower
         rendered = [(r["id"], self._team_context_line(r)) for r in rows]
         omitted = 0
         total = sum(len(line) for _, line in rendered)
@@ -1229,16 +1247,70 @@ class Database:
             _, line = rendered.pop(0)
             total -= len(line)
             omitted += 1
-        text = "".join(line for _, line in rendered)
+        text = prefix + "".join(line for _, line in rendered)
         if omitted:
-            text = f"（更早的群聊消息已省略 {omitted} 条）\n" + text
-        return text, max(r["id"] for r in rows)
+            note = f"（更早的群聊消息已省略 {omitted} 条"
+            text = note + ("；更早部分见群聊摘要" if prefix else "") + "）\n" + text
+        return text, max(lower, through, *(r["id"] for r in rows))
 
     @staticmethod
     def _team_context_line(row: dict) -> str:
         speaker = row["speaker"] or "通用 agent"
         label = "用户" if row["kind"] == "user" else f"成员 {speaker}"
         return f"[{label}] {row['text']}\n"
+
+    def _active_team_rows(self, group_id: str, after: int = 0) -> list[dict]:
+        """时间线上还算活跃内容的行：未撤回的 user/reply，按 id 排。"""
+        return self.all(
+            "SELECT id, kind, speaker, text FROM team_messages "
+            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') AND withdrawn = 0 ORDER BY id",
+            (group_id, max(0, int(after))))
+
+    def team_timeline_stats(self, group_id: str, after: int = 0) -> dict:
+        """活跃内容的字符数、行数与最大 id（票 09 的触发判定）；after 之后
+        只算那一段，用来判断摘要之后又攒了多少新内容。"""
+        row = self.one(
+            "SELECT COALESCE(SUM(LENGTH(text)), 0) AS chars, COUNT(*) AS count, "
+            "COALESCE(MAX(id), 0) AS last_id FROM team_messages "
+            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') AND withdrawn = 0",
+            (group_id, max(0, int(after))))
+        return {"chars": int(row["chars"]), "count": int(row["count"]),
+                "last_id": int(row["last_id"])}
+
+    def team_summary_source(self, group_id: str, after: int = 0) -> tuple[str, int, int]:
+        """给摘要生成器的原文：(带发言人的文本, 末行 id, 行数)。"""
+        rows = self._active_team_rows(group_id, after)
+        return ("".join(self._team_context_line(r) for r in rows),
+                max((r["id"] for r in rows), default=0), len(rows))
+
+    def get_team_summary(self, group_id: str) -> dict | None:
+        """群上那一份摘要（含文本）。没有摘要时 None；建群后随群删除一起消失。"""
+        return self.one("SELECT group_id, through_id, count, text, created_at "
+                        "FROM team_summaries WHERE group_id = ?", (group_id,))
+
+    def team_summary_info(self, group_id: str) -> dict | None:
+        """给群视图的摘要提示信息：不把摘要正文发给前端，只给边界与覆盖条数。"""
+        row = self.get_team_summary(group_id)
+        if row is None:
+            return None
+        return {"through_id": int(row["through_id"]), "count": int(row["count"]),
+                "created_at": row["created_at"]}
+
+    def save_team_summary(self, group_id: str, text: str, through_id: int, count: int) -> bool:
+        """保存/更新群摘要。游标只会前进：晚到的一次旧生成不能覆盖更新的摘要。
+        返回是否真的写入。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT through_id FROM team_summaries WHERE group_id = ?", (group_id,)).fetchone()
+            if row is not None and int(row["through_id"]) > int(through_id):
+                return False
+            self._conn.execute(
+                "INSERT INTO team_summaries(group_id, through_id, count, text, created_at) "
+                "VALUES(?, ?, ?, ?, ?) ON CONFLICT(group_id) DO UPDATE SET "
+                "through_id = excluded.through_id, count = excluded.count, text = excluded.text, "
+                "created_at = team_summaries.created_at",
+                (group_id, int(through_id), int(count), text, time.time()))
+            return True
 
     # -- system prompt versions and snapshots (ADR 0110) --------------------
     # The prompt a session's turns use is a stored version of the composed

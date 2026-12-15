@@ -234,6 +234,9 @@ const messages = {
       teamQueueTitle: 'Pending in this team ({n})',
       teamPendingRunning: 'Running', teamPendingQueued: 'Pending',
       teamWithdrawn: 'Withdrawn',
+      // 群聊摘要（票 09）：时间线旧行仍在，成员收到的是摘要
+      teamSummaryNotice: 'The first {n} team messages were summarized for members.',
+      teamSummaryHint: 'Earlier messages stay in this timeline; members receive the summary instead of the original text.',
       agentCurrent: 'current', agentSrcProject: 'Project', agentSrcSystem: 'System',
       agentSourceAgent: 'Agent-defined', agentSourceSys: 'System setting',
       agentListModel: 'Model {value}', agentRestRows: '{n} more items',
@@ -956,6 +959,9 @@ const messages = {
       teamQueueTitle: '本群待处理消息（{n} 条）',
       teamPendingRunning: '处理中', teamPendingQueued: '待处理',
       teamWithdrawn: '已撤回',
+      // 群聊摘要（票 09）：时间线旧行仍在，成员收到的是摘要
+      teamSummaryNotice: '本群前 {n} 条消息已摘要，成员收到的是摘要而非原文。',
+      teamSummaryHint: '旧消息仍留在群时间线；成员轮注入的是摘要文本。',
       agentCurrent: '当前', agentSrcProject: '项目', agentSrcSystem: '系统',
       agentSourceAgent: 'Agent 定义', agentSourceSys: '系统配置',
       agentListModel: '模型 {value}', agentRestRows: '其余 {n} 项',

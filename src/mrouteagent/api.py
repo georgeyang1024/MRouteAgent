@@ -245,6 +245,8 @@ class SettingsIn(BaseModel):
     auto_failover_models: int | None = None  # max distinct models tried in one automatic turn
     # The chat default of the compaction threshold, a fraction of the context window (ADR 0059).
     compaction_threshold_chat: float | None = None
+    # 群聊摘要阈值（票 09）：未摘要活跃时间线的字符数，正整数。
+    team_summary_threshold_chars: int | None = None
     retention_days: float | None = None
     # How long a hard-deleted session's archive is kept (ADR 0067).
     archive_retention_days: float | None = None
@@ -816,9 +818,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             for a in agents.available(cwd):
                 if a.get("name") and a["name"] not in member_agents:
                     member_agents.append(a["name"])
+            summary = db.get_team_summary(gid)  # 建群后的摘要边界（新群没有，游标为 0）
             for name in member_agents:
                 mid = state.tasks.create_session(cwd, title=name or TEAM_TITLE)
-                db.update_session(mid, agent=name, team_id=gid)
+                # 票 09：摘要后新建的成员直接从游标开始；不重放已摘要的旧原文。
+                db.update_session(mid, agent=name, team_id=gid,
+                                  team_seen=int(summary["through_id"]) if summary else 0)
             return _session(gid)
 
         # Regular session creation (existing behavior)
@@ -1700,7 +1705,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         session = db.get_session(session_id)
         if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
             raise HTTPException(404, "session not found")
-        return {"items": db.list_team_messages(session_id, after=after)}
+        return {"items": db.list_team_messages(session_id, after=after),
+                "summary": db.team_summary_info(session_id)}
 
     @api.get("/sessions/{session_id}/team-members")
     def list_team_members(session_id: str):
@@ -2268,7 +2274,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                 "queue_position": position, "started_at": task["started_at"],
                                 "created_at": task["created_at"]}
             members.append(item)
-        return {"members": members, "queue": _team_pending(group_id)}
+        return {"members": members, "queue": _team_pending(group_id),
+                "summary": db.team_summary_info(group_id)}
 
     def _team_sse(group_id: str, after: int, limit: int) -> StreamingResponse:
         async def gen():
@@ -2291,11 +2298,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                         yield ": keepalive\n\n"
                         continue
                     type_ = ev.get("type")
-                    if type_ == "team_message":
-                        # Only this group's rows: '*' carries every group's writes.
+                    if type_ in ("team_message", "team_summary"):
+                        # Only this group's events: '*' carries every group's writes.
                         if ev.get("session_id") == group_id:
                             yield _sse_data(ev)
-                            # 新行或撤回标记都会改变待处理列表，快照要跟着更新。
+                            # 新行、撤回标记或新摘要都会改变快照，提示条要跟着更新。
                             fresh = _team_state(group_id)
                             if fresh != snapshot:
                                 snapshot = fresh
@@ -2789,6 +2796,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if "compaction_threshold_chat" in data:
             _check_threshold("compaction_threshold_chat", data["compaction_threshold_chat"])
             db.set_setting("compaction_threshold_chat", float(data["compaction_threshold_chat"]))
+        if "team_summary_threshold_chars" in data:
+            if int(data["team_summary_threshold_chars"]) < 1:
+                raise HTTPException(400, "team_summary_threshold_chars must be at least 1")
+            db.set_setting("team_summary_threshold_chars", int(data["team_summary_threshold_chars"]))
         if "probe_programs" in data:
             value = (data["probe_programs"] or "").strip()
             if value != str(db.get_setting("probe_programs") or ""):

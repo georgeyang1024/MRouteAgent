@@ -445,6 +445,8 @@ def test_migration_adds_team_seen_and_jobs_to_an_old_database(tmp_path):
     assert "team_seen" in cols
     job_cols = [r["name"] for r in db.all("PRAGMA table_info(team_jobs)")]
     assert {"id", "group_id", "message_id", "mentions", "position", "receipts", "created_at"} <= set(job_cols)
+    sum_cols = [r["name"] for r in db.all("PRAGMA table_info(team_summaries)")]
+    assert {"group_id", "through_id", "count", "text", "created_at"} <= set(sum_cols)
     db.close()
 
 
@@ -895,3 +897,133 @@ def test_migration_adds_withdrawn_to_an_old_team_timeline(tmp_path):
     assert "withdrawn" in cols
     assert db.one("SELECT withdrawn FROM team_messages") is None
     db.close()
+
+
+# -- 票 09：群聊摘要压缩 ----------------------------------------------------
+
+def _summary_requests(fake):
+    """模型请求里由群聊摘要那句 system 文案标识的一次性无工具调用。"""
+    return [r for r in fake.requests if any(
+        m.get("role") == "system" and "summarize an agent team" in str(m.get("content"))
+        for m in r["messages"])]
+
+
+def test_team_summary_triggers_once_above_the_threshold(client, work):
+    db = client.state.db
+    db.set_setting("team_summary_threshold_chars", 20)
+    gid, members = team(client, work)
+    old = "旧消息内容很长很长很长很长很长很长很长很长很长"
+    client.fake.scripts["m"] = [sse("旧的答复"), sse("关键决定：A；未完成：B；成员结论：C")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": old}).json()
+    assert wait_task(client, sent["task_id"])["status"] == "succeeded"
+    wait_for(lambda: db.get_team_summary(gid) is not None)
+    summary = db.get_team_summary(gid)
+    items = timeline(client, gid)
+    assert summary["count"] == 2  # user + reply
+    assert summary["through_id"] == items[-1]["id"]
+    assert "关键决定" in summary["text"]
+    reqs = _summary_requests(client.fake)
+    assert len(reqs) == 1  # 同一段历史只压一次
+    prompt = reqs[0]["messages"][-1]["content"]
+    assert f"[用户] {old}" in prompt
+    assert "[成员 通用 agent] 旧的答复" in prompt
+    # 群视图拿到边界信息，但不拿摘要正文；时间线仍旧保留原行
+    view = client.get(f"/api/sessions/{gid}/team-messages").json()
+    assert view["summary"]["through_id"] == summary["through_id"]
+    assert view["summary"]["count"] == 2
+    assert "关键决定" not in json.dumps(view["summary"], ensure_ascii=False)
+    assert [i["kind"] for i in view["items"]] == ["user", "reply"]
+    # 摘要只活在群上：不写会话历史，也不改时间线原文；成员会话自己的压缩不受影响
+    assert "关键决定" not in db.get_session(members[""]["session_id"])["messages"]
+    assert all("关键决定" not in i["text"] for i in timeline(client, gid))
+    # 阈值内的后续消息不重复触发
+    client.fake.scripts["m"] = [sse("短答")]
+    sent2 = client.post(f"/api/sessions/{gid}/messages", json={"text": "短"}).json()
+    assert wait_task(client, sent2["task_id"])["status"] == "succeeded"
+    assert db.get_team_summary(gid)["through_id"] == summary["through_id"]
+    assert len(_summary_requests(client.fake)) == 1
+
+
+def test_team_summary_does_not_run_below_the_default_threshold(client, work):
+    gid, _ = team(client, work)
+    client.fake.scripts["m"] = [sse("短答")]
+    for text in ("第一条", "第二条", "第三条"):
+        sent = client.post(f"/api/sessions/{gid}/messages", json={"text": text}).json()
+        assert wait_task(client, sent["task_id"])["status"] == "succeeded"
+    assert client.state.db.get_setting("team_summary_threshold_chars") == 20000
+    assert client.state.db.get_team_summary(gid) is None
+    assert _summary_requests(client.fake) == []
+    assert client.get(f"/api/sessions/{gid}/team-messages").json()["summary"] is None
+
+
+def test_team_summary_replaces_old_context_and_new_members_skip_the_originals(client, work):
+    from mrouteagent.tasks import team_turn_meta
+
+    db = client.state.db
+    db.set_setting("team_summary_threshold_chars", 20)
+    gid, members = team(client, work)
+    old = "旧消息内容很长很长很长很长很长很长很长很长很长"
+    client.fake.scripts["m"] = [sse("旧答复"), sse("摘要说：决定 X，未完成 Y，a1 结论 Z")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": old}).json()
+    wait_task(client, sent["task_id"])
+    wait_for(lambda: db.get_team_summary(gid) is not None)
+    summary = db.get_team_summary(gid)
+    # 直接取注入文本：已摘要区间换成摘要，原文一行都不再进注入。
+    context, seen = db.team_context(gid, 0)
+    assert "摘要说" in context
+    assert old not in context and "旧答复" not in context
+    assert seen == summary["through_id"]
+    # 真实派发给一位还没见过的成员：模型这边看到的也是摘要 + 新消息。
+    db.update_session(members["a1"]["session_id"], team_seen=0)
+    client.fake.scripts["m"] = [sse("A1 的新答复")]
+    sent2 = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 新问题"}).json()
+    assert wait_task(client, sent2["task_id"])["session_id"] == members["a1"]["session_id"]
+    reqs = model_requests(client.fake, "群聊上下文")
+    assert reqs
+    last_user = reqs[-1]["messages"][-1]["content"]
+    assert "摘要说" in last_user and "@a1 新问题" in last_user
+    assert old not in last_user and "旧答复" not in last_user
+    assert db.get_session(members["a1"]["session_id"])["team_seen"] >= summary["through_id"]
+    # 摘要之后新建的成员：按建群/加成员时同样的游标初始化，不重放旧原文。
+    new_sid = client.state.tasks.create_session(str(work))
+    db.update_session(new_sid, agent="a1", team_id=gid, team_seen=summary["through_id"])
+    own = team_turn_meta(db, db.get_session(new_sid), None).get("team_context", "")
+    assert old not in own and "摘要说" not in own  # 游标前的原文与摘要都不重放
+    mid = db.add_team_message(gid, "user", "", "", "新成员的第一条")
+    meta = team_turn_meta(db, db.get_session(new_sid), mid)
+    assert "新成员的第一条" in meta["team_context"]
+    assert old not in meta["team_context"] and "摘要说" not in meta["team_context"]
+
+
+def test_team_summary_is_visible_in_the_group_stream(team_server):
+    api, state, gid, fake = team_server
+    state.db.set_setting("team_summary_threshold_chars", 20)
+    fake.scripts["m"] = [sse("答复"), sse("摘要正文")]
+    api.post(f"/api/sessions/{gid}/messages", json={"text": "很长" * 12})
+    wait_for(lambda: state.db.get_team_summary(gid) is not None)
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream") as r:
+        got = _read_sse(r, until=lambda g: any(e["type"] == "caught_up" for e in g))
+    snap = next(e for e in got if e["type"] == "team_state")
+    info = state.db.team_summary_info(gid)
+    assert snap["data"]["summary"] == info
+    assert info["count"] == 2
+
+
+def test_team_summary_rolls_forward_on_a_fresh_threshold_worth_of_messages(client, work):
+    db = client.state.db
+    db.set_setting("team_summary_threshold_chars", 20)
+    gid, _ = team(client, work)
+    client.fake.scripts["m"] = [sse("答一"), sse("摘要一：决定 1"), sse("答二"), sse("摘要二：决定 2")]
+    first = client.post(f"/api/sessions/{gid}/messages", json={"text": "很" * 30}).json()
+    wait_task(client, first["task_id"])
+    wait_for(lambda: db.get_team_summary(gid) is not None)
+    one = db.get_team_summary(gid)
+    second = client.post(f"/api/sessions/{gid}/messages", json={"text": "长" * 30}).json()
+    wait_task(client, second["task_id"])
+    wait_for(lambda: (db.get_team_summary(gid) or {}).get("through_id", 0) > one["through_id"])
+    two = db.get_team_summary(gid)
+    assert "摘要二" in two["text"] and two["through_id"] > one["through_id"]
+    reqs = _summary_requests(client.fake)
+    assert len(reqs) == 2
+    assert "<previous_summary>" in reqs[-1]["messages"][-1]["content"]
+    assert "摘要一" in reqs[-1]["messages"][-1]["content"]

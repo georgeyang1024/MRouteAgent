@@ -1771,12 +1771,15 @@ class Agent:
 
     async def one_shot(self, task: dict, emit: Emit, prompt: str, *, start_label: str = "",
                        max_switches: int = 2, deadline_s: float,
-                       max_tokens: int = 2000) -> str:
-        """Generate a conclusion with one tool-free model call.
+                       max_tokens: int = 2000,
+                       system: str = "You write reports about ended AgentTasks.") -> str:
+        """Generate a conclusion (or a team summary, 票 09) with one tool-free model call.
 
         The starting model and the failover path are the ones the ended
         AgentTask used; unlike a turn, the call writes no session history and
         does not overwrite the task's model/step statistics (ADR 0101).
+        `system` only changes the one line of framing: the default keeps the
+        conclusion behavior exactly as it was.
         """
         settings = load_settings(self.db)
         order = str(settings.get("model_sort_task") or "speed")
@@ -1804,11 +1807,12 @@ class Agent:
                 try:
                     resp = await llm.chat(
                         call_model,
-                        [{"role": "system", "content": "You write reports about ended AgentTasks."},
+                        [{"role": "system", "content": system},
                          {"role": "user", "content": prompt}],
                         None, idle_timeout=idle, first_token_timeout=first,
                         max_tokens=max_tokens, client=self.http,
-                        session_id=(self.db.get_task(task["id"]) or {}).get("session_id") or task["id"])
+                        session_id=task.get("session_id")
+                        or (self.db.get_task(task["id"]) or {}).get("session_id") or task["id"])
                 except llm.LLMError as e:
                     self._note_pool_wedge(e)
                     if switches >= max_switches:

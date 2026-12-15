@@ -1430,6 +1430,8 @@ button.thumb:hover { filter: brightness(0.94); }
 .team-row.team-user { display: flex; justify-content: flex-end; }
 .team-row.team-user .bubble.user { margin-left: 0; max-width: 85%; }
 .team-withdrawn { opacity: 0.6; border-style: dashed; }
+/* 群聊摘要（票 09）：时间线边界提示条，不替代旧消息气泡 */
+.team-summary { margin: 0 0 18px; padding: 8px 12px; border: 1px dashed var(--accent); border-radius: 8px; text-align: center; color: var(--muted); font-size: 0.9em; }
 .team-row.team-reply .bubble.assistant { max-width: 85%; }
 .team-speaker { margin-bottom: 2px; }
 .team-notice { text-align: center; margin: 8px 0; }
