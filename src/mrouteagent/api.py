@@ -50,6 +50,10 @@ MASK = "•"
 OLD_MASK = "…"
 SECRET_SETTINGS = ("tavily_api_key", "firecrawl_api_key")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+# agent 团队（ADR 0121）：群容器会话的 source 与群里通用成员（agent=''）的展示名。
+TEAM_SOURCE = "team"
+TEAM_TITLE = "👥 agent团队"
+MEMBER_EXT_SOURCE = "member"
 
 
 def normalize_origin(value: str) -> str:
@@ -377,6 +381,8 @@ class SessionIn(SessionUpdateIn):
     # "last" pins the session to the last-used model (ADR 0027), a snapshot of
     # settings.last_chat_model_id taken when the conversation is created.
     last_model: bool | None = None
+    # agent 团队（ADR 0121）：真即建群而不是普通对话；agent 字段被忽略。
+    team: bool | None = None
 
 
 # 改动抽屉的请求体（spec 0113）：路径必须给；逐条撤回带记录序号；应用带全文；收起带动作汇总。
@@ -769,6 +775,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             session["agent_config"] = None
         return session
 
+
     @api.post("/sessions")
     async def create_session(body: SessionIn):
         cwd = os.path.abspath(os.path.expanduser(local_cwd(body.cwd.strip())))
@@ -799,6 +806,25 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             # changes and the two can never disagree.
             body = body.model_copy(update={"agent": body.agent.strip()[:64]})
             _agent_model_fields(cwd, body.agent)
+        if body.team:
+            # agent 团队（ADR 0121）：建群＝一条群容器会话（source='team'，列表可见，
+            # 永不跑轮次）加每个成员一条真实会话（ext_source='member'，不进列表，
+            # team_id 指回群容器）。成员是建群时刻全部可用的 agent 全量拉入，
+            # 通用 agent（agent=''）隐式在场、排第一。
+            gid = state.tasks.create_session(cwd, source=TEAM_SOURCE,
+                                             title=(body.title or "").strip() or TEAM_TITLE)
+            if any(getattr(body, name) is not None for name in _SESSION_SETTINGS_FIELDS):
+                rename_session(gid, body)
+            member_agents = [""]  # 通用 agent 隐式在场，排第一
+            for a in agents.available(cwd):
+                if a.get("name") and a["name"] not in member_agents:
+                    member_agents.append(a["name"])
+            for name in member_agents:
+                mid = state.tasks.create_session(cwd, title=name or TEAM_TITLE)
+                db.update_session(mid, agent=name, ext_source=MEMBER_EXT_SOURCE, team_id=gid)
+            return _session(gid)
+
+        # Regular session creation (existing behavior)
         session_id = state.tasks.create_session(cwd, title=(body.title or "").strip())
         body = body.model_copy(update={"flag": None})  # a new session starts unmarked (ADR 0056)
         # The settings the dialog chose go through the same handler the dialog
@@ -1548,6 +1574,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         """Soft-delete: the session goes to the recycle bin, from where the
         panel can restore it."""
         session = _session(session_id)
+        if session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：删群级联删全部成员会话；
+            # 群时间线行不删——回收站恢复后消息还在，彻底删除时才清。
+            for member in db.team_members(session_id):
+                await state.tasks.delete_session(member["id"])
         await state.tasks.delete_session(session_id)
         # The next message of its outside conversation starts a new session (ADR 0057).
         state.integrations.forget_session(session_id)
@@ -1567,9 +1598,14 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/sessions/{session_id}/restore")
     def restore_session(session_id: str):
-        if not db.get_session(session_id):
+        session = db.get_session(session_id)
+        if not session:
             raise HTTPException(404, "session not found")
         db.restore_session(session_id)
+        if session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：群回回收站时成员跟着回。
+            for member in db.team_members(session_id):
+                db.restore_session(member["id"])
         return {"ok": True}
 
     @api.delete("/trash/{session_id}")
@@ -1579,6 +1615,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         session = db.get_session(session_id)
         if not session or not session["deleted_at"]:
             raise HTTPException(404, "session not in the recycle bin")
+        if session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：彻底删群时成员会话与群时间线一起清。
+            for member in db.team_members(session_id):
+                db.purge_session(member["id"])
+            db.purge_team_messages(session_id)
         await state.tasks.delete_session(session_id)
         db.purge_session(session_id)
         return {"ok": True}
@@ -1635,6 +1676,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if body.attachments:
                 raise HTTPException(400, "a message with images needs text too")
             raise HTTPException(400, "the message is empty")
+        session = db.get_session(session_id)
+        if session and session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：群消息落群时间线，不创建轮次；
+            # 路由与接力是票 03/04 的事。
+            mid = db.add_team_message(session_id, "user", "", "", body.text.strip())
+            # A person's message clears any mark, follow-up and in progress too; a
+            # scheduled message (which does not come this way) leaves those (ADR 0056).
+            db.clear_flag(session_id)
+            return {"kind": "user", "team_message_id": mid, "task_id": "", "is_team": True}
         ids = _check_images(session_id, body.attachments) if body.attachments else []
         try:
             task_id = state.tasks.send(session_id, body.text.strip(), caller=body.caller.strip() or "panel",
@@ -1646,6 +1696,29 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         db.clear_flag(session_id)
         # waiting: an earlier turn is still going, so this message starts when that one ends
         return {"task_id": task_id, "waiting": state.tasks.is_waiting(task_id)}
+
+    @api.get("/sessions/{session_id}/team-messages")
+    def list_team_messages(session_id: str, after: int = 0):
+        """群时间线（ADR 0121）：建群以来的用户消息与成员回复，after 之后增量。"""
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "session not found")
+        return {"items": db.list_team_messages(session_id, after=after)}
+
+    @api.get("/sessions/{session_id}/team-members")
+    def list_team_members(session_id: str):
+        """群成员（ADR 0121）：通用 agent（agent=''）排第一，每个成员带 agent brief。"""
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "session not found")
+        cwd = session["cwd"]
+        cache: dict = {}
+        items = []
+        for member in db.team_members(session_id, deleted=False):
+            items.append({"session_id": member["id"], "agent": member["agent"],
+                          "team_id": session_id, "ext_source": MEMBER_EXT_SOURCE,
+                          **_agent_brief(cwd, member["agent"], cache)})
+        return {"items": items}
 
     # -- images (ADR 0053) ----------------------------------------------------
     @api.post("/attachments")

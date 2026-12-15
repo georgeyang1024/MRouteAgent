@@ -1420,3 +1420,12 @@ button.thumb:hover { filter: brightness(0.94); }
 .agent-limits { border: 1px solid var(--border); border-radius: 8px; margin: 6px 0; }
 .agent-limits .hint { padding: 6px 12px 0; }
 .agent-limits .kv-row.limit-hit .kv-val { color: var(--warn); }
+
+/* agent 团队群时间线（票 02）：用户消息右对齐，成员回复左对齐带发言人；不画工具调用 */
+.team-timeline { max-width: 900px; margin: 0 auto; }
+.team-row { margin: 0 0 16px; }
+.team-row.team-user { display: flex; justify-content: flex-end; }
+.team-row.team-user .bubble.user { margin-left: 0; max-width: 85%; }
+.team-row.team-reply .bubble.assistant { max-width: 85%; }
+.team-speaker { margin-bottom: 2px; }
+.team-notice { text-align: center; margin: 8px 0; }

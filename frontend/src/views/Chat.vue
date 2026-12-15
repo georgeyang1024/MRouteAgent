@@ -12,6 +12,7 @@ import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceCloc
 import ChatTurn from '../components/ChatTurn.vue'
 import CopyMenu from '../components/CopyMenu.vue'
 import DiffModal from '../components/DiffModal.vue'
+import MarkdownView from '../components/MarkdownView.vue'
 import DirPicker from '../components/DirPicker.vue'
 import ImageThumb from '../components/ImageThumb.vue'
 import PromptSections from '../components/PromptSections.vue'
@@ -27,6 +28,8 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
   completionList as agentCompletionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
+import { isTeamChoice, isTeamSession, mergeSessions, mergeTeamMessages, teamAfter, teamCreateBody, teamOptions,
+  teamRows, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -132,7 +135,12 @@ loadUnreadDone()
 
 async function loadList() {
   try {
-    list.value = await api.get('/sessions?' + new URLSearchParams({ source: 'chat', limit: 100 }))
+    // 群容器是 source='team' 的会话，跟普通对话一起出现在左边（成员会话由服务端隐藏）。
+    const [chat, team] = await Promise.all([
+      api.get('/sessions?' + new URLSearchParams({ source: 'chat', limit: 100 })),
+      api.get('/sessions?' + new URLSearchParams({ source: 'team', limit: 100 })),
+    ])
+    list.value = { ...chat, total: chat.total + team.total, items: mergeSessions(chat.items, team.items) }
   } catch (e) {
     error.value = e.message
   }
@@ -378,7 +386,8 @@ watch(() => form.cwd, () => {
 })
 
 async function createSession() {
-  const useAgent = form.agent && form.agent !== MAIN_AGENT_NAME
+  const isTeam = isTeamChoice(form.agent)
+  const useAgent = !isTeam && form.agent && form.agent !== MAIN_AGENT_NAME
   if (!useAgent && !form.choice) return // the system's choice has not arrived yet
   formError.value = ''
   const body = { cwd: form.cwd.trim() }
@@ -403,7 +412,8 @@ async function createSession() {
     }
   }
   try {
-    const created = await api.post('/sessions', body)
+    // 建群：不带 agent，模型/开关/限额照常随 body 发给服务端。
+    const created = await api.post('/sessions', teamCreateBody(body, isTeam))
     creating.value = false
     // A title typed in the dialog becomes the first message's draft: it says
     // what the conversation is about, so it starts in the editor, ready to send.
@@ -436,6 +446,49 @@ const scroller = ref(null)
 let trace = null // the session's trace subscription (traceStream.js)
 // The stream has been down for a few seconds; the header says so (ADR 0048).
 const streamDown = ref(false)
+
+// -- agent 团队群时间线（票 02）------------------------------------------------
+// 群容器不跑轮次，没有 trace 可跟；时间线由 GET team-messages 拉，2.5 秒增量轮询一次。
+// 真正的实时事件流是票 05 的事。
+const isTeam = computed(() => isTeamSession(session.value))
+const teamItems = ref([])
+const teamMembers = ref([])
+const teamError = ref('')
+const teamRowsView = computed(() => teamRows(teamItems.value, teamMembers.value, { general: t('chat.teamGeneral') }))
+let teamTimer = null
+let teamSeq = 0
+async function loadTeam(incremental = false) {
+  const sid = props.id
+  if (!sid || !isTeam.value) return
+  const seq = ++teamSeq
+  const after = incremental ? teamAfter(teamItems.value) : 0
+  try {
+    const [timeline, members] = await Promise.all([
+      api.get(`/sessions/${sid}/team-messages${incremental ? '?after=' + after : ''}`),
+      !incremental && !teamMembers.value.length ? api.get(`/sessions/${sid}/team-members`) : Promise.resolve(null),
+    ])
+    if (seq !== teamSeq || sid !== props.id) return
+    const merged = mergeTeamMessages(teamItems.value, timeline.items || [])
+    const grew = merged.length !== teamItems.value.length
+    teamItems.value = merged
+    if (members) teamMembers.value = members.items || []
+    teamError.value = ''
+    if (grew) nextTick(() => stickToBottom(true))
+  } catch (e) {
+    if (seq === teamSeq) teamError.value = e.message
+  }
+}
+function stopTeamPoll() {
+  clearInterval(teamTimer)
+  teamTimer = null
+  teamSeq++
+}
+function startTeamPoll() {
+  stopTeamPoll()
+  if (!isTeam.value) return
+  loadTeam(false)
+  teamTimer = setInterval(() => loadTeam(true), 2500)
+}
 
 // -- following the stored trace -----------------------------------------------
 // traceStream.js pages through the backlog (the server caps one batch at 500
@@ -589,6 +642,9 @@ const agentOptions = computed(() => [
     error: (a.errors || []).join('; '), notes: a.notes || [],
   })),
 ])
+// 只有新建对话下拉多一项建群入口；胶囊、@ 补全和设置弹窗的 agent 列表不变。
+const dialogAgentOptions = computed(() => teamOptions(agentOptions.value, t('chat.teamName')))
+const useDialogAgent = computed(() => !!form.agent && form.agent !== MAIN_AGENT_NAME && !isTeamChoice(form.agent))
 // The same line in the "@" list and the chip popup: a defined model, or the
 // system setting for the main agent (which has no model of its own).
 function agentListModel(a) {
@@ -1972,6 +2028,10 @@ function onEvent(ev) {
 
 async function open() {
   stopStream()
+  stopTeamPoll()
+  teamItems.value = []
+  teamMembers.value = []
+  teamError.value = ''
   saveCurrentScroll() // the outgoing session's position, before it is dropped
   saveDraft(activeSid, draft.value, doneImages()) // the outgoing session's unsent text and images
   activeSid = props.id || ''
@@ -2020,7 +2080,10 @@ async function open() {
     tuneAfterOpen = ''
   }
   if (session.value) {
-    startStream(props.id)
+    if (isTeam.value) { // 群时间线不跟 trace；群容器没有轮次
+      loadingHistory.value = false
+      startTeamPoll()
+    } else startStream(props.id)
     loadActivity()
   } else loadingHistory.value = false // nothing to load: show the empty state
 }
@@ -2170,6 +2233,7 @@ onUnmounted(() => {
   saveDraft(props.id || '', draft.value, doneImages()) // leaving the tab: the text and images stay with the session
   setAttached([])
   stopStream()
+  stopTeamPoll()
   stopAll?.()
   clearInterval(tick)
   clearTimeout(listTimer)
@@ -2300,6 +2364,10 @@ async function send(text = draft.value.trim()) {
   if (voice.phase) return // 录音、识别期间不发
   const images = attached.value
   if (!text && !images.length) return
+  if (isTeam.value && images.length) {
+    composerNote.value = { text: t('chat.teamImagesHint') }
+    return // 群时间线这版只存文字，不把图片悄悄丢掉
+  }
   if (images.length) {
     const note = imageNote(text, images)
     if (note) {
@@ -2332,7 +2400,8 @@ async function send(text = draft.value.trim()) {
     reconcileClientTask(sent.task_id, props.id)
     for (const a of images) dropItem(a)
     composerNote.value = null
-    await loadSession()
+    if (isTeam.value) await loadTeam(true) // 后端自动落群时间线，刷新增量
+    else await loadSession()
     stickToBottom(true)
     error.value = ''
   } catch (e) {
@@ -2554,8 +2623,12 @@ function vanishToTrash(sid) {
 }
 
 async function removeById(sid) {
-  // no confirmation: the delete is soft, the session goes to the recycle bin
+  // 普通会话是软删除，不打断；删群会级联带走成员会话，先问一次。
+  const target = list.value.items.find((s) => s.id === sid)
   closeCtx() // close the menu first: the item animates away, the button must not linger
+  if (isTeamSession(target)) {
+    if (!(await askConfirm({ tone: 'danger', title: t('chat.teamDeleteTitle'), message: t('chat.teamDeleteText') }))) return
+  }
   await vanishToTrash(sid)
   try {
     await api.del('/sessions/' + sid)
@@ -2681,8 +2754,10 @@ async function confirmPurge() {
               <div class="title">{{ s.title || t('chat.untitled') }}</div>
               <div class="meta">
                 <span v-if="s.marker" class="sess-marker">{{ s.marker }}</span>
+                <!-- 群容器占一条普通会话，位置同 agent 胶囊；成员会话由服务端从列表隐藏 -->
+                <span v-if="isTeamSession(s)" class="agent-chip team-badge" :title="t('chat.teamName')">{{ t('chat.teamName') }}</span>
                 <!-- 本对话的 agent（ADR 0116）：列表行同款胶囊，主 agent 不显示，坏了转红 -->
-                <span v-if="s.agent" class="agent-chip" :class="{ err: s.agent_info && s.agent_info.status !== 'ok' }" :title="s.agent_info?.name || s.agent">
+                <span v-else-if="s.agent" class="agent-chip" :class="{ err: s.agent_info && s.agent_info.status !== 'ok' }" :title="s.agent_info?.name || s.agent">
                   <span class="nm">{{ (s.agent_info?.icon || '🤖') + ' ' + chipName(s.agent_info?.name || s.agent) + (s.agent_info && s.agent_info.status !== 'ok' ? ' ⚠' : '') }}</span>
                 </span>
                 <span class="tok-pct"><UiIcon name="message" :size="12" /> {{ t('chat.turnsCount', { n: s.turns }) }}</span>
@@ -2739,10 +2814,29 @@ async function confirmPurge() {
               </button>
             </transition>
           </div>
-          <div v-if="loadingHistory" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
-          <p v-if="!loadingHistory && !turns.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
-          <template v-if="!loadingHistory">
-          <ChatTurn v-for="turn in turns" :key="turn.task.id" :turn="turn" :live="live" @diff="openDiff" />
+          <!-- agent 团队（票 02）：群时间线是投影，只画用户消息和成员回复，不渲染 trace/工具调用 -->
+          <div v-if="isTeam" class="team-timeline">
+            <p v-if="teamError" class="error-text small">{{ teamError }}</p>
+            <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
+            <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="'team-' + row.kind">
+              <template v-if="row.kind === 'user'">
+                <div class="bubble user"><MarkdownView :text="row.text" /></div>
+              </template>
+              <template v-else-if="row.kind === 'notice'">
+                <p class="team-notice muted small">{{ row.text }}</p>
+              </template>
+              <template v-else>
+                <div class="team-speaker"><span class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span></div>
+                <div class="bubble assistant"><MarkdownView :text="row.text" /></div>
+              </template>
+            </div>
+          </div>
+          <template v-else>
+            <div v-if="loadingHistory" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
+            <p v-if="!loadingHistory && !turns.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
+            <template v-if="!loadingHistory">
+            <ChatTurn v-for="turn in turns" :key="turn.task.id" :turn="turn" :live="live" @diff="openDiff" />
+            </template>
           </template>
         </div>
 
@@ -2900,7 +2994,7 @@ async function confirmPurge() {
               </div>
             </div>
             <!-- agent 胶囊（spec 0116）：始终在模型下拉左边，主 agent 时灰态，点开与 @ 同一份列表 -->
-            <div ref="agentSlot" class="agent-slot">
+            <div v-if="!isTeam" ref="agentSlot" class="agent-slot">
               <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
                       aria-haspopup="menu" :aria-expanded="agentMenu" @click="openAgentMenu">
                 <span class="nm">{{ agentLabel }}</span>
@@ -2916,7 +3010,7 @@ async function confirmPurge() {
               </div>
             </div>
             <!-- 用 div 不用 label：label 会把点击转发到选框，点缓存命中率会误开下拉 -->
-            <div class="model-pick" :title="t('chat.sessionModel')">
+            <div class="model-pick" :title="isTeam ? t('chat.teamModelHint') : t('chat.sessionModel')">
               <span class="small muted">{{ t('chat.modelLabel') }}</span>
               <UiSelect
                 class="session-model"
@@ -2978,11 +3072,11 @@ async function confirmPurge() {
       <div class="row" style="margin-bottom: 14px; align-items: flex-start">
         <label class="field" :title="t('chat.agentPickHint')" style="flex: 0 1 33.33%; min-width: 0; margin: 0">
           <span>{{ t('chat.agentLabel') }}</span>
-          <select v-model="form.agent" @change="loadAgentPreview(form.agent, form.cwd.trim())">
-            <option v-for="a in agentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
+          <select v-model="form.agent" @change="form.agent !== TEAM_VALUE && loadAgentPreview(form.agent, form.cwd.trim())">
+            <option v-for="a in dialogAgentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
           </select>
         </label>
-        <label v-if="form.agent === MAIN_AGENT_NAME" class="field" :title="t('chat.sessionModel')" style="flex: 1; min-width: 0; margin: 0">
+        <label v-if="!useDialogAgent" class="field" :title="t('chat.sessionModel')" style="flex: 1; min-width: 0; margin: 0">
           <span>{{ t('chat.modelLabel') }}</span>
           <UiSelect
             v-model="form.choice"
@@ -2999,7 +3093,8 @@ async function confirmPurge() {
           />
         </label>
       </div>
-      <template v-if="form.agent !== MAIN_AGENT_NAME">
+      <p v-if="isTeamChoice(form.agent)" class="hint" style="margin: -6px 0 10px">{{ t('chat.teamPickHint') }}</p>
+      <template v-if="useDialogAgent">
         <p v-if="agentPreview && agentPreview.brief?.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
           ⚠ {{ agentPreview.brief?.error || t('chat.agentInvalid') }}
         </p>
@@ -3258,7 +3353,8 @@ async function confirmPurge() {
       </label>
       <!-- 本对话的 agent（spec 0116 §6）：选了 agent 时开关与限额由它的配置接管，
            下面只列实际配置卡片；选回 main 恢复原表单。换下拉即换 agent（下一轮生效）。 -->
-      <label class="field" :title="t('chat.agentPickHint')">
+      <!-- 群聊不能切成单聊 agent（ADR 0121 v1 边界） -->
+      <label v-if="!isTeam" class="field" :title="t('chat.agentPickHint')">
         <span>{{ t('chat.agentLabel') }}</span>
         <select :value="session.agent || MAIN_AGENT_NAME" @change="tuneAgent($event)">
           <option v-for="a in agentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>

@@ -30,6 +30,19 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+-- Team messages (spec 0121): user messages and member replies in group chats.
+-- Each row is one message in a group conversation; user messages have kind='user',
+-- member replies have kind='reply' or kind='notice'. Speaker is the agent name.
+CREATE TABLE IF NOT EXISTS team_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'user',  -- 'user' | 'reply' | 'notice'
+  speaker TEXT NOT NULL DEFAULT '',   -- agent name (empty for user messages)
+  task_id TEXT NOT NULL DEFAULT '',   -- task id if from a member turn, else ''
+  text TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at);
 CREATE TABLE IF NOT EXISTS providers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -121,6 +134,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   flag TEXT NOT NULL DEFAULT '',
   ext_source TEXT NOT NULL DEFAULT '',
   ext_conversation TEXT NOT NULL DEFAULT '',
+  -- agent 团队（ADR 0121）：成员会话存群容器的 id；群容器自身为 ''。
+  team_id TEXT NOT NULL DEFAULT '',
   options TEXT NOT NULL DEFAULT '{}',
   messages TEXT NOT NULL DEFAULT '[]',
   created_at REAL NOT NULL,
@@ -523,6 +538,9 @@ class Database:
         # The mark status the user set by hand (ADR 0056): '', in_progress, follow_up, done, cancelled or cleared.
         if session_cols and "flag" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN flag TEXT NOT NULL DEFAULT ''")
+        # agent 团队（ADR 0121）：成员会话指向群容器的 id。
+        if session_cols and "team_id" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN team_id TEXT NOT NULL DEFAULT ''")
         # The outside conversation an integration session belongs to (ADR 0057); '' for every other session.
         if session_cols and "ext_source" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN ext_source TEXT NOT NULL DEFAULT ''")
@@ -582,6 +600,20 @@ class Database:
         # The completion id each call was answered with, to match Magpie's request log (ADR 0105).
         if usage_cols and "response_id" not in usage_cols:
             self._conn.execute("ALTER TABLE model_usage ADD COLUMN response_id TEXT NOT NULL DEFAULT ''")
+
+        # Team messages table (spec 0121): add if missing for existing databases.
+        tm_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_messages)")]
+        if "id" not in tm_cols:
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS team_messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL DEFAULT 'user',
+              speaker TEXT NOT NULL DEFAULT '',
+              task_id TEXT NOT NULL DEFAULT '',
+              text TEXT NOT NULL DEFAULT '',
+              created_at REAL NOT NULL
+            )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at)")
         # A delivered turn's wall-clock time, which the "delivery" order ranks
         # by (ADR 0052); rows written before it carry 0 and stay out.
         delivery_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(model_delivery)")]
@@ -957,6 +989,34 @@ class Database:
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.execute(f"UPDATE sessions SET {cols} WHERE id = ?", (*fields.values(), session_id))
 
+    # -- agent 团队群聊（ADR 0121） -----------------------------------------
+    # 群容器是一条 source='team' 的会话行；每个成员一条真实会话（ext_source='member'，
+    # team_id 指向群容器）。群时间线只存用户消息与成员最终回复。
+    def add_team_message(self, group_id: str, kind: str, speaker: str, task_id: str, text: str) -> int:
+        """群里的一条消息：用户消息 kind='user'（speaker 空）、成员回复 kind='reply'、
+        系统提示 kind='notice'。返回自增 id，供前端增量拉取。"""
+        row = self.one(
+            "INSERT INTO team_messages (group_id, kind, speaker, task_id, text, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            (group_id, kind, speaker, task_id, text, time.time()))
+        return int(row["id"])
+
+    def list_team_messages(self, group_id: str, after: int = 0) -> list[dict]:
+        return self.all(
+            "SELECT id, kind, speaker, task_id, text, created_at FROM team_messages "
+            "WHERE group_id = ? AND id > ? ORDER BY id", (group_id, max(0, int(after))))
+
+    def team_members(self, group_id: str, deleted: bool | None = None) -> list[dict]:
+        """群里的成员会话（建群顺序即通用 agent 在前）；deleted=None 全部（级联删除用），
+        False 只看在世的。"""
+        sql = "SELECT id, agent, deleted_at FROM sessions WHERE team_id = ?"
+        if deleted is False:
+            sql += " AND deleted_at IS NULL"
+        return self.all(sql + " ORDER BY created_at, id", (group_id,))
+
+    def purge_team_messages(self, group_id: str) -> None:
+        self.execute("DELETE FROM team_messages WHERE group_id = ?", (group_id,))
+
     # -- system prompt versions and snapshots (ADR 0110) --------------------
     # The prompt a session's turns use is a stored version of the composed
     # prompt, refreshed when the cache is gone anyway: a session without a
@@ -1105,12 +1165,14 @@ class Database:
             "s.ext_source, s.ext_conversation, COALESCE(c.source_name, '') AS ext_source_name "
             "FROM sessions s LEFT JOIN integration_conversations c "
             "ON c.source = s.ext_source AND c.conversation = s.ext_conversation "
-            "WHERE s.deleted_at IS NOT NULL ORDER BY s.deleted_at DESC LIMIT ? OFFSET ?",
+            "WHERE s.deleted_at IS NOT NULL AND s.team_id = '' "
+            "ORDER BY s.deleted_at DESC LIMIT ? OFFSET ?",
             (limit, offset),
         )
 
     def count_trash(self) -> int:
-        return self.one("SELECT COUNT(*) AS n FROM sessions WHERE deleted_at IS NOT NULL")["n"]
+        # 成员会话不单独进回收站：随群容器一起级联（ADR 0121）。
+        return self.one("SELECT COUNT(*) AS n FROM sessions WHERE deleted_at IS NOT NULL AND team_id = ''")["n"]
 
     def list_session_events(self, session_id: str, after: int = 0, limit: int = 500) -> list[dict]:
         # Cap a single fetch so a long session cannot pull the whole trace at once;
