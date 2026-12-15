@@ -1002,9 +1002,22 @@ class Database:
         return int(row["id"])
 
     def list_team_messages(self, group_id: str, after: int = 0) -> list[dict]:
-        return self.all(
-            "SELECT id, kind, speaker, task_id, text, created_at FROM team_messages "
-            "WHERE group_id = ? AND id > ? ORDER BY id", (group_id, max(0, int(after))))
+        """群时间线；带 task_id 的行附上那一轮的 started_at/finished_at/models/tool_calls，
+        供群视图画回复气泡下的一行信息（耗时/模型/工具数）。轮次已被清理时为 None。"""
+        rows = self.all(
+            "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, "
+            "t.started_at, t.finished_at, t.models, t.tool_calls "
+            "FROM team_messages tm LEFT JOIN tasks t ON t.id = tm.task_id "
+            "WHERE tm.group_id = ? AND tm.id > ? ORDER BY tm.id",
+            (group_id, max(0, int(after))))
+        items = []
+        for row in rows:
+            item = {k: row[k] for k in ("id", "kind", "speaker", "task_id", "text", "created_at")}
+            item["task"] = ({"started_at": row["started_at"], "finished_at": row["finished_at"],
+                             "models": row["models"], "tool_calls": row["tool_calls"]}
+                            if row["task_id"] else None)
+            items.append(item)
+        return items
 
     def team_members(self, group_id: str, deleted: bool | None = None) -> list[dict]:
         """群里的成员会话（建群顺序即通用 agent 在前）；deleted=None 全部（级联删除用），

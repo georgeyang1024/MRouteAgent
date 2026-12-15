@@ -69,10 +69,32 @@ test('teamRows names general and member replies, and leaves user messages unname
     { agent: '', name: '👥 agent团队', icon: '🤖' },
     { agent: 'writer', name: '📝 writer', icon: '📝' },
   ], { general: '通用 agent' })
-  assert.deepEqual(rows.map((r) => r.name), ['', '📝 writer', '通用 agent', ''])
+  // 错误气泡落在出错成员的位置：通用成员的错误也署名通用 agent
+  assert.deepEqual(rows.map((r) => r.name), ['', '📝 writer', '通用 agent', '通用 agent'])
   assert.equal(rows[1].icon, '📝')
   assert.equal(rows[1].task_id, 'rcpt_1')
   assert.equal(rows[2].icon, '🤖')
   // 成员列表还没到时 speaker 原文兜底，而不是空名
   assert.equal(teamRows([{ id: 1, kind: 'reply', speaker: 'writer', text: 'x' }], [], {})[0].name, 'writer')
+  // 点名成员的错误气泡显示该成员的名字
+  assert.equal(teamRows([{ id: 5, kind: 'notice', speaker: 'writer', text: 'boom' }], [
+    { agent: 'writer', name: '📝 writer', icon: '📝' },
+  ], { general: '通用 agent' })[0].name, '📝 writer')
+})
+
+test('a reply bubble carries one meta line (duration, model, tools) from its task row', () => {
+  const reply = (task) => teamRows([{ id: 5, kind: 'reply', speaker: '', text: 'x', task }], [], [])[0]
+  assert.deepEqual(reply({ started_at: 100, finished_at: 103.5, models: '["fake/m"]', tool_calls: 2 }).meta,
+    { seconds: 3.5, model: 'fake/m', tools: 2 })
+  // 轮次没跑完或已被清理：没有这一行，不编数字
+  assert.equal(reply(null).meta, null)
+  assert.equal(reply({ started_at: 100, finished_at: null, models: '[]', tool_calls: 0 }).meta, null)
+  // 错误气泡不带这一行；模型标签是坏 JSON 时只丢模型那一项
+  const notice = teamRows([{ id: 6, kind: 'notice', speaker: '', text: 'boom',
+    task: { started_at: 1, finished_at: 2, models: '[]', tool_calls: 1 } }], [], [])[0]
+  assert.equal(notice.meta, null)
+  assert.deepEqual(reply({ started_at: 1, finished_at: 2, models: 'oops', tool_calls: 1 }).meta,
+    { seconds: 1, model: '', tools: 1 })
+  // 多个模型标签（failover）都列出来
+  assert.equal(reply({ started_at: 1, finished_at: 2, models: '["a","b"]', tool_calls: 0 }).meta.model, 'a, b')
 })

@@ -49,20 +49,35 @@ export function mergeTeamMessages(items, incoming) {
   return [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id))
 }
 
-// 时间线的显示行：用户消息不署名；成员回复查成员表的名字与图标，
-// 通用成员（agent=''）用通用 agent 的名字；成员还没取到时退回 speaker 原文。
+// 回复气泡下的一行信息（耗时/模型/工具数）：来自群时间线行附带的任务行；
+// 轮次还没跑完或已被清理时没有可画的数据，返回 null 隐藏这一行。
+function teamTaskMeta(raw) {
+  if (!raw || !raw.started_at || !raw.finished_at) return null
+  let model = ''
+  try {
+    const names = JSON.parse(raw.models || '[]')
+    if (Array.isArray(names)) model = names.filter(Boolean).join(', ')
+  } catch { /* 坏数据就不显示模型，不拦其它两项 */ }
+  return { seconds: Math.max(0, Number(raw.finished_at) - Number(raw.started_at)),
+    model, tools: Number(raw.tool_calls) || 0 }
+}
+
+// 时间线的显示行：用户消息不署名；成员回复与成员位置的错误气泡查成员表的
+// 名字与图标，通用成员（agent=''）用通用 agent 的名字；成员还没取到时退回 speaker 原文。
 export function teamRows(items, members, labels) {
   const byAgent = new Map((members || []).map((m) => [m.agent || '', m]))
   const general = labels?.general || MAIN_AGENT_NAME
   return mergeTeamMessages(items).map((m) => {
     const speaker = m.speaker || ''
     const member = byAgent.get(speaker)
-    // 用户消息和系统提示不署名；回复才有发言人，通用成员用通用 agent 的名字。
-    const name = m.kind !== 'reply' && !speaker ? ''
+    // 回复和错误气泡都署名（错误气泡落在出错成员的位置）；用户消息不署名。
+    const named = m.kind === 'reply' || m.kind === 'notice'
+    const name = !named && !speaker ? ''
       : member ? (member.agent ? (member.name || member.agent) : general) : (speaker || general)
     return {
       id: m.id, kind: m.kind, text: m.text || '', task_id: m.task_id || '',
       speaker, name,
+      meta: m.kind === 'reply' ? teamTaskMeta(m.task) : null,
       icon: member?.icon || '🤖', created_at: m.created_at || 0,
     }
   })

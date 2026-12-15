@@ -2822,12 +2822,18 @@ async function confirmPurge() {
               <template v-if="row.kind === 'user'">
                 <div class="bubble user"><MarkdownView :text="row.text" /></div>
               </template>
-              <template v-else-if="row.kind === 'notice'">
-                <p class="team-notice muted small">{{ row.text }}</p>
-              </template>
+              <!-- 成员回复与成员位置的错误气泡都署名；回复下面还有一行信息（票 03） -->
               <template v-else>
                 <div class="team-speaker"><span class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span></div>
-                <div class="bubble assistant"><MarkdownView :text="row.text" /></div>
+                <div v-if="row.kind === 'notice'" class="bubble team-error"><MarkdownView :text="row.text" /></div>
+                <template v-else>
+                  <div class="bubble assistant"><MarkdownView :text="row.text" /></div>
+                  <div v-if="row.meta" class="team-meta note">
+                    <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(row.meta.seconds) }}</span>
+                    <span v-if="row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ row.meta.model }}</span></span>
+                    <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: row.meta.tools }) }}</span>
+                  </div>
+                </template>
               </template>
             </div>
           </div>

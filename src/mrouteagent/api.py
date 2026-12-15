@@ -27,7 +27,7 @@ from . import activity
 from . import prices
 from . import terminal
 from .assistant import ASSISTANT_CALLER
-from .db import LastAdminError
+from .db import FINAL_STATUSES, LastAdminError
 from .tools import bgshell
 from .agent import compaction_threshold, model_label, session_options, system_instructions_file, turn_options
 from .auth import WRITE_METHODS, extract_token
@@ -54,6 +54,40 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 TEAM_SOURCE = "team"
 TEAM_TITLE = "👥 agent团队"
 MEMBER_EXT_SOURCE = "member"
+
+# 群时间线里没有错误文本时的兜底文案（失败、已取消、超限无结论）。
+_TEAM_NOTICE_TEXT = {"failed": "The turn failed.", "cancelled": "The turn was cancelled.",
+                     "over_limit": "The turn reached its limit without a conclusion.",
+                     "succeeded": "The turn ended without a reply."}
+
+
+def team_timeline_listener(db):
+    """群时间线回流（ADR 0121，票 03）：挂在 tasks.listeners 上（先例：接入的
+    on_trace），成员会话的聊天轮到终态时把结果写回它所属的群。
+
+    反查只认 member 会话：source='chat' 且 team_id 指向群容器（普通对话会话的
+    team_id 为空，不写任何群时间线）。compaction 等非聊天轮不进群时间线。"""
+
+    def on_trace(receipt: str, type_: str, data: dict) -> None:
+        if type_ != "status" or data.get("status") not in FINAL_STATUSES:
+            return
+        task = db.get_task(receipt)  # _finish 先落库后 emit，这里读到的就是终态
+        if task is None or task["mode"] != "chat":
+            return
+        session = db.get_session(task["session_id"])
+        if (not session or session["deleted_at"] or session["source"] != "chat"
+                or not session["team_id"]):
+            return
+        result = (task.get("result") or "").strip()
+        error = (task.get("error") or "").strip()
+        # 成功、超限有结论（部分结论）是回复；失败、已取消、超限无结论是错误气泡。
+        if task["status"] in ("succeeded", "over_limit") and result:
+            kind, text = "reply", result
+        else:
+            kind, text = "notice", error or _TEAM_NOTICE_TEXT.get(task["status"], task["status"])
+        db.add_team_message(session["team_id"], kind, session["agent"] or "", receipt, text)
+
+    return on_trace
 
 
 def normalize_origin(value: str) -> str:
@@ -1678,13 +1712,26 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(400, "the message is empty")
         session = db.get_session(session_id)
         if session and session["source"] == TEAM_SOURCE:
-            # agent 团队（ADR 0121）：群消息落群时间线，不创建轮次；
-            # 路由与接力是票 03/04 的事。
-            mid = db.add_team_message(session_id, "user", "", "", body.text.strip())
+            # agent 团队（ADR 0121，票 03）：消息原样落群时间线（@ 保留不剔除，
+            # 解析点名是票 04），再投给通用成员会话跑一轮；轮次终态由
+            # team_timeline_listener 把回复/错误写回群时间线。
+            text = body.text.strip()
+            general = next((m for m in db.team_members(session_id, deleted=False) if not m["agent"]), None)
+            if general is None:
+                # 建群时通用成员一定在；真缺了就报错，别落一条永远没有回复的消息。
+                raise HTTPException(409, "this team has no general member session")
+            ids = _check_images(general["id"], body.attachments) if body.attachments else []
+            mid = db.add_team_message(session_id, "user", "", "", text)
             # A person's message clears any mark, follow-up and in progress too; a
             # scheduled message (which does not come this way) leaves those (ADR 0056).
             db.clear_flag(session_id)
-            return {"kind": "user", "team_message_id": mid, "task_id": "", "is_team": True}
+            try:
+                task_id = state.tasks.send(general["id"], text, caller=body.caller.strip() or "panel",
+                                           interrupt=body.interrupt, attachments=ids)
+            except LookupError as e:
+                raise HTTPException(404, str(e)) from e
+            return {"kind": "user", "team_message_id": mid, "task_id": task_id, "is_team": True,
+                    "waiting": state.tasks.is_waiting(task_id)}
         ids = _check_images(session_id, body.attachments) if body.attachments else []
         try:
             task_id = state.tasks.send(session_id, body.text.strip(), caller=body.caller.strip() or "panel",

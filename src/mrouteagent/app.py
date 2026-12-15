@@ -14,7 +14,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import asr, prices
 from .agent import Agent
-from .api import build_api
+from .api import build_api, team_timeline_listener
 from .auth import extract_token
 from .assistant import AssistantManager
 from .db import Database, default_data_dir
@@ -59,6 +59,9 @@ class State:
         # 语音输入的本机识别器（ADR 0060）：模型下载由 `mrouteagent serve` 在启动时触发，测试里不下载。
         self.asr = asr.Engine(str(self.db.path))
         self.tasks = TaskManager(self.db, self.agent)
+        # 群时间线回流（ADR 0121，票 03）：成员会话的轮次到终态时，把最终回复
+        # 或错误写回它所属的群；普通对话会话的轮次不写（team_id 为空）。
+        self.tasks.listeners.append(team_timeline_listener(self.db))
         # A run_then shell's result goes through the ordinary send path, like a
         # scheduled task's prompt does (ADR 0117).
         bgshell.deliver = self.tasks.send

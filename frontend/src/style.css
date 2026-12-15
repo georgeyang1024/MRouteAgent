@@ -1429,3 +1429,6 @@ button.thumb:hover { filter: brightness(0.94); }
 .team-row.team-reply .bubble.assistant { max-width: 85%; }
 .team-speaker { margin-bottom: 2px; }
 .team-notice { text-align: center; margin: 8px 0; }
+.team-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 2px; }
+.team-row.team-notice { max-width: 85%; }
+.bubble.team-error { background: var(--err-bg); border: 1px solid color-mix(in srgb, var(--err) 35%, transparent); color: var(--err); }
