@@ -595,12 +595,16 @@ def render_transcript(messages: list[dict], cap: int | None) -> str:
 
 class Agent:
     def __init__(self, db: Database, scheduler: Scheduler, downstream: DownstreamManager | None = None,
-                 http_client: httpx.AsyncClient | None = None, project_mcp=None):
+                 http_client: httpx.AsyncClient | None = None, project_mcp=None, http_owner=None):
         self.db = db
         self.scheduler = scheduler
         self.downstream = downstream
         self.project_mcp = project_mcp
         self.http = http_client
+        # The owner of the shared HTTP client (app.State): when a call ends in
+        # httpx.PoolTimeout the pool is wedged for good, and only the owner can
+        # replace the client (see _note_pool_wedge).
+        self.http_owner = http_owner
         # The TaskManager attaches itself here after construction (avoids a
         # circular import); the task tools reach the queue through it.
         self.manager: Any = None
@@ -609,6 +613,16 @@ class Agent:
         self.assistant: Any = None
         self.store = attachments.Store(db)  # the image files and rows (ADR 0053)
         self.memory = memory.Memory(db.path)  # memory entries (ADR 0054)
+
+    def _note_pool_wedge(self, e: llm.LLMError) -> None:
+        """A call ended in httpx.PoolTimeout: the shared client's pool never
+        granted a connection and does not clear by itself, so every following
+        call would fail the same way (this is how a turn can spin on timeouts
+        while the panel's model test, on a fresh client, keeps succeeding).
+        The owner replaces the client, and the next attempt starts on a fresh
+        pool."""
+        if e.pool and self.http_owner is not None:
+            self.http_owner.reset_http()
 
     @staticmethod
     def _selected_agent(session: dict | None, task: dict | None) -> tuple[str, str]:
@@ -1374,6 +1388,7 @@ class Agent:
                     images=images,
                 )
             except llm.LLMError as e:
+                self._note_pool_wedge(e)
                 emit("delta", {"kind": "reset", "text": ""})  # drop whatever was streamed from the failed call
                 if pinned_id:  # no failover on a pinned model: retry it alone
                     model = await self._retry_pinned(call_model, str(e), emit, retry, timeout=e.timeout,
@@ -1684,6 +1699,7 @@ class Agent:
                                       max_tokens=max_tokens, client=self.http,
                                       session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id)
             except llm.LLMError as e:
+                self._note_pool_wedge(e)
                 if pinned_id:  # a pinned model is retried alone, like the main loop
                     nxt = await self._retry_pinned(call_model, str(e), emit, retry or {}, timeout=e.timeout,
                                                    status=e.status)
@@ -1766,6 +1782,7 @@ class Agent:
                         max_tokens=max_tokens, client=self.http,
                         session_id=(self.db.get_task(task["id"]) or {}).get("session_id") or task["id"])
                 except llm.LLMError as e:
+                    self._note_pool_wedge(e)
                     if switches >= max_switches:
                         raise TaskFailed(f"Summary failed after {switches} switches: {e}") from None
                     switches += 1
