@@ -30,7 +30,7 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, mergeSessions, teamCreateBody, teamMemberEntries,
-  teamOptions, teamRows, teamRunCards, teamStreamApply, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
+  teamOptions, teamQueueView, teamRows, teamRunCards, teamStreamApply, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -460,6 +460,10 @@ const teamLoading = ref(false) // 首次 caught_up 之前不画半截历史
 const teamLive = ref(emptyTeamStreamState())
 const teamRowsView = computed(() => teamRows(teamLive.value.rows, teamMembers.value, { general: t('chat.teamGeneral') }))
 const teamRunView = computed(() => teamRunCards(teamLive.value, teamMembers.value, { general: t('chat.teamGeneral') }))
+// 排队列表（票 06）：待处理消息由服务端判定，前端只画 @ 标记与操作按钮。
+const teamQueue = computed(() => teamQueueView(teamLive.value, teamMembers.value))
+const teamBusy = computed(() => (teamLive.value.members || []).some((m) => m?.task && ['running', 'queued'].includes(m.task.status)))
+const teamCompacting = computed(() => (teamLive.value.members || []).some((m) => m?.task?.mode === 'compact' && m.task.status === 'running'))
 const TEAM_BATCH = 500
 let teamStream = null // followTrace 订阅，和单聊的 trace 分开
 
@@ -2408,6 +2412,7 @@ const turns = computed(() => {
   }
   return out
 })
+// 群容器自己不跑轮：它的停止按钮跟着成员轮状态亮，composer 的排队字样照旧只看普通会话。
 const busy = computed(() => turns.value.some((turn) => turn.running))
 // Re-evaluate the pinned pill whenever the rendered turns change, and settle
 // the scroll position once this session's rows are on screen (they may still
@@ -2541,9 +2546,38 @@ function onKey(e) {
   }
 }
 // Stops the turn in progress only; messages waiting behind it then go ahead.
+// In a team the stop button stops the whole group: running member turns are
+// cancelled, queued ones removed and relay jobs cleared (票 06).
 async function stop() {
-  for (const turn of turns.value) if (turn.running) await api.post(`/tasks/${turn.task.id}/cancel`)
-  loadSession()
+  try {
+    if (isTeam.value) {
+      await api.post(`/sessions/${props.id}/team-stop`)
+    } else {
+      for (const turn of turns.value) if (turn.running) await api.post(`/tasks/${turn.task.id}/cancel`)
+    }
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+  if (!isTeam.value) loadSession()
+}
+// 群消息的撤回与插话走群端点：撤回只留时间线行、不再派后续成员；插话沿用
+// ADR 0036 停当前成员轮并把这条消息挪到队首（压缩中服务端会拒绝）。
+async function withdrawTeam(item) {
+  try {
+    await api.post(`/sessions/${props.id}/team-messages/${item.id}/withdraw`)
+    error.value = ''
+  } catch (e) {
+    error.value = e.message
+  }
+}
+async function interjectTeam(item) {
+  try {
+    await api.post(`/sessions/${props.id}/team-messages/${item.id}/interject`)
+    error.value = ''
+  } catch (e) {
+    error.value = e.message // 例如压缩进行中
+  }
 }
 // Let a waiting message cut in (ADR 0036): the turn in progress is stopped and
 // this message starts next; the other waiting messages stay in line.
@@ -2914,6 +2948,7 @@ async function confirmPurge() {
             <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
           </div>
           <a class="activity-link" :class="{ idle: !activityCount }" href="#" role="button" :title="t('chat.activityHint')" @click.prevent="openActivity">{{ t('chat.activity') }}<span v-if="activityCount" class="activity-count">{{ activityCount }}</span></a>
+          <button v-if="isTeam && teamBusy" type="button" class="danger" :title="t('chat.teamStopHint')" @click="stop">{{ t('chat.stop') }}</button>
           <button class="ghost" @click="openTuning">{{ t('chat.tuning') }}</button>
           <button class="ghost" @click="showInfo">{{ t('chat.info') }}</button>
           <!-- 删除入口只在会话列表右键菜单（软删进回收站）：顶部按钮收起抽屉后容易误点，2026-12-09 移除 -->
@@ -2960,7 +2995,8 @@ async function confirmPurge() {
               <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
               <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="'team-' + row.kind">
                 <template v-if="row.kind === 'user'">
-                  <div class="bubble user"><MarkdownView :text="row.text" /></div>
+                  <div v-if="row.withdrawn" class="bubble user team-withdrawn"><span class="muted">{{ t('chat.teamWithdrawn') }}</span></div>
+                  <div v-else class="bubble user"><MarkdownView :text="row.text" /></div>
                 </template>
                 <!-- 成员回复与成员位置的错误气泡都署名；发言人也可直接进该成员的会话（票 07） -->
                 <template v-else>
@@ -2995,7 +3031,22 @@ async function confirmPurge() {
 
         <form class="composer" :class="{ dropping }" @submit.prevent="send()"
               @dragenter="onDragEnter" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
-          <div v-if="waiting.length" class="waiting">
+          <!-- 群待处理列表（票 06）：每条未完成的群消息一条，带点名标记与撤回/插话 -->
+          <div v-if="isTeam && teamQueue.length" class="waiting team-queue">
+            <div class="small muted">{{ t('chat.teamQueueTitle', { n: teamQueue.length }) }}</div>
+            <div v-for="item in teamQueue" :key="item.id" class="waiting-item">
+              <span v-if="item.mentions.length" class="team-mentions">
+                <span v-for="(name, i) in item.mentions" :key="i" class="team-mention">@{{ name }}</span>
+              </span>
+              <span class="small muted">{{ item.status === 'running' ? t('chat.teamPendingRunning') : t('chat.teamPendingQueued') }}</span>
+              <span class="ellipsis" :title="item.text">{{ item.text }}</span>
+              <button type="button" class="link" :disabled="teamCompacting"
+                      :title="teamCompacting ? t('chat.interjectCompacting') : t('chat.interjectHint')"
+                      @click="interjectTeam(item)">{{ t('chat.interject') }}</button>
+              <button type="button" class="link" @click="withdrawTeam(item)">{{ t('chat.withdraw') }}</button>
+            </div>
+          </div>
+          <div v-if="!isTeam && waiting.length" class="waiting">
             <div class="small muted">{{ t('chat.waitingTitle', { n: waiting.length }) }}</div>
             <div v-for="(task, i) in waiting" :key="task.id" class="waiting-item">
               <span class="small muted">{{ i + 1 }}</span>

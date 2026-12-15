@@ -57,7 +57,7 @@ export function mergeTeamMessages(items, incoming) {
 // state = { rows: 已去重的时间线行, members: team_state 的成员快照,
 //           tails: { [session_id]: { content, reasoning } } 成员回复的流式尾巴 }
 export function emptyTeamStreamState() {
-  return { rows: [], members: [], tails: {} }
+  return { rows: [], members: [], tails: {}, queue: [] }
 }
 
 export function teamStreamApply(state, ev) {
@@ -73,10 +73,14 @@ export function teamStreamApply(state, ev) {
         && (m.agent || '') === (row.speaker || ''))?.session_id
       if (sid && tails[sid]) { tails = { ...tails }; delete tails[sid] }
     }
-    return { ...s, rows: mergeTeamMessages(s.rows, [row]), tails }
+    // 撤回标记会同步推来同一行的新版本；待处理列表里这一条要立刻消失。
+    const queue = row.withdrawn && (s.queue || []).length
+      ? s.queue.filter((x) => x && x.id !== row.id) : s.queue
+    return { ...s, rows: mergeTeamMessages(s.rows, [row]), tails, queue }
   }
   if (ev.type === 'team_state') {
     const members = (ev.data?.members || []).filter((m) => m && m.session_id)
+    const queue = Array.isArray(ev.data?.queue) ? ev.data.queue : s.queue
     let tails = s.tails
     // 轮次换了（结束或下一个排队）同样清掉旧尾巴；快照没变则保留正在流的文本。
     for (const m of members) {
@@ -86,7 +90,7 @@ export function teamStreamApply(state, ev) {
         delete tails[m.session_id]
       }
     }
-    return { ...s, members, tails }
+    return { ...s, members, tails, queue }
   }
   if (ev.type === 'delta') {
     const sid = ev.session_id
@@ -202,11 +206,32 @@ export function teamRows(items, members, labels) {
     const name = !named && !speaker ? ''
       : member ? (member.agent ? (member.name || member.agent) : general) : (speaker || general)
     return {
-      id: m.id, kind: m.kind, text: m.text || '', task_id: m.task_id || '',
+      id: m.id, kind: m.kind, withdrawn: !!m.withdrawn,
+      // 撤回只留时间线行占位，不再显示原文
+      text: m.withdrawn ? '' : (m.text || ''), task_id: m.task_id || '',
       // 用户消息没有发言人，也不给它挂成员会话入口
       speaker, name, session_id: named ? teamMemberSession(members, speaker) : '',
       meta: m.kind === 'reply' ? teamTaskMeta(m.task) : null,
       icon: member?.icon || '🤖', created_at: m.created_at || 0,
+    }
+  })
+}
+
+// 输入框上方的排队列表（票 06）：team_state 的 queue 是服务端判定仍待处理的
+// 群消息，这里只做展示折叠 —— @ 标记按成员缓存取名，通用成员沿用 @main。
+export function teamQueueView(state, members, labels) {
+  const byAgent = new Map((members || []).filter((m) => m && m.session_id)
+    .map((m) => [m.agent || '', m]))
+  return (state?.queue || []).filter((item) => item && item.id != null).map((item) => {
+    const mentions = (item.mentions || []).map((agent) => {
+      if (!agent) return MAIN_AGENT_NAME
+      const info = byAgent.get(agent)
+      return (info && (info.name || info.agent)) || agent
+    })
+    return {
+      id: item.id, text: item.text || '', created_at: item.created_at || 0,
+      mentions, status: item.status === 'running' ? 'running' : 'queued',
+      task_ids: item.task_ids || [], relay: !!item.relay,
     }
   })
 }

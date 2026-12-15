@@ -674,6 +674,83 @@ class TaskManager:
                        "data": {"status": "queued", "interrupt": True}})
         return self.db.get_task(receipt)
 
+    # -- agent 团队：停止、撤回与插话（票 06）-------------------------------
+    def team_stop(self, group_id: str) -> dict:
+        """停掉整个群：先删接力 job（这样终态监听器不会再派下一位），再撤回
+        全部排队轮，最后把在跑的轮按「停止」收尾。监听器照常给每个已取消的轮
+        写一条群时间线 notice。普通会话的 cancel/withdraw 路径不变。"""
+        jobs = self.db.delete_team_jobs(group_id)
+        unfinished = self.db.team_unfinished_tasks(group_id)
+        running = [t for t in unfinished if t["status"] == "running"]
+        queued = [t for t in unfinished if t["status"] != "running"]
+        for task in queued:
+            self.withdraw(task["id"])
+        for task in running:
+            self.cancel(task["id"])
+        return {"ok": True, "cancelled": len(running), "withdrawn": len(queued),
+                "jobs_removed": jobs}
+
+    def team_withdraw_message(self, group_id: str, message_id: int) -> dict | None:
+        """撤回一条群消息：它派出的在跑/排队轮都停掉，接力 job 删除（后面
+        的点名不再派），时间线行只标 withdrawn=1 保留。返回 None 表示消息
+        不存在或不是 user 行。"""
+        row = self.db.team_message(group_id, message_id)
+        if row is None or row["kind"] != "user":
+            return None
+        if row["withdrawn"]:
+            return {"ok": True, "already": True, "cancelled": 0, "withdrawn": 0,
+                    "jobs_removed": 0}
+        unfinished = self.db.team_tasks_for_message(group_id, message_id)
+        running = [t for t in unfinished if t["status"] == "running"]
+        queued = [t for t in unfinished if t["status"] != "running"]
+        # 先断路再收尾：本轮终态时监听器反查不到 job，就不会接力派下一成员。
+        jobs = self.db.delete_team_jobs(group_id, message_id)
+        if not self.db.withdraw_team_message(group_id, message_id):
+            return None  # 并发撤回：另一个请求已经改过了
+        for task in queued:
+            self.withdraw(task["id"])
+        for task in running:
+            self.cancel(task["id"])
+        fresh = self.db.team_message(group_id, message_id)
+        if fresh is not None:
+            self.publish_team_message(group_id, fresh)
+        return {"ok": True, "already": False, "cancelled": len(running),
+                "withdrawn": len(queued), "jobs_removed": jobs}
+
+    def team_interject_message(self, group_id: str, message_id: int) -> dict | None:
+        """让一条待处理群消息立即开跑（ADR 0036 语义）：它排在某个成员轮
+        后面时，interrupt 那个排队轮，停掉该成员的当前轮并把它挪到队首；
+        接力已到某位成员在跑时，停掉这一轮让监听器的下一位接力立刻接上。
+        压缩在进行中照旧拒绝（TurnNotInterruptible）。已开跑/已结束返回 None。"""
+        row = self.db.team_message(group_id, message_id)
+        if row is None or row["kind"] != "user" or row["withdrawn"]:
+            return None
+        # 压缩进行中不能插话（ADR 0036）：群里任何成员正在压缩都挡住，和界面上的禁用一致。
+        compacting = self.db.one(
+            "SELECT t.id FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND t.mode = 'compact' AND t.status = 'running' LIMIT 1", (group_id,))
+        if compacting:
+            raise TurnNotInterruptible("a compaction in progress cannot be interrupted")
+        queued = next((t for t in self.db.team_tasks_for_message(group_id, message_id)
+                       if t["status"] == "queued"), None)
+        if queued is not None:
+            task = self.interrupt(queued["id"])
+            return {"ok": True, "receipt": queued["id"], "status": task["status"] if task else ""}
+        job = next(iter(self.db.team_jobs_for_message(group_id, message_id)), None)
+        if job is None or job["position"] >= len(job["receipts"]):
+            return None
+        receipt = job["receipts"][job["position"]]
+        task = self.db.get_task(receipt)
+        if task is None or task["status"] != "running":
+            return None
+        head = self.db.one(
+            "SELECT mode FROM tasks WHERE session_id = ? AND status IN ('queued', 'running') "
+            "ORDER BY rowid LIMIT 1", (task["session_id"],))
+        if head and head["mode"] == "compact":
+            raise TurnNotInterruptible("a compaction in progress cannot be interrupted")
+        self.cancel(receipt)
+        return {"ok": True, "receipt": receipt, "status": "cancelling"}
+
     def _settle_next_turn(self, session_id: str | None) -> None:
         """Let the session's oldest waiting turn go ahead, if nothing is in its way any more."""
         if not session_id:

@@ -229,6 +229,11 @@ const messages = {
       teamDeleteText: 'The team goes to the recycle bin and all of its member conversations go with it.',
       teamImagesHint: 'Images are not part of a team timeline yet. Remove them to send.',
       teamModelHint: 'In a team, the model choice applies to the General agent\'s replies.',
+      // 停止与队列控制（票 06）
+      teamStopHint: 'Stop every running member turn, remove queued turns and clear relays in this team',
+      teamQueueTitle: 'Pending in this team ({n})',
+      teamPendingRunning: 'Running', teamPendingQueued: 'Pending',
+      teamWithdrawn: 'Withdrawn',
       agentCurrent: 'current', agentSrcProject: 'Project', agentSrcSystem: 'System',
       agentSourceAgent: 'Agent-defined', agentSourceSys: 'System setting',
       agentListModel: 'Model {value}', agentRestRows: '{n} more items',
@@ -946,6 +951,11 @@ const messages = {
       teamDeleteText: '群会进回收站，全部成员会话也会一起删除。',
       teamImagesHint: '群时间线暂不支持图片，移除图片后再发送。',
       teamModelHint: '群里选的模型只作用于通用 agent 的回复。',
+      // 停止与队列控制（票 06）
+      teamStopHint: '停掉本群全部在跑的成员轮，撤回排队轮并清空接力',
+      teamQueueTitle: '本群待处理消息（{n} 条）',
+      teamPendingRunning: '处理中', teamPendingQueued: '待处理',
+      teamWithdrawn: '已撤回',
       agentCurrent: '当前', agentSrcProject: '项目', agentSrcSystem: '系统',
       agentSourceAgent: 'Agent 定义', agentSourceSys: '系统配置',
       agentListModel: '模型 {value}', agentRestRows: '其余 {n} 项',

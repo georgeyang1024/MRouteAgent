@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS team_messages (
   speaker TEXT NOT NULL DEFAULT '',   -- agent name (empty for user messages)
   task_id TEXT NOT NULL DEFAULT '',   -- task id if from a member turn, else ''
   text TEXT NOT NULL DEFAULT '',
+  withdrawn INTEGER NOT NULL DEFAULT 0,  -- 撤回后行保留，只把标记置 1（票 06）
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at);
@@ -465,7 +466,7 @@ def run_schema(conn: sqlite3.Connection, script: str) -> None:
 
 # 一条群时间线行连同它那一轮的概要（票 03 起就在用，票 05 的单行读取复用同一份）。
 TEAM_MESSAGE_SELECT = (
-    "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, "
+    "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, tm.withdrawn, "
     "t.started_at, t.finished_at, t.models, t.tool_calls "
     "FROM team_messages tm LEFT JOIN tasks t ON t.id = tm.task_id")
 
@@ -635,9 +636,12 @@ class Database:
               speaker TEXT NOT NULL DEFAULT '',
               task_id TEXT NOT NULL DEFAULT '',
               text TEXT NOT NULL DEFAULT '',
+              withdrawn INTEGER NOT NULL DEFAULT 0,
               created_at REAL NOT NULL
             )""")
             self._conn.execute("CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at)")
+        if tm_cols and "withdrawn" not in tm_cols:
+            self._conn.execute("ALTER TABLE team_messages ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0")
         tjob_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_jobs)")]
         if "id" not in tjob_cols:
             self._conn.execute("""CREATE TABLE IF NOT EXISTS team_jobs (
@@ -1039,6 +1043,7 @@ class Database:
 
     def _team_item(self, row: dict) -> dict:
         item = {k: row[k] for k in ("id", "kind", "speaker", "task_id", "text", "created_at")}
+        item["withdrawn"] = int(row["withdrawn"] or 0)
         item["task"] = ({"started_at": row["started_at"], "finished_at": row["finished_at"],
                          "models": row["models"], "tool_calls": row["tool_calls"]}
                         if row["task_id"] else None)
@@ -1066,7 +1071,7 @@ class Database:
         """成员会话当前 queued/running 的轮：一个成员一条（有在跑的取在跑的，
         都在排队时取最早那条 = 下一个开跑的）。队列位由调用方按内存队列补。"""
         rows = self.all(
-            "SELECT t.id, t.session_id, t.status, t.started_at, t.created_at "
+            "SELECT t.id, t.session_id, t.status, t.mode, t.started_at, t.created_at "
             "FROM tasks t JOIN sessions s ON s.id = t.session_id "
             "WHERE s.team_id = ? AND s.deleted_at IS NULL "
             "AND t.status IN ('queued', 'running') ORDER BY t.created_at, t.rowid",
@@ -1098,13 +1103,70 @@ class Database:
             (group_id, message_id, json.dumps(mentions, ensure_ascii=False), json.dumps(receipts), time.time()))
         return int(row["id"])
 
-    def team_jobs_for_group(self, group_id: str) -> list[dict]:
-        """群上所有未完成 job（按创建顺序）；JSON 列解开成列表，调用方只读不改。"""
-        rows = self.all("SELECT * FROM team_jobs WHERE group_id = ? ORDER BY id", (group_id,))
+    def _team_job_items(self, rows: list[dict]) -> list[dict]:
         for row in rows:
             row["mentions"] = json.loads(row["mentions"] or "[]")
             row["receipts"] = json.loads(row["receipts"] or "[]")
         return rows
+
+    def team_jobs_for_group(self, group_id: str) -> list[dict]:
+        """群上所有未完成 job（按创建顺序）；JSON 列解开成列表，调用方只读不改。"""
+        return self._team_job_items(
+            self.all("SELECT * FROM team_jobs WHERE group_id = ? ORDER BY id", (group_id,)))
+
+    def team_jobs_for_message(self, group_id: str, message_id: int) -> list[dict]:
+        """某条群消息还没跑完的接力 job（撤回时按消息删除、插话时找当前回执）。"""
+        return self._team_job_items(self.all(
+            "SELECT * FROM team_jobs WHERE group_id = ? AND message_id = ? ORDER BY id",
+            (group_id, message_id)))
+
+    def delete_team_jobs(self, group_id: str, message_id: int | None = None) -> int:
+        """删掉群（或其中一条消息）的全部未完成 job：终态监听器反查不到 job，
+        就不会再往下一位派发。返回删掉的行数。"""
+        sql = "DELETE FROM team_jobs WHERE group_id = ?"
+        params: list = [group_id]
+        if message_id is not None:
+            sql += " AND message_id = ?"
+            params.append(message_id)
+        with self._lock:
+            return self._conn.execute(sql, params).rowcount
+
+    def team_unfinished_tasks(self, group_id: str) -> list[dict]:
+        """群里所有成员会话未完成的轮（running 与 queued），按入队顺序。"""
+        return self.all(
+            "SELECT t.id, t.session_id, t.mode, t.status, t.created_at "
+            "FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND t.status IN ('queued', 'running') ORDER BY t.rowid",
+            (group_id,))
+
+    def team_tasks_for_message(self, group_id: str, message_id: int) -> list[dict]:
+        """一条群消息派出的未完成轮：回执写在任务 meta 的 team_message_id 上，
+        单点名没有 job 也查得到（票 04 派发时一直在写这个字段）。"""
+        return self.all(
+            "SELECT t.id, t.session_id, t.mode, t.status, t.created_at "
+            "FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND t.status IN ('queued', 'running') "
+            "AND json_valid(t.meta) AND CAST(json_extract(t.meta, '$.team_message_id') AS INTEGER) = ? "
+            "ORDER BY t.rowid", (group_id, message_id))
+
+    def team_pending_messages(self, group_id: str) -> list[dict]:
+        """待处理消息：未撤回的群 user 行，且还有在跑/排队轮或未完成 job。"""
+        return self.all(
+            "SELECT tm.id, tm.text, tm.created_at FROM team_messages tm "
+            "WHERE tm.group_id = ? AND tm.kind = 'user' AND tm.withdrawn = 0 "
+            "AND (EXISTS (SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "  WHERE s.team_id = tm.group_id AND t.status IN ('queued', 'running') "
+            "  AND json_valid(t.meta) AND CAST(json_extract(t.meta, '$.team_message_id') AS INTEGER) = tm.id) "
+            "  OR EXISTS (SELECT 1 FROM team_jobs j WHERE j.group_id = tm.group_id "
+            "  AND j.message_id = tm.id)) ORDER BY tm.id", (group_id,))
+
+    def withdraw_team_message(self, group_id: str, message_id: int) -> bool:
+        """在群时间线上标记撤回；行保留，返回是否真的改了这一行。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE team_messages SET withdrawn = 1 WHERE group_id = ? AND id = ? "
+                "AND kind = 'user' AND withdrawn = 0", (group_id, message_id))
+            return cur.rowcount > 0
 
     def set_team_job_receipt(self, job_id: int, position: int, receipt: str) -> None:
         """派发成功时立刻记下该位置的回执（终态监听靠它反查 job；票 04）。"""
@@ -1156,7 +1218,7 @@ class Database:
         from .tasks import TEAM_CONTEXT_LIMIT  # 常量只有这一处定义（避免循环导入在函数内取）
         rows = self.all(
             "SELECT id, kind, speaker, text FROM team_messages "
-            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') ORDER BY id",
+            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') AND withdrawn = 0 ORDER BY id",
             (group_id, max(0, int(after))))
         if not rows:
             return "", int(after)

@@ -4,8 +4,8 @@ import assert from 'node:assert/strict'
 
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
-  teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamRows, teamRunCards, teamStreamApply,
-  teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
+  teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunCards,
+  teamStreamApply, teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'General agent', icon: '🤖' },
@@ -249,4 +249,47 @@ test('teamRunCards lists only active members with speaker, state, queue and star
   assert.equal(teamRunCards({ members: [{ session_id: 'g0', agent: '', task: state.members[1].task }] },
     null, { general: '通用 agent' })[0].name, '通用 agent')
   assert.deepEqual(teamRunCards(null), [])
+})
+
+// -- 票 06：停止与队列控制 ---------------------------------------------------
+
+test('teamQueueView names @ mentions and keeps the pending message ids for withdraw/interject', () => {
+  const members = [
+    { session_id: 'g0', agent: '', icon: '🤖' },
+    { session_id: 's1', agent: 'writer', name: '📝 writer', icon: '📝' },
+  ]
+  const state = { queue: [
+    { id: 7, text: '@writer 先做 @main 后做', mentions: ['writer', ''], status: 'queued',
+      task_ids: ['rcpt_1'], relay: true, created_at: 100 },
+    { id: 9, text: '正在跑的一条', mentions: [], status: 'running', task_ids: ['rcpt_2'], created_at: 101 },
+  ] }
+  const items = teamQueueView(state, members)
+  assert.equal(items.length, 2)
+  assert.deepEqual(items[0].mentions, ['📝 writer', 'main'])
+  assert.equal(items[0].id, 7) // 撤回/插话按群消息 id，不按成员回执
+  assert.equal(items[0].status, 'queued')
+  assert.equal(items[0].relay, true)
+  assert.deepEqual(items[0].task_ids, ['rcpt_1'])
+  assert.equal(items[1].status, 'running')
+  // 未知成员沿用文本里的名字，通用成员沿用 @main
+  assert.deepEqual(teamQueueView({ queue: [{ id: 1, mentions: ['ghost', ''] }] }, [])[0].mentions,
+    ['ghost', 'main'])
+  assert.deepEqual(teamQueueView(null), [])
+})
+
+test('a withdrawn row clears its queue entry and renders as a kept placeholder', () => {
+  const s0 = teamStreamApply(emptyTeamStreamState(), { type: 'team_state', data: {
+    members: [], queue: [{ id: 4, text: '撤回我', mentions: [], status: 'queued' }, { id: 5, text: '留着' }],
+  } })
+  assert.deepEqual(s0.queue.map((x) => x.id), [4, 5])
+  assert.deepEqual(emptyTeamStreamState().queue, [])
+  const s1 = teamStreamApply(s0, { id: 4, type: 'team_message',
+    data: { id: 4, kind: 'user', text: '撤回我', withdrawn: 1 } })
+  assert.deepEqual(s1.queue.map((x) => x.id), [5])
+  assert.deepEqual(teamQueueView(s1).map((x) => x.id), [5])
+  const rows = teamRows(s1.rows, [], {})
+  assert.equal(rows[0].withdrawn, true)
+  assert.equal(rows[0].text, '') // 时间线行保留，原文不再显示
+  assert.equal(rows[0].id, 4)
+  assert.equal(teamRows([{ id: 6, kind: 'user', text: '活着' }], [], {})[0].withdrawn, false)
 })

@@ -1718,6 +1718,47 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                           "team_id": session_id, **brief})
         return {"items": items}
 
+    def _team_session(session_id: str) -> dict:
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "team session not found")
+        return session
+
+    @api.post("/sessions/{session_id}/team-stop")
+    async def stop_team(session_id: str):
+        """群顶停止（票 06）：停掉整个群在跑与排队的成员轮，清空接力 job。"""
+        _team_session(session_id)
+        return state.tasks.team_stop(session_id)
+
+    @api.get("/sessions/{session_id}/team-queue")
+    def list_team_queue(session_id: str):
+        """待处理群消息（票 06）：群视图输入框上方那张列表的取数口。"""
+        _team_session(session_id)
+        return {"items": _team_pending(session_id)}
+
+    @api.post("/sessions/{session_id}/team-messages/{message_id}/withdraw")
+    async def withdraw_team_message(session_id: str, message_id: int):
+        """撤回一条群消息：停掉它派出的轮、删它的 job，时间线行标 withdrawn。"""
+        _team_session(session_id)
+        result = state.tasks.team_withdraw_message(session_id, message_id)
+        if result is None:
+            raise HTTPException(404, "team message not found")
+        if result["already"]:
+            raise HTTPException(409, "this message was already withdrawn")
+        return result
+
+    @api.post("/sessions/{session_id}/team-messages/{message_id}/interject")
+    async def interject_team_message(session_id: str, message_id: int):
+        """让一条待处理群消息立即开跑（ADR 0036：压缩中不能插话）。"""
+        _team_session(session_id)
+        try:
+            result = state.tasks.team_interject_message(session_id, message_id)
+        except TurnNotInterruptible as e:
+            raise HTTPException(409, str(e)) from e
+        if result is None:
+            raise HTTPException(409, "this message is already running or finished")
+        return result
+
     @api.get("/sessions/{session_id}/team-stream")
     def stream_team_messages(session_id: str, after: int = 0, limit: int = 500):
         """群事件流（ADR 0121，票 05）：backlog = 群时间线行（按页，最多 limit 条）+
@@ -2192,9 +2233,28 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def _sse_data(payload: dict) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
+    def _team_pending(group_id: str) -> list[dict]:
+        """待处理消息（票 06）：群里还有在跑/排队轮或未完成 job 的 user 行。
+        点名按建群成员表解析（接力途中从 job 取），前端据此画 @ 标记。"""
+        members = db.team_members(group_id, deleted=False)
+        items = []
+        for row in db.team_pending_messages(group_id):
+            tasks = db.team_tasks_for_message(group_id, row["id"])
+            jobs = db.team_jobs_for_message(group_id, row["id"])
+            mentions = (jobs[0]["mentions"] if jobs else parse_mentions(row["text"], members))
+            items.append({
+                "id": row["id"], "text": row["text"], "created_at": row["created_at"],
+                "mentions": mentions,
+                "status": "running" if any(t["status"] == "running" for t in tasks) else "queued",
+                "task_ids": [t["id"] for t in tasks],
+                "relay": bool(jobs),
+            })
+        return items
+
     def _team_state(group_id: str) -> dict:
-        """群的成员运行状态快照（票 05）：每个在世成员一条，带它当前在跑/排队的
-        轮与队列位（没有轮就是 task: null）。群视图的「处理中」卡画这个。"""
+        """群的成员运行状态快照（票 05）+ 待处理队列（票 06）：每个在世成员
+        一条，带它当前在跑/排队的轮与队列位（没有轮就是 task: null）。
+        群视图的「处理中」卡和输入框上方的排队列表都画这个。"""
         active = {r["session_id"]: r for r in db.team_active_tasks(group_id)}
         members = []
         for member in db.team_members(group_id, deleted=False):
@@ -2204,10 +2264,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 position = None
                 if task["status"] == "queued" and task["id"] in state.tasks.queue:
                     position = list(state.tasks.queue).index(task["id"]) + 1
-                item["task"] = {"id": task["id"], "status": task["status"], "queue_position": position,
-                                "started_at": task["started_at"], "created_at": task["created_at"]}
+                item["task"] = {"id": task["id"], "status": task["status"], "mode": task["mode"],
+                                "queue_position": position, "started_at": task["started_at"],
+                                "created_at": task["created_at"]}
             members.append(item)
-        return {"members": members}
+        return {"members": members, "queue": _team_pending(group_id)}
 
     def _team_sse(group_id: str, after: int, limit: int) -> StreamingResponse:
         async def gen():
@@ -2234,6 +2295,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                         # Only this group's rows: '*' carries every group's writes.
                         if ev.get("session_id") == group_id:
                             yield _sse_data(ev)
+                            # 新行或撤回标记都会改变待处理列表，快照要跟着更新。
+                            fresh = _team_state(group_id)
+                            if fresh != snapshot:
+                                snapshot = fresh
+                                member_ids = {m["session_id"] for m in fresh["members"]}
+                                yield _sse_data({"type": "team_state", "data": fresh})
                     elif type_ == "status":
                         # Any turn moving can change a member's state or its queue
                         # position (another session freeing a slot counts too), so

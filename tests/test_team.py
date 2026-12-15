@@ -708,3 +708,190 @@ def seen_all(g, seen):
     """两条 reply 都见到即停（通用成员 + a1）。"""
     texts = [e["data"]["text"] for e in g if e["type"] == "team_message" and e["data"]["kind"] == "reply"]
     return "通用成员秒回" in texts and "a1 收尾" in texts
+
+
+# -- 票 06：停止与队列控制 ---------------------------------------------------
+
+SLOW_TOOL = {"name": "bash", "arguments": {"command": "touch started; sleep 30"}}
+
+
+def queue_items(client, gid):
+    r = client.get(f"/api/sessions/{gid}/team-queue")
+    assert r.status_code == 200
+    return r.json()["items"]
+
+
+def test_team_stream_pushes_pending_queue_and_withdrawal(team_server):
+    """待处理列表跟群事件流走：新消息进队列、撤回后实时从队列消失。"""
+    api, state, gid, fake = team_server
+    fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("不该出现")]
+    sent = api.post(f"/api/sessions/{gid}/messages",
+                    json={"text": "@a1 慢慢做"}).json()["task_id"]
+    for _ in range(200):
+        if api.get(f"/api/tasks/{sent}").json()["status"] == "running":
+            break
+        time.sleep(0.05)
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream") as r:
+        # 一条连接读到底：caught_up 之后在同一条连接里撤回，再看实时推送。
+        backlog, live, mid = [], [], None
+        for line in r.iter_lines():
+            if not line.startswith("data: "):
+                continue
+            ev = json.loads(line[6:])
+            (backlog if mid is None else live).append(ev)
+            if ev["type"] == "caught_up" and mid is None:
+                states = [e for e in backlog if e["type"] == "team_state"]
+                assert states and states[-1]["data"]["queue"][0]["mentions"] == ["a1"]
+                mid = next(e["data"]["id"] for e in backlog
+                           if e["type"] == "team_message" and e["data"]["kind"] == "user")
+                assert api.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()["ok"]
+            if mid is not None and ev["type"] == "team_state" and not ev["data"].get("queue"):
+                break
+        assert any(e["type"] == "team_message" and e["data"].get("withdrawn") for e in live)
+        assert any(e["type"] == "team_state" and not e["data"].get("queue") for e in live)
+
+
+def test_team_stop_cancels_running_turns_withdraws_queued_and_clears_jobs(client, work):
+    """群顶停止：每个在跑成员轮按取消收尾并写 notice，全部排队轮撤回，job 清空。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("不该出现的收尾")]
+    first = client.post(f"/api/sessions/{gid}/messages",
+                        json={"text": "@a1 慢慢做 @b2 接着做"}).json()["task_id"]
+    wait_for(lambda: client.get(f"/api/tasks/{first}").json()["status"] == "running")
+    wait_for(lambda: (work / "started").exists())
+    second = client.post(f"/api/sessions/{gid}/messages",
+                         json={"text": "@a1 排队的一条 @b2 后面"}).json()["task_id"]
+    wait_for(lambda: len(timeline(client, gid)) == 2)
+    mids = [r["id"] for r in timeline(client, gid) if r["kind"] == "user"]
+    queued = [t["id"] for t in client.state.db.team_tasks_for_message(gid, mids[1])]
+    assert len(queued) == 1
+    before = queue_items(client, gid)
+    assert [r["id"] for r in before] == mids
+    assert before[0]["mentions"] == ["a1", "b2"] and before[1]["status"] == "queued"
+    assert len(client.state.db.team_jobs_for_group(gid)) == 2
+
+    result = client.post(f"/api/sessions/{gid}/team-stop").json()
+    assert result["cancelled"] >= 1 and result["withdrawn"] == 1 and result["jobs_removed"] == 2
+    wait_for(lambda: not client.state.db.team_unfinished_tasks(gid))
+    assert client.get(f"/api/tasks/{first}").json()["status"] == "cancelled"
+    assert client.get(f"/api/tasks/{queued[0]}").status_code == 404
+    assert client.state.db.team_jobs_for_group(gid) == []
+    assert queue_items(client, gid) == []
+    # 被取消的轮由监听器照常写 notice，群视图保留这个位置的错误气泡
+    wait_for(lambda: any(r["kind"] == "notice" and r["task_id"] == first
+                         for r in timeline(client, gid)))
+    notice = next(r for r in timeline(client, gid) if r["task_id"] == first and r["kind"] == "notice")
+    assert notice["speaker"] == "a1" and notice["text"]
+    assert client.get(f"/api/sessions/{members['b2']['session_id']}").json()["tasks"] == []
+
+
+def test_team_stop_leaves_ordinary_conversations_alone(client, work):
+    """群停止不回归：普通会话的轮不受影响，既有 /tasks/{id}/cancel 照旧可用。"""
+    gid, _ = team(client, work)
+    sid = client.post("/api/sessions", json={"cwd": str(work)}).json()["id"]
+    client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse(tool_calls=[SLOW_TOOL]),
+                                sse("收尾")]
+    plain = client.post(f"/api/sessions/{sid}/messages", json={"text": "普通的一条"}).json()["task_id"]
+    wait_for(lambda: client.get(f"/api/tasks/{plain}").json()["status"] == "running")
+    wait_for(lambda: (work / "started").exists())
+    group = client.post(f"/api/sessions/{gid}/messages", json={"text": "群里的一条"}).json()["task_id"]
+    wait_for(lambda: client.get(f"/api/tasks/{group}").json()["status"] in ("running", "queued"))
+    result = client.post(f"/api/sessions/{gid}/team-stop").json()
+    assert result["cancelled"] + result["withdrawn"] == 1
+    wait_for(lambda: not client.state.db.team_unfinished_tasks(gid))
+    assert client.get(f"/api/tasks/{plain}").json()["status"] == "running"
+    assert client.post(f"/api/sessions/{sid}/team-stop").status_code == 404
+    assert client.post(f"/api/tasks/{plain}/cancel").json() == {"ok": True}
+    assert wait_task(client, plain)["status"] == "cancelled"
+    stopped = client.get(f"/api/tasks/{group}")
+    assert stopped.status_code == 404 or stopped.json()["status"] == "cancelled"
+
+
+def test_withdraw_team_message_stops_its_turns_and_never_relays(client, work):
+    """撤回群消息：在跑轮取消、排队轮撤回、job 删除（后续点名不再派）、行标 withdrawn。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("不该接力")]
+    sent = client.post(f"/api/sessions/{gid}/messages",
+                       json={"text": "@a1 慢 @b2 接力"}).json()["task_id"]
+    wait_for(lambda: client.get(f"/api/tasks/{sent}").json()["status"] == "running")
+    wait_for(lambda: (work / "started").exists())
+    mid = timeline(client, gid)[0]["id"]
+    assert queue_items(client, gid)[0]["mentions"] == ["a1", "b2"]
+
+    result = client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()
+    assert result["cancelled"] == 1 and result["jobs_removed"] == 1
+    assert client.state.db.team_jobs_for_group(gid) == []
+    row = client.state.db.team_message(gid, mid)
+    assert row["withdrawn"] == 1 and row["text"] == "@a1 慢 @b2 接力"
+    assert queue_items(client, gid) == []
+    assert wait_task(client, sent)["status"] == "cancelled"
+    wait_for(lambda: any(r["kind"] == "notice" and r["task_id"] == sent
+                         for r in timeline(client, gid)))
+    assert client.get(f"/api/sessions/{members['b2']['session_id']}").json()["tasks"] == []
+    assert not any(r["kind"] == "reply" for r in timeline(client, gid))
+    # 撤回的行不再进后续成员的群增量
+    assert "@a1 慢 @b2 接力" not in client.state.db.team_context(gid, 0)[0]
+    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").status_code == 409
+    assert client.post(f"/api/sessions/{gid}/team-messages/99999/withdraw").status_code == 404
+
+
+def test_interject_team_message_stops_the_head_and_starts_that_message(client, work):
+    """立即插话：沿用 ADR 0036，停当前成员轮并让被插话的群消息马开跑。"""
+    gid, _ = team(client, work)
+    client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("插话成功"), sse("被停轮结论")]
+    first = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 慢慢做"}).json()["task_id"]
+    wait_for(lambda: (work / "started").exists())
+    second = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 现在插话"}).json()["task_id"]
+    mid = timeline(client, gid)[1]["id"]
+    item = next(r for r in queue_items(client, gid) if r["id"] == mid)
+    assert item["status"] == "queued" and item["mentions"] == ["a1"]
+    assert item["task_ids"] == [second]
+
+    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/interject").json()["receipt"] == second
+    assert wait_task(client, first)["status"] == "cancelled"
+    cut_in = wait_task(client, second)
+    assert cut_in["status"] == "succeeded" and cut_in["result"] == "插话成功"
+    assert any(r["kind"] == "notice" and r["task_id"] == first for r in timeline(client, gid))
+    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/interject").status_code == 409
+
+
+def test_team_interject_refused_while_a_member_is_compacting(client, work):
+    """压缩进行中不能插话（ADR 0036，票 06）：服务端拒绝，排队轮保持不动。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("排队轮")]
+    client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 慢慢做"})
+    wait_for(lambda: (work / "started").exists())
+    second = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 想插话"}).json()["task_id"]
+    mid = timeline(client, gid)[1]["id"]
+    # 成员会话里放一条正在压缩的轮（这里只验插话的准入判断）
+    db = client.state.db
+    db.insert_task("rcpt_compact_", "压缩", str(work), "panel",
+                   members["a1"]["session_id"], "compact")
+    db.update_task("rcpt_compact_", status="running")
+    try:
+        r = client.post(f"/api/sessions/{gid}/team-messages/{mid}/interject")
+        assert r.status_code == 409 and "compaction" in r.json()["detail"]
+        assert db.get_task(second)["status"] == "queued"
+    finally:
+        db.execute("DELETE FROM tasks WHERE id = ?", ("rcpt_compact_",))
+        client.post(f"/api/sessions/{gid}/team-stop")
+
+
+def test_migration_adds_withdrawn_to_an_old_team_timeline(tmp_path):
+    import sqlite3
+
+    from mrouteagent.db import Database
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE team_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'user', speaker TEXT NOT NULL DEFAULT '',
+          task_id TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+    """)
+    con.close()
+    db = Database(path)
+    cols = [r["name"] for r in db.all("PRAGMA table_info(team_messages)")]
+    assert "withdrawn" in cols
+    assert db.one("SELECT withdrawn FROM team_messages") is None
+    db.close()
