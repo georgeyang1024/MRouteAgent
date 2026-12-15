@@ -1712,10 +1712,21 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         cache: dict = {}
         items = []
         for member in db.team_members(session_id, deleted=False):
+            brief = ({"name": "", "icon": "🤖", "status": "ok", "error": "", "description": "通用成员"}
+                     if not member["agent"] else _agent_brief(cwd, member["agent"], cache))
             items.append({"session_id": member["id"], "agent": member["agent"],
-                          "team_id": session_id,
-                          **_agent_brief(cwd, member["agent"], cache)})
+                          "team_id": session_id, **brief})
         return {"items": items}
+
+    @api.get("/sessions/{session_id}/team-stream")
+    def stream_team_messages(session_id: str, after: int = 0, limit: int = 500):
+        """群事件流（ADR 0121，票 05）：backlog = 群时间线行（按页，最多 limit 条）+
+        成员运行状态快照，caught_up 之后实时推新行、成员状态变化与正在流式的回复
+        增量。群容器专用；GET team-messages 仍在，作为不跟流时的取数口。"""
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "session not found")
+        return _team_sse(session_id, max(0, int(after)), max(1, min(int(limit), 500)))
 
     # -- images (ADR 0053) ----------------------------------------------------
     @api.post("/attachments")
@@ -2174,6 +2185,69 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                         yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
             finally:
                 state.tasks.unsubscribe(key, q)
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    def _sse_data(payload: dict) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def _team_state(group_id: str) -> dict:
+        """群的成员运行状态快照（票 05）：每个在世成员一条，带它当前在跑/排队的
+        轮与队列位（没有轮就是 task: null）。群视图的「处理中」卡画这个。"""
+        active = {r["session_id"]: r for r in db.team_active_tasks(group_id)}
+        members = []
+        for member in db.team_members(group_id, deleted=False):
+            task = active.get(member["id"])
+            item = {"session_id": member["id"], "agent": member["agent"] or "", "task": None}
+            if task:
+                position = None
+                if task["status"] == "queued" and task["id"] in state.tasks.queue:
+                    position = list(state.tasks.queue).index(task["id"]) + 1
+                item["task"] = {"id": task["id"], "status": task["status"], "queue_position": position,
+                                "started_at": task["started_at"], "created_at": task["created_at"]}
+            members.append(item)
+        return {"members": members}
+
+    def _team_sse(group_id: str, after: int, limit: int) -> StreamingResponse:
+        async def gen():
+            # 先订阅再读 backlog：窗口里写入的行两边都会出现，事件带行 id，客户端
+            # 按 id 去重（followTrace 的 after 语义），既不画两张也不丢。
+            q = state.tasks.subscribe("*")
+            try:
+                for row in db.list_team_messages(group_id, after=after, limit=limit):
+                    yield _sse_data({"id": row["id"], "type": "team_message", "data": row})
+                snapshot = _team_state(group_id)
+                yield _sse_data({"type": "team_state", "data": snapshot})
+                # Marker after the replay (the same contract as `_sse`): the view
+                # waits for it before showing the history it just received.
+                yield 'data: {"type": "caught_up"}\n\n'
+                member_ids = {m["session_id"] for m in snapshot["members"]}
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), 15)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    type_ = ev.get("type")
+                    if type_ == "team_message":
+                        # Only this group's rows: '*' carries every group's writes.
+                        if ev.get("session_id") == group_id:
+                            yield _sse_data(ev)
+                    elif type_ == "status":
+                        # Any turn moving can change a member's state or its queue
+                        # position (another session freeing a slot counts too), so
+                        # recompute and push only when it differs.
+                        fresh = _team_state(group_id)
+                        if fresh != snapshot:
+                            snapshot = fresh
+                            member_ids = {m["session_id"] for m in fresh["members"]}
+                            yield _sse_data({"type": "team_state", "data": fresh})
+                    elif type_ == "delta" and ev.get("session_id") in member_ids:
+                        # Streamed text of a member's turn: the running card's tail.
+                        yield _sse_data(ev)
+            finally:
+                state.tasks.unsubscribe("*", q)
 
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

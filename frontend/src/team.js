@@ -52,6 +52,90 @@ export function mergeTeamMessages(items, incoming) {
   return [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id))
 }
 
+// 群实时流（票 05）：SSE 的三类事件折进一份状态。纯函数、返回新对象，
+// Chat.vue 每次收到事件就整体换掉 ref，避免原地改动漏渲染。
+// state = { rows: 已去重的时间线行, members: team_state 的成员快照,
+//           tails: { [session_id]: { content, reasoning } } 成员回复的流式尾巴 }
+export function emptyTeamStreamState() {
+  return { rows: [], members: [], tails: {} }
+}
+
+export function teamStreamApply(state, ev) {
+  const s = state || emptyTeamStreamState()
+  if (!ev) return s
+  if (ev.type === 'team_message') {
+    const row = ev.data
+    if (!row || row.id == null) return s
+    let tails = s.tails
+    // 成员的回复/错误落到群里后，这一轮的流式尾巴就该收起来，别带到下一轮。
+    if (row.kind === 'reply' || row.kind === 'notice') {
+      const sid = (s.members || []).find((m) => m && m.session_id
+        && (m.agent || '') === (row.speaker || ''))?.session_id
+      if (sid && tails[sid]) { tails = { ...tails }; delete tails[sid] }
+    }
+    return { ...s, rows: mergeTeamMessages(s.rows, [row]), tails }
+  }
+  if (ev.type === 'team_state') {
+    const members = (ev.data?.members || []).filter((m) => m && m.session_id)
+    let tails = s.tails
+    // 轮次换了（结束或下一个排队）同样清掉旧尾巴；快照没变则保留正在流的文本。
+    for (const m of members) {
+      const prev = (s.members || []).find((x) => x && x.session_id === m.session_id)
+      if ((prev?.task?.id || '') !== (m.task?.id || '') && tails[m.session_id]) {
+        if (tails === s.tails) tails = { ...tails }
+        delete tails[m.session_id]
+      }
+    }
+    return { ...s, members, tails }
+  }
+  if (ev.type === 'delta') {
+    const sid = ev.session_id
+    const data = ev.data || {}
+    if (!sid) return s
+    const tails = { ...s.tails }
+    if (data.kind === 'reset') {
+      delete tails[sid]
+    } else {
+      const kind = data.kind === 'reasoning' ? 'reasoning' : 'content'
+      const add = typeof data.text === 'string' ? data.text
+        : (typeof data[kind] === 'string' ? data[kind] : '')
+      if (!add) return s
+      tails[sid] = { content: '', reasoning: '', ...(tails[sid] || {}), [kind]: (tails[sid]?.[kind] || '') + add }
+    }
+    return { ...s, tails }
+  }
+  return s
+}
+
+const TEAM_ACTIVE = ['running', 'queued']
+
+// 运行中成员的卡片：发言人、running/queued、队列位、耗时起点（started_at，
+// 没开跑时退回 created_at）。members 是 team-members 的缓存，只用来补名字和图标。
+export function teamRunCards(state, members, labels) {
+  const s = state || {}
+  const general = labels?.general || MAIN_AGENT_NAME
+  const bySid = new Map((members || []).filter((m) => m && m.session_id).map((m) => [m.session_id, m]))
+  const tails = s.tails || {}
+  return (s.members || [])
+    .filter((m) => m && m.task && TEAM_ACTIVE.includes(m.task.status))
+    .map((m) => {
+      const info = bySid.get(m.session_id)
+      const task = m.task
+      return {
+        session_id: m.session_id,
+        agent: m.agent || '',
+        name: info ? (info.agent ? (info.name || info.agent) : general) : (m.agent || general),
+        icon: info?.icon || '🤖',
+        task_id: task.id || '',
+        status: task.status === 'queued' ? 'queued' : 'running',
+        queue_position: Number(task.queue_position) || 0,
+        started_at: Number(task.started_at) || 0,
+        created_at: Number(task.created_at) || 0,
+        tail: tails[m.session_id] || { content: '', reasoning: '' },
+      }
+    })
+}
+
 // 群成员入口（票 07）：team-members 的每项都带一个真实成员会话 id，通用成员
 // （agent=''）也一样。列表按服务端给的建群顺序返回，这里保持原序；没拉到的
 // 会话 id 不画入口，避免出现点了却跳不到对话的链接。

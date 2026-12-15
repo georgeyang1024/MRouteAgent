@@ -118,7 +118,12 @@ def team_timeline_listener(db, state=None):
             kind, text = "reply", result
         else:
             kind, text = "notice", error or _TEAM_NOTICE_TEXT.get(task["status"], task["status"])
-        db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
+        mid = db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
+        # 票 05：新行实时推给群事件流（state 是 TaskManager；不挂监听器的场合跳过）。
+        if state is not None:
+            row = db.team_message(group_id, mid)
+            if row is not None:
+                state.publish_team_message(group_id, row)
         # 接力（票 04）：该轮若是某个未完成 job 的当前位置，推进到下一个成员。
         # 写时间线在前，所以下一位的群增量一定含这条回复/错误行；失败也照推。
         job = db.team_job_for_receipt(group_id, receipt)
@@ -488,7 +493,11 @@ class TaskManager:
         
         # 落群时间线 user 行（无论是否有有效点名，都写入）
         mid = db.add_team_message(session_id, "user", "", "", text)
-        
+        # 票 05：用户行也走实时流，群视图不再靠轮询看到自己刚发的那条。
+        row = db.team_message(session_id, mid)
+        if row is not None:
+            self.publish_team_message(session_id, row)
+
         # 添加团队 job（如果有多个点名）
         job_id = db.add_team_job(session_id, mid, mentions) if len(mentions) > 1 else None
         
@@ -1191,6 +1200,30 @@ class TaskManager:
                     q.put_nowait(event)
                 except asyncio.QueueFull:
                     pass
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(push)
+            return
+        push()
+
+    def publish_team_message(self, group_id: str, row: dict) -> None:
+        """A row just written to a group's timeline (ADR 0121, ticket 05): pushed
+        to the group event stream, which subscribes to '*'. The event carries the
+        row's id, so a replay and the live copy of the same row deduplicate on
+        the client. Callable from any thread like `activity_changed` (the send
+        handler runs in a thread pool)."""
+        event = {"id": row["id"], "task_id": row.get("task_id") or None, "session_id": group_id,
+                 "ts": time.time(), "type": "team_message", "data": row}
+
+        def push() -> None:
+            for q in self._subs.get("*", ()):
+                try:
+                    q.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass  # a stalled panel connection must not block the group
 
         try:
             asyncio.get_running_loop()

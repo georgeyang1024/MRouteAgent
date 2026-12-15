@@ -580,3 +580,131 @@ async def test_bgshell_delivery_lands_in_the_team(db, tmp_path, monkeypatch):
         assert task["session_id"] == general
     finally:
         await tm.stop()
+
+
+# -- 票 05：群聊实时流（真 socket 才能读无尽 SSE；TestClient 会攒整包挂住） --------
+
+@pytest.fixture
+def team_server(tmp_path):
+    """真 HTTP 服务器上的群：返回 (httpx 客户端, state, 群id, FakeLLM)。"""
+    import socket
+    import threading
+
+    import uvicorn
+
+    state = State(tmp_path / "data.db")
+    add_model(state.db, "m")
+    fake = FakeLLM({"m": []})
+    state.agent.http = fake.client()
+    # 一个项目 agent（a1），建群时拉进成员清单；.git 让 cwd 上溯停在 tmp_path
+    (tmp_path / ".git").mkdir()
+    agents_dir = tmp_path / ".agents" / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "a1.yaml").write_text("description: 测试\n", encoding="utf-8")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_app(state), host="127.0.0.1",
+                                           port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started, "the test server did not start"
+    headers = {"Authorization": f"Bearer {state.db.new_default_token}"}
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=10,
+                          headers=headers, trust_env=False) as api:
+            work = tmp_path / "w"
+            work.mkdir()
+            gid = api.post("/api/sessions", json={"cwd": str(work), "team": True}).json()["id"]
+            yield api, state, gid, fake
+    finally:
+        server.should_exit = True
+        thread.join(10)
+
+
+def _read_sse(stream, want=None, until=None, max_events=300):
+    """读 SSE 的 data 行（json），want 按条数、until 按谓词停；带保底上限。"""
+    got = []
+    for line in stream.iter_lines():
+        if not line.startswith("data: "):
+            continue
+        ev = json.loads(line[6:])
+        got.append(ev)
+        if until is not None and until(got):
+            break
+        if want is not None and len(got) >= want:
+            break
+        if len(got) >= max_events:
+            break
+    return got
+
+
+def test_team_stream_backlog_caught_up_cursor_and_404(team_server, tmp_path):
+    api, state, gid, fake = team_server
+    # 空群：team_state（全员空闲）+ caught_up
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream") as r:
+        assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+        got = _read_sse(r, want=2)
+    assert got[0]["type"] == "team_state"
+    assert all(m["task"] is None for m in got[0]["data"]["members"])
+    assert got[1]["type"] == "caught_up"
+    # 发一条消息：user 行落库；新连接的 backlog 带这行；after 游标跳过它
+    api.post(f"/api/sessions/{gid}/messages", json={"text": "第一"})
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream") as r:
+        got = _read_sse(r, until=lambda g: g and g[-1]["type"] == "caught_up")
+    rows = [g for g in got if g["type"] == "team_message"]
+    # 脚本为空 → 轮次失败 → user 行后跟着一条 notice 行（两行都实时进了 backlog）
+    assert [r["data"]["kind"] for r in rows] == ["user", "notice"]
+    assert rows[0]["data"]["text"] == "第一"
+    last_id = rows[-1]["id"]
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream", params={"after": last_id}) as r:
+        got = _read_sse(r, until=lambda g: g and g[-1]["type"] == "caught_up")
+    assert [g["type"] for g in got if g["type"] != "team_state"] == ["caught_up"]
+    # 非群会话 404
+    sid = api.post("/api/sessions", json={"cwd": str(tmp_path / "w")}).json()["id"]
+    assert api.get(f"/api/sessions/{sid}/team-stream").status_code == 404
+
+
+def test_team_stream_realtime_pushes_reply_and_running_state(team_server, tmp_path):
+    api, state, gid, fake = team_server
+    members = api.get(f"/api/sessions/{gid}/team-members").json()["items"]
+    print("MEMBERS:", members)
+    a1_sid = next(m["session_id"] for m in members if m["agent"] == "a1")
+    # 脚本：a1 第一调用发工具睡 2 秒（读流期间它在跑）；通用成员的轮立即完成；
+    # a1 收尾、其余重复。注意先发消息再换脚本不行：脚本要在轮开始前就位。
+    fake.scripts["m"] = [
+        sse(tool_calls=[{"name": "bash", "arguments": {"command": "sleep 2"}}]),
+        sse("通用成员秒回"),
+        sse("a1 收尾"),
+    ]
+    sent = api.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 慢慢做"}).json()
+    api.post(f"/api/sessions/{gid}/messages", json={"text": "你先答"})
+    # 同一条连接上等实时推送：a1 的运行快照 → a1 的回复行 → 回复后全员空闲
+    seen = {}
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream") as r:
+        got = _read_sse(r, until=lambda g: seen_all(g, seen) or len(g) > 120)
+    # 运行中：a1 有 task 且 running（sleep 2 的窗口内读流必然命中至少一次）
+    runs = [g for g in got if g["type"] == "team_state"
+            and any(m["session_id"] == a1_sid and m["task"] and m["task"]["status"] == "running"
+                    for m in g["data"]["members"])]
+    assert runs, "a1 的运行状态没有实时推出来"
+    started = runs[0]["data"]["members"][-1]["task"].get("started_at") or runs[0]["data"]["members"][-1]["task"]["created_at"]
+    assert started > 0
+    # 实时推了 reply 行（不靠重连）
+    replies = [g for g in got if g["type"] == "team_message" and g["data"]["kind"] == "reply"]
+    speakers = {rep["data"]["speaker"] for rep in replies}
+    assert speakers == {"", "a1"}
+    texts = [rep["data"]["text"] for rep in replies]
+    assert "通用成员秒回" in texts and "a1 收尾" in texts
+    # 末态：全员空闲
+    finals = [g for g in got if g["type"] == "team_state"]
+    assert finals and all(m["task"] is None for m in finals[-1]["data"]["members"])
+
+
+def seen_all(g, seen):
+    """两条 reply 都见到即停（通用成员 + a1）。"""
+    texts = [e["data"]["text"] for e in g if e["type"] == "team_message" and e["data"]["kind"] == "reply"]
+    return "通用成员秒回" in texts and "a1 收尾" in texts

@@ -3,9 +3,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
-import { isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
-  teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamRows, teamTracePaths,
-  teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
+import { emptyTeamStreamState, isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
+  teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamRows, teamRunCards, teamStreamApply,
+  teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'General agent', icon: '🤖' },
@@ -164,4 +164,89 @@ test('the modal repeats the same result as the group bubble', () => {
   assert.equal(teamTraceResult({ result: '   ' }, 'bubble text '), 'bubble text')
   assert.equal(teamTraceResult(null, 'bubble text'), 'bubble text')
   assert.equal(teamTraceResult({}, ''), '')
+})
+
+test('teamStreamApply folds team messages, member states and deltas into one state', () => {
+  const s0 = emptyTeamStreamState()
+  const row = { id: 1, kind: 'user', speaker: '', text: 'hi' }
+  const reply = { id: 2, kind: 'reply', speaker: 'writer', text: 'done' }
+  const s1 = teamStreamApply(s0, { id: 1, type: 'team_message', data: row })
+  const s2 = teamStreamApply(s1, { id: 2, type: 'team_message', data: reply })
+  assert.deepEqual(s2.rows.map((x) => x.id), [1, 2])
+  assert.equal(teamAfter(s2.rows), 2) // reconnect cursor
+  // 重放/补写同一行不会画两张，内容以最后一条为准；旧状态不被改动
+  const s3 = teamStreamApply(s2, { id: 2, type: 'team_message', data: { ...reply, text: 'edited' } })
+  assert.deepEqual(s3.rows.map((x) => x.id), [1, 2])
+  assert.equal(s3.rows[1].text, 'edited')
+  assert.equal(s2.rows[1].text, 'done')
+  assert.equal(s0.rows.length, 0)
+
+  const members = [
+    { session_id: 's1', agent: 'writer', task: { id: 'rcpt_1', status: 'running', queue_position: null,
+      started_at: 100, created_at: 99 } },
+    { session_id: 'g0', agent: '', task: null },
+  ]
+  const s4 = teamStreamApply(s3, { type: 'team_state', data: { members } })
+  assert.deepEqual(s4.members, members)
+  assert.deepEqual(s3.members, [])
+
+  // delta 按成员会话 id 归位，content/reasoning 分开攒
+  const s5 = teamStreamApply(s4, { id: null, type: 'delta', session_id: 's1', task_id: 'rcpt_1',
+    data: { kind: 'content', text: 'Hel' } })
+  const s6 = teamStreamApply(s5, { type: 'delta', session_id: 's1', data: { kind: 'content', text: 'lo' } })
+  const s7 = teamStreamApply(s6, { type: 'delta', session_id: 's1', data: { kind: 'reasoning', text: 'think' } })
+  assert.deepEqual(s7.tails.s1, { content: 'Hello', reasoning: 'think' })
+  assert.deepEqual(s6.tails.s1, { content: 'Hello', reasoning: '' })
+  assert.deepEqual(s4.tails, {})
+  // 一轮结束/换轮时旧尾巴不留给下一轮
+  assert.deepEqual(teamStreamApply(s7, { type: 'team_state', data: { members: [
+    { session_id: 's1', agent: 'writer', task: null }] } }).tails, {})
+  assert.deepEqual(teamStreamApply(s7, { id: 3, type: 'team_message',
+    data: { id: 3, kind: 'reply', speaker: 'writer', text: 'done' } }).tails, {})
+  assert.equal(teamStreamApply(s7, { type: 'delta', data: { kind: 'content', text: 'no sid' } }), s7)
+  assert.deepEqual(teamStreamApply(s7, { type: 'delta', session_id: 's1',
+    data: { kind: 'reset', text: '' } }).tails, {}) // 失败轮丢掉流式尾巴
+  assert.equal(teamStreamApply(s7, { type: 'caught_up' }), s7)
+  assert.equal(teamStreamApply(null, null).rows.length, 0)
+})
+
+test('teamRunCards lists only active members with speaker, state, queue and start point', () => {
+  const state = {
+    rows: [],
+    members: [
+      { session_id: 'g0', agent: '', task: null },
+      { session_id: 's1', agent: 'writer', task: { id: 'rcpt_1', status: 'running', queue_position: null,
+        started_at: 100, created_at: 99 } },
+      { session_id: 's2', agent: 'reviewer', task: { id: 'rcpt_2', status: 'queued', queue_position: 2,
+        started_at: null, created_at: 101 } },
+      { session_id: 's3', agent: 'done', task: { id: 'rcpt_0', status: 'succeeded',
+        started_at: 90, created_at: 89 } },
+      { session_id: 's4' }, // 没有轮次
+    ],
+    tails: { s1: { content: 'draft', reasoning: '' } },
+  }
+  const members = [
+    { session_id: 'g0', agent: '', icon: '🤖' },
+    { session_id: 's1', agent: 'writer', name: '📝 writer', icon: '📝' },
+    { session_id: 's2', agent: 'reviewer' },
+  ]
+  const cards = teamRunCards(state, members, { general: '通用 agent' })
+  assert.deepEqual(cards.map((c) => c.session_id), ['s1', 's2'])
+  assert.equal(cards[0].name, '📝 writer')
+  assert.equal(cards[0].icon, '📝')
+  assert.equal(cards[0].status, 'running')
+  assert.equal(cards[0].started_at, 100)
+  assert.equal(cards[0].task_id, 'rcpt_1')
+  assert.deepEqual(cards[0].tail, { content: 'draft', reasoning: '' })
+  assert.equal(cards[1].name, 'reviewer') // 缓存没给名字时退回 agent
+  assert.equal(cards[1].icon, '🤖')
+  assert.equal(cards[1].status, 'queued')
+  assert.equal(cards[1].queue_position, 2)
+  assert.equal(cards[1].started_at, 0) // 排队中没有耗时起点
+  // 没拉到成员表时也能画卡片：发言人退回 agent / 通用 agent
+  const bare = teamRunCards(state)
+  assert.equal(bare[0].name, 'writer')
+  assert.equal(teamRunCards({ members: [{ session_id: 'g0', agent: '', task: state.members[1].task }] },
+    null, { general: '通用 agent' })[0].name, '通用 agent')
+  assert.deepEqual(teamRunCards(null), [])
 })

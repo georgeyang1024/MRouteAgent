@@ -29,8 +29,8 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
   chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
-import { isTeamChoice, isTeamSession, mergeSessions, mergeTeamMessages, teamAfter, teamCreateBody, teamMemberEntries,
-  teamOptions, teamRows, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
+import { emptyTeamStreamState, isTeamChoice, isTeamSession, mergeSessions, teamCreateBody, teamMemberEntries,
+  teamOptions, teamRows, teamRunCards, teamStreamApply, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -449,47 +449,94 @@ let trace = null // the session's trace subscription (traceStream.js)
 // The stream has been down for a few seconds; the header says so (ADR 0048).
 const streamDown = ref(false)
 
-// -- agent 团队群时间线（票 02）------------------------------------------------
-// 群容器不跑轮次，没有 trace 可跟；时间线由 GET team-messages 拉，2.5 秒增量轮询一次。
-// 真正的实时事件流是票 05 的事。
+// -- agent 团队实时流（票 02/05）------------------------------------------------
+// 群容器不跑轮次。时间线、成员运行状态和成员回复的流式尾巴都来自
+// GET /sessions/{id}/team-stream 的 SSE：followTrace 负责分页、按行 id 去重、
+// 断线退避重连（ADR 0019/0048），这里只把事件折进状态再画出来。
 const isTeam = computed(() => isTeamSession(session.value))
-const teamItems = ref([])
-const teamMembers = ref([])
+const teamMembers = ref([]) // team-members 缓存：名字与图标；SSE 的 team_state 只给 agent
 const teamError = ref('')
-const teamRowsView = computed(() => teamRows(teamItems.value, teamMembers.value, { general: t('chat.teamGeneral') }))
-let teamTimer = null
-let teamSeq = 0
-async function loadTeam(incremental = false) {
+const teamLoading = ref(false) // 首次 caught_up 之前不画半截历史
+const teamLive = ref(emptyTeamStreamState())
+const teamRowsView = computed(() => teamRows(teamLive.value.rows, teamMembers.value, { general: t('chat.teamGeneral') }))
+const teamRunView = computed(() => teamRunCards(teamLive.value, teamMembers.value, { general: t('chat.teamGeneral') }))
+const TEAM_BATCH = 500
+let teamStream = null // followTrace 订阅，和单聊的 trace 分开
+
+// delta 跟单聊的 live 一样攒 100ms 再写状态：token 来得比渲染快。
+const pendingTeamLive = new Map() // session_id -> { content, reasoning, reset }
+let teamLiveTimer = null
+function flushTeamLive() {
+  teamLiveTimer = null
+  if (!pendingTeamLive.size) return
+  let next = teamLive.value
+  for (const [sid, add] of pendingTeamLive) {
+    if (add.reset) next = teamStreamApply(next, { type: 'delta', session_id: sid, data: { kind: 'reset' } })
+    if (add.content) next = teamStreamApply(next, { type: 'delta', session_id: sid, data: { kind: 'content', text: add.content } })
+    if (add.reasoning) next = teamStreamApply(next, { type: 'delta', session_id: sid, data: { kind: 'reasoning', text: add.reasoning } })
+  }
+  pendingTeamLive.clear()
+  teamLive.value = next
+  stickToBottom()
+}
+function onTeamEvent(ev) {
+  if (ev.type === 'delta') {
+    const sid = ev.session_id || ''
+    if (!sid) return
+    const data = ev.data || {}
+    const add = pendingTeamLive.get(sid) || { content: '', reasoning: '', reset: false }
+    if (data.kind === 'reset') add.reset = true
+    else if (data.kind === 'content' || data.kind === 'reasoning') add[data.kind] += data.text || ''
+    else if (typeof data.content === 'string') add.content += data.content
+    pendingTeamLive.set(sid, add)
+    teamLiveTimer ||= setTimeout(flushTeamLive, LIVE_FLUSH_MS)
+    return
+  }
+  const before = teamLive.value.rows.length
+  const next = teamStreamApply(teamLive.value, ev)
+  teamLive.value = next
+  if (ev.type === 'team_message' && next.rows.length > before) nextTick(() => stickToBottom(true))
+}
+
+// 名字与图标不在 SSE 的 team_state 里，开群时拉一次成员表就够。
+async function loadTeamMembers() {
   const sid = props.id
   if (!sid || !isTeam.value) return
-  const seq = ++teamSeq
-  const after = incremental ? teamAfter(teamItems.value) : 0
   try {
-    const [timeline, members] = await Promise.all([
-      api.get(`/sessions/${sid}/team-messages${incremental ? '?after=' + after : ''}`),
-      !incremental && !teamMembers.value.length ? api.get(`/sessions/${sid}/team-members`) : Promise.resolve(null),
-    ])
-    if (seq !== teamSeq || sid !== props.id) return
-    const merged = mergeTeamMessages(teamItems.value, timeline.items || [])
-    const grew = merged.length !== teamItems.value.length
-    teamItems.value = merged
-    if (members) teamMembers.value = members.items || []
-    teamError.value = ''
-    if (grew) nextTick(() => stickToBottom(true))
+    const res = await api.get(`/sessions/${sid}/team-members`)
+    if (sid === props.id && isTeam.value) teamMembers.value = res.items || []
   } catch (e) {
-    if (seq === teamSeq) teamError.value = e.message
+    if (sid === props.id) teamError.value = e.message
   }
 }
-function stopTeamPoll() {
-  clearInterval(teamTimer)
-  teamTimer = null
-  teamSeq++
+function startTeamStream(sid) {
+  if (!sid) return
+  teamLoading.value = true
+  teamStream = followTrace({
+    path: `/sessions/${sid}/team-stream`,
+    limit: TEAM_BATCH,
+    onEvent: (ev) => { if (sid === props.id) onTeamEvent(ev) },
+    onCaughtUp: ({ initial }) => {
+      if (sid !== props.id) return
+      teamLoading.value = false
+      teamError.value = ''
+      if (initial) nextTick(() => stickToBottom(true))
+    },
+    onDown: (down) => { if (sid === props.id) streamDown.value = down },
+  })
 }
-function startTeamPoll() {
-  stopTeamPoll()
-  if (!isTeam.value) return
-  loadTeam(false)
-  teamTimer = setInterval(() => loadTeam(true), 2500)
+function stopTeamStream() {
+  teamStream?.stop()
+  teamStream = null
+  clearTimeout(teamLiveTimer)
+  teamLiveTimer = null
+  pendingTeamLive.clear()
+  streamDown.value = false
+  teamLoading.value = false
+}
+function teamRunTime(card) {
+  const from = card.started_at || card.created_at || 0
+  return from ? fmtDuration(Math.max(0, now.value / 1000 - from)) : ''
 }
 
 // 成员列表（票 07）：team-members 的缓存也用来给群里的成员入口和气泡发言人链接。
@@ -2095,9 +2142,9 @@ function onEvent(ev) {
 
 async function open() {
   stopStream()
-  stopTeamPoll()
+  stopTeamStream()
   closeTeamTrace()
-  teamItems.value = []
+  teamLive.value = emptyTeamStreamState()
   teamMembers.value = []
   teamError.value = ''
   saveCurrentScroll() // the outgoing session's position, before it is dropped
@@ -2148,9 +2195,10 @@ async function open() {
     tuneAfterOpen = ''
   }
   if (session.value) {
-    if (isTeam.value) { // 群时间线不跟 trace；群容器没有轮次
+    if (isTeam.value) { // 群时间线走 team-stream，不跟单聊的 trace
       loadingHistory.value = false
-      startTeamPoll()
+      loadTeamMembers()
+      startTeamStream(props.id)
     } else startStream(props.id)
     loadActivity()
   } else loadingHistory.value = false // nothing to load: show the empty state
@@ -2301,7 +2349,7 @@ onUnmounted(() => {
   saveDraft(props.id || '', draft.value, doneImages()) // leaving the tab: the text and images stay with the session
   setAttached([])
   stopStream()
-  stopTeamPoll()
+  stopTeamStream()
   closeTeamTrace()
   stopAll?.()
   clearInterval(tick)
@@ -2469,8 +2517,8 @@ async function send(text = draft.value.trim()) {
     reconcileClientTask(sent.task_id, props.id)
     for (const a of images) dropItem(a)
     composerNote.value = null
-    if (isTeam.value) await loadTeam(true) // 后端自动落群时间线，刷新增量
-    else await loadSession()
+    // 群时间线的新行由 team-stream 推来，不用轮询刷新
+    if (!isTeam.value) await loadSession()
     stickToBottom(true)
     error.value = ''
   } catch (e) {
@@ -2883,41 +2931,58 @@ async function confirmPurge() {
               </button>
             </transition>
           </div>
-          <!-- agent 团队（票 02）：群时间线是投影，只画用户消息和成员回复，不渲染 trace/工具调用 -->
+          <!-- agent 团队（票 02/05）：群时间线是投影，只画用户消息和成员回复，不渲染 trace/工具调用 -->
           <div v-if="isTeam" class="team-timeline">
             <p v-if="teamError" class="error-text small">{{ teamError }}</p>
-            <!-- 成员列表（票 07）：每个成员都在自己的会话里，点进去就能继续单聊 -->
-            <div v-if="teamMemberList.length" class="team-member-list">
-              <a v-for="m in teamMemberList" :key="m.session_id" class="team-member" :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">
-                <span class="agent-chip"><span class="nm">{{ m.icon }} {{ m.name }}</span></span>
-                <span class="small">{{ t('chat.teamOpenChat') }}</span>
-              </a>
-            </div>
-            <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
-            <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="'team-' + row.kind">
-              <template v-if="row.kind === 'user'">
-                <div class="bubble user"><MarkdownView :text="row.text" /></div>
-              </template>
-              <!-- 成员回复与成员位置的错误气泡都署名；发言人也可直接进该成员的会话（票 07） -->
-              <template v-else>
+            <div v-if="teamLoading" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
+            <template v-if="!teamLoading">
+              <!-- 成员列表（票 07）：每个成员都在自己的会话里，点进去就能继续单聊 -->
+              <div v-if="teamMemberList.length" class="team-member-list">
+                <a v-for="m in teamMemberList" :key="m.session_id" class="team-member" :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">
+                  <span class="agent-chip"><span class="nm">{{ m.icon }} {{ m.name }}</span></span>
+                  <span class="small">{{ t('chat.teamOpenChat') }}</span>
+                </a>
+              </div>
+              <!-- 运行卡（票 05）：team_state 的在跑/排队成员，尾巴来自成员会话的 delta -->
+              <div v-for="card in teamRunView" :key="card.session_id + ':' + card.task_id" class="team-row team-running">
                 <div class="team-speaker">
-                  <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ row.icon }} {{ row.name }}</span></a>
-                  <span v-else class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span>
+                  <a v-if="card.session_id" class="agent-chip team-member-link" :href="'#/chat/' + card.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ card.icon }} {{ card.name }}</span></a>
+                  <span v-else class="agent-chip" :title="card.name"><span class="nm">{{ card.icon }} {{ card.name }}</span></span>
                 </div>
-                <div v-if="row.kind === 'notice'" class="bubble team-error"><MarkdownView :text="row.text" /></div>
-                <div v-else class="bubble assistant"><MarkdownView :text="row.text" /></div>
-                <div v-if="row.meta || row.task_id || row.session_id" class="team-meta note">
-                  <template v-if="row.meta">
-                    <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(row.meta.seconds) }}</span>
-                    <span v-if="row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ row.meta.model }}</span></span>
-                    <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: row.meta.tools }) }}</span>
-                  </template>
-                  <span class="spacer"></span>
-                  <button v-if="row.task_id" type="button" class="link" @click="openTeamTrace(row)">{{ t('chat.teamProcess') }}</button>
-                  <a v-if="row.session_id" class="link" :href="'#/chat/' + row.session_id">{{ t('chat.teamOpenChat') }}</a>
+                <div class="bubble assistant team-run-bubble">
+                  <MarkdownView v-if="card.tail.content" :text="card.tail.content" />
+                  <span v-else class="muted">…</span>
                 </div>
-              </template>
-            </div>
+                <div class="team-meta note">
+                  <span class="stat"><UiIcon name="timer" :size="13" /> {{ card.status === 'queued' ? t('chat.teamQueue', { n: card.queue_position || 1 }) : t('chat.teamRunning', { t: teamRunTime(card) }) }}</span>
+                </div>
+              </div>
+              <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
+              <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="'team-' + row.kind">
+                <template v-if="row.kind === 'user'">
+                  <div class="bubble user"><MarkdownView :text="row.text" /></div>
+                </template>
+                <!-- 成员回复与成员位置的错误气泡都署名；发言人也可直接进该成员的会话（票 07） -->
+                <template v-else>
+                  <div class="team-speaker">
+                    <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ row.icon }} {{ row.name }}</span></a>
+                    <span v-else class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span>
+                  </div>
+                  <div v-if="row.kind === 'notice'" class="bubble team-error"><MarkdownView :text="row.text" /></div>
+                  <div v-else class="bubble assistant"><MarkdownView :text="row.text" /></div>
+                  <div v-if="row.meta || row.task_id || row.session_id" class="team-meta note">
+                    <template v-if="row.meta">
+                      <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(row.meta.seconds) }}</span>
+                      <span v-if="row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ row.meta.model }}</span></span>
+                      <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: row.meta.tools }) }}</span>
+                    </template>
+                    <span class="spacer"></span>
+                    <button v-if="row.task_id" type="button" class="link" @click="openTeamTrace(row)">{{ t('chat.teamProcess') }}</button>
+                    <a v-if="row.session_id" class="link" :href="'#/chat/' + row.session_id">{{ t('chat.teamOpenChat') }}</a>
+                  </div>
+                </template>
+              </div>
+            </template>
           </div>
           <template v-else>
             <div v-if="loadingHistory" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>

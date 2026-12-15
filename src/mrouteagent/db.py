@@ -463,6 +463,13 @@ def run_schema(conn: sqlite3.Connection, script: str) -> None:
         raise
 
 
+# 一条群时间线行连同它那一轮的概要（票 03 起就在用，票 05 的单行读取复用同一份）。
+TEAM_MESSAGE_SELECT = (
+    "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, "
+    "t.started_at, t.finished_at, t.models, t.tool_calls "
+    "FROM team_messages tm LEFT JOIN tasks t ON t.id = tm.task_id")
+
+
 class Database:
     def __init__(self, path: str | Path):
         self.path = str(path)
@@ -1030,23 +1037,46 @@ class Database:
             (group_id, kind, speaker, task_id, text, time.time()))
         return int(row["id"])
 
-    def list_team_messages(self, group_id: str, after: int = 0) -> list[dict]:
+    def _team_item(self, row: dict) -> dict:
+        item = {k: row[k] for k in ("id", "kind", "speaker", "task_id", "text", "created_at")}
+        item["task"] = ({"started_at": row["started_at"], "finished_at": row["finished_at"],
+                         "models": row["models"], "tool_calls": row["tool_calls"]}
+                        if row["task_id"] else None)
+        return item
+
+    def list_team_messages(self, group_id: str, after: int = 0, limit: int = 0) -> list[dict]:
         """群时间线；带 task_id 的行附上那一轮的 started_at/finished_at/models/tool_calls，
-        供群视图画回复气泡下的一行信息（耗时/模型/工具数）。轮次已被清理时为 None。"""
+        供群视图画回复气泡下的一行信息（耗时/模型/工具数）。轮次已被清理时为 None。
+        limit>0 时只取前 limit 行：群事件流的 backlog 按页拉（票 05）。"""
+        sql = (TEAM_MESSAGE_SELECT +
+               " WHERE tm.group_id = ? AND tm.id > ? ORDER BY tm.id")
+        params: list = [group_id, max(0, int(after))]
+        if limit:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [self._team_item(row) for row in self.all(sql, params)]
+
+    def team_message(self, group_id: str, message_id: int) -> dict | None:
+        """一条群时间线行（带同一份一轮信息）：写完行就地取它推给实时流（票 05）。"""
+        row = self.one(TEAM_MESSAGE_SELECT + " WHERE tm.group_id = ? AND tm.id = ?",
+                       (group_id, message_id))
+        return self._team_item(row) if row else None
+
+    def team_active_tasks(self, group_id: str) -> list[dict]:
+        """成员会话当前 queued/running 的轮：一个成员一条（有在跑的取在跑的，
+        都在排队时取最早那条 = 下一个开跑的）。队列位由调用方按内存队列补。"""
         rows = self.all(
-            "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, "
-            "t.started_at, t.finished_at, t.models, t.tool_calls "
-            "FROM team_messages tm LEFT JOIN tasks t ON t.id = tm.task_id "
-            "WHERE tm.group_id = ? AND tm.id > ? ORDER BY tm.id",
-            (group_id, max(0, int(after))))
-        items = []
+            "SELECT t.id, t.session_id, t.status, t.started_at, t.created_at "
+            "FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND s.deleted_at IS NULL "
+            "AND t.status IN ('queued', 'running') ORDER BY t.created_at, t.rowid",
+            (group_id,))
+        best: dict[str, dict] = {}
         for row in rows:
-            item = {k: row[k] for k in ("id", "kind", "speaker", "task_id", "text", "created_at")}
-            item["task"] = ({"started_at": row["started_at"], "finished_at": row["finished_at"],
-                             "models": row["models"], "tool_calls": row["tool_calls"]}
-                            if row["task_id"] else None)
-            items.append(item)
-        return items
+            current = best.get(row["session_id"])
+            if current is None or (current["status"] != "running" and row["status"] == "running"):
+                best[row["session_id"]] = row
+        return list(best.values())
 
     def team_members(self, group_id: str, deleted: bool | None = None) -> list[dict]:
         """群里的成员会话（建群顺序即通用 agent 在前）；deleted=None 全部（级联删除用），

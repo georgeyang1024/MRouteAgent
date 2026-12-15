@@ -223,6 +223,8 @@ const messages = {
       mentionGeneral: 'General agent', mentionGeneralHint: 'Mention this one to have the General agent handle the message',
       mentionBroken: '{name} is unavailable: {error}',
       teamTools: 'Tools {n}',
+      // 群实时流（票 05）：运行中成员的卡片状态
+      teamRunning: 'Running for {t}', teamQueue: 'Queued · position {n}',
       teamDeleteTitle: 'Delete this agent team?',
       teamDeleteText: 'The team goes to the recycle bin and all of its member conversations go with it.',
       teamImagesHint: 'Images are not part of a team timeline yet. Remove them to send.',
@@ -938,6 +940,8 @@ const messages = {
       mentionGeneral: '通用 agent', mentionGeneralHint: '点名它即由通用 agent 处理这条消息',
       mentionBroken: '{name} 不可用：{error}',
       teamTools: '工具 {n}',
+      // 群实时流（票 05）：运行中成员的卡片状态
+      teamRunning: '处理中 {t}', teamQueue: '排队第 {n} 位',
       teamDeleteTitle: '删除这个 agent 团队？',
       teamDeleteText: '群会进回收站，全部成员会话也会一起删除。',
       teamImagesHint: '群时间线暂不支持图片，移除图片后再发送。',

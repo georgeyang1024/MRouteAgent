@@ -1440,6 +1440,11 @@ button.thumb:hover { filter: brightness(0.94); }
 .team-member .small { color: var(--accent); }
 .team-member:hover .small { text-decoration: underline; }
 .team-meta .spacer { flex: 1 1 auto; }
+
+/* 群实时流（票 05）：在跑/排队的成员卡，虚线区别于已落定的回复 */
+.team-row.team-running { border: 1px dashed var(--accent); border-radius: 10px; padding: 10px 12px; background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.team-running .bubble.assistant { max-width: 100%; }
+.team-running .team-meta { margin-top: 6px; }
 .modal.team-trace-modal { max-width: 1000px; width: calc(100vw - 32px); max-height: calc(100vh - 120px); overflow: auto; }
 .team-trace-result { max-width: 85%; margin-bottom: 12px; }
 .team-trace-loading { display: flex; align-items: center; gap: 6px; }
