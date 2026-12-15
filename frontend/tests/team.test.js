@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
 import { isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
-  teamCreateBody, teamOptions, teamRows, TEAM_VALUE } from '../src/team.js'
+  teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamRows, teamTracePaths,
+  teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'General agent', icon: '🤖' },
@@ -108,4 +109,59 @@ test('a reply bubble carries one meta line (duration, model, tools) from its tas
     { seconds: 1, model: '', tools: 1 })
   // 多个模型标签（failover）都列出来
   assert.equal(reply({ started_at: 1, finished_at: 2, models: '["a","b"]', tool_calls: 0 }).meta.model, 'a, b')
+})
+
+test('member entries link every team member to its own chat session, in build order', () => {
+  const members = [
+    { session_id: 'g0', agent: '', name: '', icon: '🤖' },
+    { session_id: 's1', agent: 'writer', name: '📝 writer', icon: '📝' },
+    { session_id: 's2', agent: 'reviewer' }, // 没给名字和图标时兜底
+    { agent: 'gone' }, // 没拉到会话 id 的不画入口
+  ]
+  assert.deepEqual(teamMemberEntries(members, { general: '通用 agent' }), [
+    { agent: '', session_id: 'g0', name: '通用 agent', icon: '🤖' },
+    { agent: 'writer', session_id: 's1', name: '📝 writer', icon: '📝' },
+    { agent: 'reviewer', session_id: 's2', name: 'reviewer', icon: '🤖' },
+  ])
+  assert.deepEqual(teamMemberEntries(null, {}), [])
+  assert.equal(teamMemberSession(members, ''), 'g0')
+  assert.equal(teamMemberSession(members, 'writer'), 's1')
+  assert.equal(teamMemberSession(members, 'unknown'), '')
+})
+
+test('reply and notice rows carry the speaker session, used by the Open chat links', () => {
+  const members = [{ session_id: 'g0', agent: '', icon: '🤖' }, { session_id: 's1', agent: 'writer', icon: '📝' }]
+  const rows = teamRows([
+    { id: 1, kind: 'user', text: '@writer hi' },
+    { id: 2, kind: 'reply', speaker: 'writer', text: 'done', task_id: 'rcpt_1' },
+    { id: 3, kind: 'notice', speaker: '', text: 'boom', task_id: 'rcpt_2' },
+    { id: 4, kind: 'notice', speaker: 'unknown', text: 'boom' },
+  ], members, { general: '通用 agent' })
+  assert.deepEqual(rows.map((r) => r.session_id), ['', 's1', 'g0', ''])
+  // 没有成员缓存时不能给一个跳不到的链接
+  assert.equal(teamRows([{ id: 5, kind: 'reply', speaker: 'writer', text: 'x' }], [], {})[0].session_id, '')
+})
+
+test('the process modal fetches one task and folds its events into one turn', () => {
+  assert.deepEqual(teamTracePaths('rcpt_1'), {
+    task: '/tasks/rcpt_1', events: '/tasks/rcpt_1/events',
+  })
+  const task = { id: 'rcpt_1', status: 'running', instruction: 'hi', result: '' }
+  const events = [{ id: 1, type: 'llm_call' }, { id: 2, type: 'tool_result' }]
+  const fold = (evs) => evs.slice().reverse() // 调用方注入 turnRows.js 的 buildRows
+  const turn = teamTraceView(task, events, fold)
+  assert.equal(turn.task, task) // 就是气泡 task_id 对应的那一轮
+  assert.deepEqual(turn.rows, [events[1], events[0]])
+  assert.equal(turn.running, true)
+  assert.equal(teamTraceView({ ...task, status: 'succeeded' }, events, fold).running, false)
+  assert.equal(teamTraceView({ ...task, status: 'cancelled' }, events, fold).running, false)
+  assert.equal(teamTraceView(null, events, fold), null)
+  assert.deepEqual(teamTraceView(task, null, fold).rows, [])
+})
+
+test('the modal repeats the same result as the group bubble', () => {
+  assert.equal(teamTraceResult({ result: '  done\n' }, 'bubble text'), 'done')
+  assert.equal(teamTraceResult({ result: '   ' }, 'bubble text '), 'bubble text')
+  assert.equal(teamTraceResult(null, 'bubble text'), 'bubble text')
+  assert.equal(teamTraceResult({}, ''), '')
 })

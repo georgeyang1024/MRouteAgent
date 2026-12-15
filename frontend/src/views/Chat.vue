@@ -18,6 +18,7 @@ import ImageThumb from '../components/ImageThumb.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import ChangesDrawer from '../components/ChangesDrawer.vue'
+import TeamTraceModal from '../components/TeamTraceModal.vue'
 import UiIcon from '../components/UiIcon.vue'
 import UiDatePicker from '../components/UiDatePicker.vue'
 import UiSelect from '../components/UiSelect.vue'
@@ -28,8 +29,8 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
   chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
-import { isTeamChoice, isTeamSession, mergeSessions, mergeTeamMessages, teamAfter, teamCreateBody, teamOptions,
-  teamRows, TEAM_VALUE } from '../team'
+import { isTeamChoice, isTeamSession, mergeSessions, mergeTeamMessages, teamAfter, teamCreateBody, teamMemberEntries,
+  teamOptions, teamRows, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -46,7 +47,8 @@ const diffCall = computed(() => {
     const c = findCall(turn.rows, diffId.value)
     if (c) return c
   }
-  return null
+  // 群的处理过程弹窗也画工具调用；它不在 turns 里，按 id 从弹窗那一轮找
+  return findCall(traceTurn.value?.rows || [], diffId.value)
 })
 
 const props = defineProps({ id: String })
@@ -488,6 +490,52 @@ function startTeamPoll() {
   if (!isTeam.value) return
   loadTeam(false)
   teamTimer = setInterval(() => loadTeam(true), 2500)
+}
+
+// 成员列表（票 07）：team-members 的缓存也用来给群里的成员入口和气泡发言人链接。
+const teamMemberList = computed(() => teamMemberEntries(teamMembers.value, { general: t('chat.teamGeneral') }))
+
+// 处理过程弹窗（票 07）：群本身没有轮次，按气泡的 task_id 走单聊看轮次的取数路径
+// （GET /tasks/{id} + /tasks/{id}/events，同 turnBriefs.js），再交给 ChatTurn 画。
+const traceRow = ref(null)
+const traceTurn = ref(null)
+const traceStatus = ref('')
+const traceError = ref('')
+let traceSeq = 0
+async function loadTeamTrace(taskId) {
+  if (!taskId || !traceRow.value || traceRow.value.task_id !== taskId) return
+  const seq = ++traceSeq
+  traceTurn.value = null
+  traceStatus.value = 'loading'
+  traceError.value = ''
+  diffId.value = ''
+  const paths = teamTracePaths(taskId)
+  try {
+    const [task, events] = await Promise.all([
+      api.get(paths.task),
+      api.get(paths.events),
+    ])
+    if (seq !== traceSeq || !traceRow.value || traceRow.value.task_id !== taskId) return
+    traceTurn.value = teamTraceView(task, events, buildRows)
+    traceStatus.value = 'ready'
+  } catch (e) {
+    if (seq !== traceSeq) return
+    traceError.value = e.message
+    traceStatus.value = 'error'
+  }
+}
+function openTeamTrace(row) {
+  if (!row?.task_id) return
+  traceRow.value = row
+  loadTeamTrace(row.task_id)
+}
+function closeTeamTrace() {
+  traceSeq++
+  traceRow.value = null
+  traceTurn.value = null
+  traceStatus.value = ''
+  traceError.value = ''
+  diffId.value = ''
 }
 
 // -- following the stored trace -----------------------------------------------
@@ -2048,6 +2096,7 @@ function onEvent(ev) {
 async function open() {
   stopStream()
   stopTeamPoll()
+  closeTeamTrace()
   teamItems.value = []
   teamMembers.value = []
   teamError.value = ''
@@ -2253,6 +2302,7 @@ onUnmounted(() => {
   setAttached([])
   stopStream()
   stopTeamPoll()
+  closeTeamTrace()
   stopAll?.()
   clearInterval(tick)
   clearTimeout(listTimer)
@@ -2836,23 +2886,36 @@ async function confirmPurge() {
           <!-- agent 团队（票 02）：群时间线是投影，只画用户消息和成员回复，不渲染 trace/工具调用 -->
           <div v-if="isTeam" class="team-timeline">
             <p v-if="teamError" class="error-text small">{{ teamError }}</p>
+            <!-- 成员列表（票 07）：每个成员都在自己的会话里，点进去就能继续单聊 -->
+            <div v-if="teamMemberList.length" class="team-member-list">
+              <a v-for="m in teamMemberList" :key="m.session_id" class="team-member" :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">
+                <span class="agent-chip"><span class="nm">{{ m.icon }} {{ m.name }}</span></span>
+                <span class="small">{{ t('chat.teamOpenChat') }}</span>
+              </a>
+            </div>
             <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
             <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="'team-' + row.kind">
               <template v-if="row.kind === 'user'">
                 <div class="bubble user"><MarkdownView :text="row.text" /></div>
               </template>
-              <!-- 成员回复与成员位置的错误气泡都署名；回复下面还有一行信息（票 03） -->
+              <!-- 成员回复与成员位置的错误气泡都署名；发言人也可直接进该成员的会话（票 07） -->
               <template v-else>
-                <div class="team-speaker"><span class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span></div>
+                <div class="team-speaker">
+                  <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ row.icon }} {{ row.name }}</span></a>
+                  <span v-else class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span>
+                </div>
                 <div v-if="row.kind === 'notice'" class="bubble team-error"><MarkdownView :text="row.text" /></div>
-                <template v-else>
-                  <div class="bubble assistant"><MarkdownView :text="row.text" /></div>
-                  <div v-if="row.meta" class="team-meta note">
+                <div v-else class="bubble assistant"><MarkdownView :text="row.text" /></div>
+                <div v-if="row.meta || row.task_id || row.session_id" class="team-meta note">
+                  <template v-if="row.meta">
                     <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(row.meta.seconds) }}</span>
                     <span v-if="row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ row.meta.model }}</span></span>
                     <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: row.meta.tools }) }}</span>
-                  </div>
-                </template>
+                  </template>
+                  <span class="spacer"></span>
+                  <button v-if="row.task_id" type="button" class="link" @click="openTeamTrace(row)">{{ t('chat.teamProcess') }}</button>
+                  <a v-if="row.session_id" class="link" :href="'#/chat/' + row.session_id">{{ t('chat.teamOpenChat') }}</a>
+                </div>
               </template>
             </div>
           </div>
@@ -3594,5 +3657,7 @@ async function confirmPurge() {
     </div>
   </div>
 
+  <TeamTraceModal :row="traceRow" :turn="traceTurn" :status="traceStatus" :error="traceError" :live="live"
+                  @close="closeTeamTrace" @retry="loadTeamTrace(traceRow?.task_id)" @diff="openDiff" />
   <DiffModal :call="diffCall" @close="closeDiff" />
 </template>

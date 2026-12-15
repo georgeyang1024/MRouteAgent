@@ -216,6 +216,9 @@ const messages = {
       teamName: '👥 agent团队',
       teamPickHint: 'Create a team: every available agent joins, with the General agent always present. No agent chip appears in the group.',
       teamGeneral: 'General agent', teamEmpty: 'No messages in this team yet. Send one to start the timeline.',
+      // 群聊成员入口与单轮处理过程弹窗（票 07）
+      teamProcess: 'Process details', teamOpenChat: 'Open chat',
+      teamTraceLoading: 'Loading this turn…', teamTraceFailed: 'Could not load this turn: {error}',
       // 群聊 @ 点名（票 04）：补全列表的通用条目与坏成员提示
       mentionGeneral: 'General agent', mentionGeneralHint: 'Mention this one to have the General agent handle the message',
       mentionBroken: '{name} is unavailable: {error}',
@@ -928,6 +931,9 @@ const messages = {
       teamName: '👥 agent团队',
       teamPickHint: '选中即建群：建群时全部可用的 agent 与通用 agent 一起加入，群内不再显示 agent 胶囊。',
       teamGeneral: '通用 agent', teamEmpty: '群里还没有消息，发一条开始群时间线。',
+      // 群聊成员入口与单轮处理过程弹窗（票 07）
+      teamProcess: '处理过程', teamOpenChat: '打开对话',
+      teamTraceLoading: '正在加载这一轮…', teamTraceFailed: '这一轮加载失败：{error}',
       // 群聊 @ 点名（票 04）：补全列表的通用条目与坏成员提示
       mentionGeneral: '通用 agent', mentionGeneralHint: '点名它即由通用 agent 处理这条消息',
       mentionBroken: '{name} 不可用：{error}',

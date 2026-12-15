@@ -52,6 +52,46 @@ export function mergeTeamMessages(items, incoming) {
   return [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id))
 }
 
+// 群成员入口（票 07）：team-members 的每项都带一个真实成员会话 id，通用成员
+// （agent=''）也一样。列表按服务端给的建群顺序返回，这里保持原序；没拉到的
+// 会话 id 不画入口，避免出现点了却跳不到对话的链接。
+export function teamMemberEntries(members, labels) {
+  const general = labels?.general || MAIN_AGENT_NAME
+  return (members || []).filter((m) => m && m.session_id).map((m) => ({
+    agent: m.agent || '', session_id: m.session_id,
+    name: m.agent ? (m.name || m.agent) : general,
+    icon: m.icon || '🤖',
+  }))
+}
+
+// 一行气泡属于哪个成员会话（发言人的 agent 对成员的 agent）；没有缓存到成员时
+// 返回空串，调用方据此不画「打开对话」。
+export function teamMemberSession(members, speaker) {
+  return (members || []).find((m) => m && (m.agent || '') === (speaker || ''))?.session_id || ''
+}
+
+const TRACE_FINAL = ['succeeded', 'failed', 'over_limit', 'cancelled', 'timeout']
+
+// 弹窗取数的两个地址（票 07）：都用气泡的那一个 task_id，和单聊看轮次详情
+// 的取数路径相同（turnBriefs.js 的 loadDetail）。
+export function teamTracePaths(taskId) {
+  return { task: '/tasks/' + taskId, events: `/tasks/${taskId}/events` }
+}
+
+// 弹窗里要画的轮次：任务行来自 GET /tasks/{id}，事件来自 GET /tasks/{id}/events。
+// fold 由调用方注入 turnRows.js 的 buildRows（那个模块依赖 Vue，纯函数这里不直接引）。
+export function teamTraceView(task, events, fold = (evs) => evs) {
+  if (!task || !task.id) return null
+  return { task, rows: fold(events || []), running: !TRACE_FINAL.includes(task.status) }
+}
+
+// 弹窗里复述群里那一条结果：优先用本轮任务行的结果，任务行结果被清掉时退回
+// 群时间线的原文，保证弹窗与气泡说的是同一轮的同一个结果。
+export function teamTraceResult(task, rowText) {
+  const result = typeof task?.result === 'string' ? task.result.trim() : ''
+  return result || String(rowText || '').trim()
+}
+
 // 回复气泡下的一行信息（耗时/模型/工具数）：来自群时间线行附带的任务行；
 // 轮次还没跑完或已被清理时没有可画的数据，返回 null 隐藏这一行。
 function teamTaskMeta(raw) {
@@ -79,7 +119,8 @@ export function teamRows(items, members, labels) {
       : member ? (member.agent ? (member.name || member.agent) : general) : (speaker || general)
     return {
       id: m.id, kind: m.kind, text: m.text || '', task_id: m.task_id || '',
-      speaker, name,
+      // 用户消息没有发言人，也不给它挂成员会话入口
+      speaker, name, session_id: named ? teamMemberSession(members, speaker) : '',
       meta: m.kind === 'reply' ? teamTaskMeta(m.task) : null,
       icon: member?.icon || '🤖', created_at: m.created_at || 0,
     }
