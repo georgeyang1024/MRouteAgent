@@ -291,8 +291,8 @@ For a read-only reviewer, do not turn `modify_exec` off: that also removes `bash
 
 ### Pick a position
 
-- **Chat** — type `@` at the start of a message (or after whitespace), or open the agent chip to the left of the model dropdown in the composer; both use the same list, starting with the main agent. **New chat** and a conversation's **Settings** show the chosen agent's effective configuration read-only. In the terminal, `/agent` lists and switches (`/agent main` goes back). The choice is stored on the session (`sessions.agent`) and applies from the next turn; switching silently sets the model to the agent's (you can still change it from the composer dropdown), and the history is untouched.
-- **AgentTask** — the new-task dialog has an Agent dropdown; selecting one replaces the time-limit field with the agent's effective limit. Over MCP, each item of `submit_tasks` takes an optional `agent`; leaving it out uses the main agent, never the agent of the turn that submitted the batch. The name is resolved against the task's `cwd`, project agents first; an unknown or broken name rejects the whole batch.
+- **Chat** — type `@` at the start of a message (or after whitespace), or open the agent chip to the left of the model dropdown in the composer; both use the same list, starting with the General agent. **New chat** and a conversation's **Settings** show the chosen agent's effective configuration read-only. In the terminal, `/agent` lists and switches (`/agent main` goes back). The choice is stored on the session (`sessions.agent`) and applies from the next turn; switching silently sets the model to the agent's (you can still change it from the composer dropdown), and the history is untouched.
+- **AgentTask** — the new-task dialog has an Agent dropdown; selecting one replaces the time-limit field with the agent's effective limit. Over MCP, each item of `submit_tasks` takes an optional `agent`; leaving it out uses the General agent, never the agent of the turn that submitted the batch. The name is resolved against the task's `cwd`, project agents first; an unknown or broken name rejects the whole batch.
 - **Integration and sentinel** — choose an agent in **Integration settings** (`integration_agent`) or **Sentinel settings** (`assistant_agent`). The list covers system agents plus project agents under each fixed working directory; the change applies from the next turn.
 
 ### Delegation
@@ -310,7 +310,7 @@ For a read-only reviewer, do not turn `modify_exec` off: that also removes `bash
 }
 ```
 
-The last item has no `agent`, so it runs with the main agent. The panel records the actual agent on each turn and filters the task list by agent.
+The last item has no `agent`, so it runs with the General agent. The panel records the actual agent on each turn and filters the task list by agent.
 
 ## Security
 

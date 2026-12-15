@@ -1120,7 +1120,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(409, f"agent <{name}> 还被{'、'.join(blockers)}用着，请先在对应设置里换掉")
         if not path.is_file():
             # 文件已经不在了：没有东西可删，清掉还指着这个名字的会话与任务，
-            # 列表里那一行才消失（空名字 = 主 agent）。
+            # 列表里那一行才消失（空名字 = 通用 agent）。
             with db.transaction() as tx:
                 sessions = tx.execute("UPDATE sessions SET agent = '' WHERE agent = ?", (name,)).rowcount
                 tasks = tx.execute("UPDATE tasks SET agent = '' WHERE agent = ?", (name,)).rowcount
@@ -1260,7 +1260,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if blocked:
                 raise HTTPException(400, f"this session runs under agent <{effective_agent}>: "
                                          f"{', '.join(sorted(blocked))} come from the agent's configuration "
-                                         "and cannot be set on the session (switch to the main agent first)")
+                                         "and cannot be set on the session (switch to the General agent first)")
         if body.title is not None:
             fields["title"] = body.title.strip()[:200]
         if body.marker is not None:
@@ -2039,7 +2039,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         task["agent"] = task.get("agent") or ""
         # The agent this turn actually ran under, as the detail table shows it
         # (ADR 0116 §6): icon, status and the reason when its file is gone.
-        # Main agent has no brief at all, so it can never be mistaken for a
+        # General agent has no brief at all, so it can never be mistaken for a
         # broken one.
         task["agent_brief"] = _agent_brief(task["cwd"], task["agent"]) if task["agent"] else None
         return task

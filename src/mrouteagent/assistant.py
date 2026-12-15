@@ -599,7 +599,7 @@ class AssistantManager:
             updates.update(want)
         if updates:
             self.db.update_session(sid, **updates)
-            # 来源变了：下一轮重新合成提示词快照，而不是沿用主 agent 的版本
+            # 来源变了：下一轮重新合成提示词快照，而不是沿用通用 agent 的版本
             self.db.mark_prompt_snapshot_stale(sid)
 
     def apply_settings(self, body: dict) -> None:

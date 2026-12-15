@@ -12,9 +12,9 @@ const items = [
 ]
 
 test('the dropdown starts with the main agent and keeps the two sources', () => {
-  const options = slotAgentOptions(items, { main: 'Main agent', project: 'Project', system: 'System' })
+  const options = slotAgentOptions(items, { main: 'General agent', project: 'Project', system: 'System' })
   assert.equal(options.length, 3)
-  assert.deepEqual(options[0], { name: '', label: 'Main agent', source: 'main', icon: '🤖', ok: true })
+  assert.deepEqual(options[0], { name: '', label: 'General agent', source: 'main', icon: '🤖', ok: true })
   assert.equal(options[0].name, '')
   assert.equal(options[1].name, MAIN_AGENT_NAME === 'main' ? 'int-writer' : options[1].name)
   assert.equal(options[1].sourceLabel, 'Project')
@@ -35,9 +35,9 @@ test('only defined and active keys are covered', () => {
 })
 
 test('the tooltip names the agent but inserts no text into the item', () => {
-  assert.equal(coveredName({ name: 'int-writer', icon: '📝' }, 'Main agent'), '📝 int-writer')
-  assert.equal(coveredName(null, '主 agent'), '主 agent')
-  assert.equal(coveredName(undefined, '主 agent', ''), '主 agent')
+  assert.equal(coveredName({ name: 'int-writer', icon: '📝' }, 'General agent'), '📝 int-writer')
+  assert.equal(coveredName(null, '通用 agent'), '通用 agent')
+  assert.equal(coveredName(undefined, '通用 agent', ''), '通用 agent')
 })
 
 test('an agent model maps onto the settings form choice', () => {

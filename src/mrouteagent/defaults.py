@@ -357,7 +357,7 @@ DEFAULT_TOOL_DESCRIPTIONS = {
         "message uses only ## Conclusion and ## Evidence — no To do. Each task may optionally specify "
         "an `agent` parameter (name) to choose which agent runs it; the name is resolved against the "
         "task's working directory (project agents first, then system agents). If omitted, the task runs "
-        "with the main agent. If the agent is not found or invalid, the entire batch is rejected with "
+        "with the General agent. If the agent is not found or invalid, the entire batch is rejected with "
         "a list of available agents."
     ),
     "wait": (
@@ -412,7 +412,7 @@ TOOL_PARAM_DESCRIPTIONS = {
     "ids": "AgentTask ids returned by `submit_tasks`; pass all the ids you care about in one call.",
     "timeout_s": WAIT_TIMEOUT_NOTE,
     "agent": (
-        "Optional agent name for this task. When omitted or empty, the task runs with the main agent. "
+        "Optional agent name for this task. When omitted or empty, the task runs with the General agent. "
         "The name is resolved against the task's working directory: project agents first, then system agents. "
         "If the agent is not found or invalid, the entire batch is rejected with a list of available agents."
     ),
