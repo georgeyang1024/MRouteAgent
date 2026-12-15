@@ -15,7 +15,8 @@ from starlette.staticfiles import StaticFiles
 
 from . import asr, llm, prices
 from .agent import Agent
-from .api import build_api, team_timeline_listener
+from .api import build_api
+from .tasks import team_timeline_listener
 from .auth import extract_token
 from .assistant import AssistantManager
 from .db import Database, default_data_dir

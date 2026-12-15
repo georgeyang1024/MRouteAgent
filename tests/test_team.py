@@ -1,7 +1,9 @@
 """agent 团队群聊（ADR 0121）：建群、群时间线、级联删除。票 02；
 无 @ 的通用链路（投递、结果回流、失败气泡）票 03。"""
 
+import asyncio
 import json
+import random
 import time
 
 import httpx
@@ -92,9 +94,8 @@ def test_team_message_runs_in_the_general_member_and_the_reply_flows_back(client
     general = next(m for m in members if m["agent"] == "")
     sent = client.post(f"/api/sessions/{gid}/messages",
                        json={"text": "@broken 你好 @nobody"}).json()
-    assert sent["is_team"] is True and sent["kind"] == "user"
-    assert sent["task_id"].startswith("rcpt_")  # 真实回执
-    assert sent["mentions"] == []  # 两个 @ 都不是成员
+    assert sent["is_team"] is True
+    assert sent["task_id"].startswith("rcpt_")  # 真实回执（路由在服务端，响应不再带 mentions）
     # 轮次跑在通用成员会话里（装配走 ADR 0116 既有路径），群容器不跑轮次
     task = wait_task(client, sent["task_id"])
     assert task["status"] == "succeeded" and task["result"] == "hi there"
@@ -259,7 +260,7 @@ def model_requests(fake, needle):
 
 def test_parse_mentions_start_whitespace_dedup_and_invalid(tmp_path):
     """正则 (?:^|\\s)@([^\\s@]+)；只认成员名与 @main；按出现顺序去重，文本不改。"""
-    from mrouteagent.api import parse_mentions
+    from mrouteagent.tasks import parse_mentions
 
     members = [{"agent": ""}, {"agent": "a1"}, {"agent": "b2"}]
     assert parse_mentions("@a1 看看 @b2 再 @a1", members) == ["a1", "b2"]
@@ -275,7 +276,7 @@ def test_parse_mentions_start_whitespace_dedup_and_invalid(tmp_path):
 def test_one_valid_mention_routes_only_to_that_member(client, work):
     gid, members = team(client, work)
     sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 请你看"} ).json()
-    assert sent["mentions"] == ["a1"]
+    assert sent["is_team"] is True
     task = wait_task(client, sent["task_id"])
     assert task["session_id"] == members["a1"]["session_id"]
     assert client.get(f"/api/sessions/{members['']['session_id']}").json()["tasks"] == []
@@ -289,7 +290,7 @@ def test_all_invalid_or_no_mention_goes_to_general(client, work):
     gid, members = team(client, work)
     for text in ("没有点名", "@nobody 你好", "mail@example.com", "@broken 坏掉"):
         sent = client.post(f"/api/sessions/{gid}/messages", json={"text": text}).json()
-        assert sent["mentions"] == []
+        assert sent["is_team"] is True
         assert wait_task(client, sent["task_id"])["session_id"] == members[""]["session_id"]
     assert client.state.db.team_jobs_for_group(gid) == []
 
@@ -297,7 +298,7 @@ def test_all_invalid_or_no_mention_goes_to_general(client, work):
 def test_at_main_routes_to_general_member(client, work):
     gid, members = team(client, work)
     sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@main 你来处理"}).json()
-    assert sent["mentions"] == [""]
+    assert sent["is_team"] is True
     task = wait_task(client, sent["task_id"])
     assert task["session_id"] == members[""]["session_id"]
     assert timeline(client, gid)[1]["speaker"] == ""
@@ -309,7 +310,7 @@ def test_relay_runs_in_mention_order_and_next_sees_previous_reply(client, work):
     client.fake.scripts["m"] = [sse("A1 的结论"), sse("B2 的结论")]
     sent = client.post(f"/api/sessions/{gid}/messages",
                        json={"text": "@a1 先做 @b2 接着做 @a1 不用两次"}).json()
-    assert sent["mentions"] == ["a1", "b2"]  # 顺序去重
+    assert sent["is_team"] is True
     first = wait_task(client, sent["task_id"])
     assert first["session_id"] == members["a1"]["session_id"] and first["result"] == "A1 的结论"
     # 第二轮由监听器写出 A1 回复后自动投出
@@ -388,9 +389,9 @@ def test_relay_continues_after_over_limit_conclusion(client, work):
 
 def test_context_injection_has_a_budget_and_truncates_from_the_oldest(client, work, monkeypatch):
     """注入超过字符预算时从最旧的行丢，并注明省略；最近的一定保留。"""
-    from mrouteagent import api
+    from mrouteagent import tasks
 
-    monkeypatch.setattr(api, "TEAM_CONTEXT_LIMIT", 200)
+    monkeypatch.setattr(tasks, "TEAM_CONTEXT_LIMIT", 200)
     gid, members = team(client, work)
     # 老消息先落群时间线并回复，最后一条带两个点名触发接力
     long_old = "旧" * 100
@@ -479,3 +480,103 @@ def test_agent_meta_injection_is_only_in_the_model_message(tmp_path):
     assert saved[-1]["content"] == "ok"
     assert db.get_task(tid)["instruction"] == "原指令"
     db.close()
+
+
+# -- 票 08：回送投递规则 ------------------------------------------------------
+
+async def _team_manager(db, tmp_path):
+    """自建 TaskManager 的最小群：一条群容器 + 一条通用成员会话。"""
+    from mrouteagent.agent import Agent
+    from mrouteagent.scheduler import Scheduler
+    from mrouteagent.tasks import TaskManager
+
+    add_model(db, "m")
+    fake = FakeLLM({"m": [sse("hi there")]})
+    tm = TaskManager(db, Agent(db, Scheduler(db, random.Random(0)), None, fake.client()))
+    from mrouteagent.tasks import team_timeline_listener
+    tm.listeners.append(team_timeline_listener(db, tm))  # app.py 的 State 才挂，这里手动补
+    await tm.start()
+    gid = tm.create_session(str(tmp_path), source="team", title="👥 agent团队")
+    general = tm.create_session(str(tmp_path))
+    db.update_session(general, agent="", team_id=gid)
+    return tm, gid, general, fake
+
+
+async def test_schedule_fire_delivers_to_the_team(db, tmp_path):
+    """定时任务到期：投给群容器 = 落群时间线 + 通用成员创建轮次 + 回复回流。"""
+    import random
+
+    from mrouteagent.schedules import fire_due
+
+    tm, gid, general, fake = await _team_manager(db, tmp_path)
+    try:
+        now = time.time()
+        db.execute(
+            "INSERT INTO schedules(id, session_id, prompt, kind, cron, interval_s, enabled, next_run, created_at) "
+            "VALUES('sch_t', ?, '到点了检查一下', 'once', '', NULL, 1, ?, ?)", (gid, now - 1, now))
+        fired = fire_due(db, tm.send)
+        assert fired == ["sch_t"]
+        for _ in range(300):
+            if len(db.list_team_messages(gid)) == 2:
+                break
+            await asyncio.sleep(0.02)
+        items = db.list_team_messages(gid)
+        assert items[0]["kind"] == "user" and "到点了检查一下" in items[0]["text"]
+        assert items[1]["kind"] == "reply" and items[1]["speaker"] == ""
+        task = await tm.wait(items[1]["task_id"], 10)
+        assert task["session_id"] == general
+    finally:
+        await tm.stop()
+
+
+async def test_bgshell_delivery_lands_in_the_team(db, tmp_path, monkeypatch):
+    """exec_run_then / 后台命令跑完：回送投给群容器走同一条群投递路径。"""
+    import random
+
+    from mrouteagent.agent import Agent
+    from mrouteagent.scheduler import Scheduler
+    from mrouteagent.tasks import TaskManager
+    from mrouteagent.tools import bgshell
+
+    add_model(db, "m")
+    fake = FakeLLM({"m": [sse("hi there")]})
+    tm = TaskManager(db, Agent(db, Scheduler(db, random.Random(0)), None, fake.client()))
+    from mrouteagent.tasks import team_timeline_listener
+    tm.listeners.append(team_timeline_listener(db, tm))  # app.py 的 State 才挂，这里手动补
+    await tm.start()
+    try:
+        monkeypatch.setattr(bgshell, "deliver", tm.send)
+        gid = tm.create_session(str(tmp_path), source="team", title="👥 agent团队")
+        general = tm.create_session(str(tmp_path))
+        db.update_session(general, agent="", team_id=gid)
+
+        class Entry:
+            id = "exec_1"
+            session_id = gid
+            continue_with = "把结果告诉群里"
+            delivered = False
+            ended_at = time.time()
+
+            class out:
+                total = 10
+                tail = "hello-exec"
+                path = None
+
+            def peek(self):
+                return "hello-exec"
+
+            def code(self):
+                return "exited 0"
+
+        bgshell._deliver(Entry())
+        for _ in range(300):
+            if len(db.list_team_messages(gid)) == 2:
+                break
+            await asyncio.sleep(0.02)
+        items = db.list_team_messages(gid)
+        assert items[0]["kind"] == "user" and "exec_1" in items[0]["text"] and "hello-exec" in items[0]["text"]
+        assert items[1]["kind"] == "reply" and items[1]["speaker"] == ""
+        task = await tm.wait(items[1]["task_id"], 10)
+        assert task["session_id"] == general
+    finally:
+        await tm.stop()

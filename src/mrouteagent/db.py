@@ -1123,7 +1123,7 @@ class Database:
     def team_context(self, group_id: str, after: int) -> tuple[str, int]:
         """成员轮注入用的群增量（只要 user/reply，不含 notice/工具输出）。
         返回 (文本, 已见最大 id)；预算从最旧的行开始丢，并注明省略。"""
-        from .api import TEAM_CONTEXT_LIMIT  # 常量只有这一处定义（避免循环导入在函数内取）
+        from .tasks import TEAM_CONTEXT_LIMIT  # 常量只有这一处定义（避免循环导入在函数内取）
         rows = self.all(
             "SELECT id, kind, speaker, text FROM team_messages "
             "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') ORDER BY id",

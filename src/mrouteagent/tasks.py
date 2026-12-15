@@ -7,11 +7,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import time
 import traceback
 from collections import deque
-from typing import Any
+from typing import Any, Iterable
 
 from .agent import Agent, OverLimit, TaskFailed, load_settings, over_limit_reason, session_options
 from .assistant import ASSISTANT_CALLER
@@ -29,6 +30,120 @@ from .tasktools import TaskTools
 log = logging.getLogger(__name__)
 
 RESTART_REASON = "Interrupted by a service restart."
+
+# agent 团队（ADR 0121）：群容器会话的 source 与群里通用成员（agent=''）的展示名。
+# @main 与通用成员等价；保留名 main 与前端 agentComplete.js 的 MAIN_AGENT_NAME 一致。
+MAIN_AGENT_NAME = "main"
+# 成员会话不设 ext_source（那会把装配切到接入位置）：隐藏靠 team_id 过滤。
+TEAM_SOURCE = "team"
+TEAM_TITLE = "👥 agent团队"
+
+# 群时间线里没有错误文本时的兜底文案（失败、已取消、超限无结论）。
+_TEAM_NOTICE_TEXT = {"failed": "The turn failed.", "cancelled": "The turn was cancelled.",
+                     "over_limit": "The turn reached its limit without a conclusion.",
+                     "succeeded": "The turn ended without a reply."}
+
+# 成员轮注入的群增量预算（字符数，票 04）：超出从最旧一行开始丢，并注明省略。
+TEAM_CONTEXT_LIMIT = 16000
+# 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
+TEAM_CONTEXT_META_KEY = "team_context"
+_MENTION_RE = re.compile(r"(?:^|\s)@([^\s@]+)")
+
+
+def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
+    """服务端点名解析（票 04）：只认开头或空白后的 @；名字精确匹配成员 agent 名，
+    @main 映射到通用成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
+    known = {m["agent"]: m["agent"] for m in members}
+    mentions: list[str] = []
+    for name in _MENTION_RE.findall(text or ""):
+        # 正则按捕获组返回名字，@ 前面那个空白不计入；同名的多种写法不会漏掉。
+        target = "" if name == MAIN_AGENT_NAME else known.get(name)
+        if target is None or target in mentions:
+            continue
+        mentions.append(target)
+    return mentions
+
+
+def team_turn_meta(db, member: dict, message_id: int | None = None) -> dict:
+    """派发前取该成员上次见过之后的群 user/reply 增量；派发成功由调用方把游标
+    推到返回的最大 id。文本走任务 meta，不进系统提示词。meta 也携带本次群消息
+    的 id：Agent.run 可把它作为已见下界，保证同一消息上的接力每位都能看到前一位。"""
+    context, seen = db.team_context(member["team_id"], member["team_seen"] or 0)
+    meta = {}
+    if context:
+        meta[TEAM_CONTEXT_META_KEY] = context
+    if seen:
+        meta["team_seen"] = seen
+    if message_id:
+        meta["team_message_id"] = message_id
+    return meta
+
+
+def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, caller: str,
+                  attachments: list[str] | None = None, meta: dict | None = None) -> str:
+    """把一条群消息投给某个成员会话，带上它的群增量；成功后推进已见游标。
+    tasks 是 TaskManager（监听器与请求处理器都拿得到它）。"""
+    db = tasks.db
+    task_id = tasks.send(
+        member["id"], group_message, caller=caller, attachments=attachments, meta=meta)
+    if meta and meta.get("team_seen"):
+        current = (db.get_session(member["id"]) or {}).get("team_seen") or 0
+        if meta["team_seen"] > current:
+            db.update_session(member["id"], team_seen=meta["team_seen"])
+    return task_id
+
+
+def team_timeline_listener(db, state=None):
+    """群时间线回流（ADR 0121，票 03）：挂在 tasks.listeners 上（先例：接入的
+    on_trace），成员会话的聊天轮到终态时把结果写回它所属的群。
+
+    反查只认 member 会话：source='chat' 且 team_id 指向群容器（普通对话会话的
+    team_id 为空，不写任何群时间线）。compaction 等非聊天轮不进群时间线。"""
+
+    def on_trace(receipt: str, type_: str, data: dict) -> None:
+        if type_ != "status" or data.get("status") not in FINAL_STATUSES:
+            return
+        task = db.get_task(receipt)  # _finish 先落库后 emit，这里读到的就是终态
+        if task is None or task["mode"] != "chat":
+            return
+        session = db.get_session(task["session_id"])
+        if (not session or session["deleted_at"] or session["source"] != "chat"
+                or not session["team_id"]):
+            return
+        group_id = session["team_id"]
+        result = (task.get("result") or "").strip()
+        error = (task.get("error") or "").strip()
+        # 成功、超限有结论（部分结论）是回复；失败、已取消、超限无结论是错误气泡。
+        if task["status"] in ("succeeded", "over_limit") and result:
+            kind, text = "reply", result
+        else:
+            kind, text = "notice", error or _TEAM_NOTICE_TEXT.get(task["status"], task["status"])
+        db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
+        # 接力（票 04）：该轮若是某个未完成 job 的当前位置，推进到下一个成员。
+        # 写时间线在前，所以下一位的群增量一定含这条回复/错误行；失败也照推。
+        job = db.team_job_for_receipt(group_id, receipt)
+        if job is None or state is None:
+            return
+        advanced = db.advance_team_job(job["id"], receipt)
+        if advanced is None or advanced["next_position"] is None:
+            return
+        following = next((m for m in db.team_members(group_id, deleted=False)
+                          if m["agent"] == advanced["next_agent"]), None)
+        if following is None:
+            return  # 成员已删（v1 不可删）：停止这条队列，不悄悄换人
+        message = db.one("SELECT text FROM team_messages WHERE id = ?", (advanced["message_id"],))
+        if message is None:
+            return
+        meta = team_turn_meta(db, following, advanced["message_id"])
+        try:
+            next_receipt = team_dispatch(state, group_id, message["text"], following,
+                                         caller="panel", meta=meta)
+            db.set_team_job_receipt(advanced["id"], advanced["next_position"], next_receipt)
+        except LookupError:
+            log.exception("could not dispatch the next team member of job %s", advanced["id"])
+
+    return on_trace
+
 
 # Bounds of a generated conclusion (ADR 0101, 0103). The captured text is only
 # a tail: a model call cancelled mid-stream never produces a complete message.
@@ -327,6 +442,14 @@ class TaskManager:
         session = self.db.get_session(session_id)
         if session is None:
             raise LookupError("session not found")
+        
+        # 票 08：如果是团队容器（source=='team'），走团队投递路径
+        # 核心规则：无有效点名（含无效 @）时，落群时间线 + 投通用成员；
+        # 有效点名时，投对应成员会话但仍写入群时间线 user 行（@ 原样保留）。
+        if session["source"] == "team":
+            return self._send_to_team_session(session_id, text, caller, interrupt,
+                                              attachments, on_created, meta)
+        
         if not session["title"]:
             # Only fill the title if it is still empty: a rename that landed
             # between the read above and here must not be overwritten.
@@ -340,6 +463,70 @@ class TaskManager:
             except TurnNotInterruptible:
                 pass  # behind a compaction: it stays in line
         return receipt
+    
+    def _send_to_team_session(self, session_id: str, text: str, caller: str,
+                              interrupt: bool, attachments: list[str] | None,
+                              on_created=None, meta: dict | None = None) -> str:
+        """向团队容器发送消息：根据点名情况分流。
+        
+        规则：
+        - 无有效点名（含无效 @）：落群时间线 user 行 + 投通用成员会话
+        - 有效点名：投对应成员会话 + 仍写入群时间线 user 行（@ 原样保留）
+        """
+        from .api import TEAM_SOURCE, parse_mentions, team_dispatch, team_turn_meta
+        
+        db = self.db
+        members = db.team_members(session_id, deleted=False)
+        general = next((m for m in members if not m["agent"]), None)
+        
+        if general is None:
+            from fastapi import HTTPException
+            raise HTTPException(409, "this team has no general member session")
+        
+        # 解析点名
+        mentions = parse_mentions(text, members)
+        
+        # 落群时间线 user 行（无论是否有有效点名，都写入）
+        mid = db.add_team_message(session_id, "user", "", "", text)
+        
+        # 添加团队 job（如果有多个点名）
+        job_id = db.add_team_job(session_id, mid, mentions) if len(mentions) > 1 else None
+        
+        # 清除标记
+        db.clear_flag(session_id)
+        
+        if mentions:
+            # 有效点名：投对应成员会话（按出现顺序）
+            # first 是第一个有效点名对应的成员
+            first = next((m for m in members if m["agent"] == (mentions[0] if mentions else "")), None)
+            if first is None:
+                first = general  # 点名了不在的成员：回退到通用成员
+            
+            # 通过 team_dispatch 投递到成员会话
+            try:
+                meta = team_turn_meta(db, first, mid)
+                task_id = team_dispatch(self, session_id, text, first,
+                                        caller=caller.strip() or "panel",
+                                        attachments=attachments, meta=meta)
+                if job_id is not None:
+                    db.set_team_job_receipt(job_id, 0, task_id)
+            except LookupError as e:
+                from fastapi import HTTPException
+                raise HTTPException(404, str(e)) from e
+        else:
+            # 无有效点名：投通用成员会话
+            try:
+                meta = team_turn_meta(db, general, mid)
+                task_id = team_dispatch(self, session_id, text, general,
+                                        caller=caller.strip() or "panel",
+                                        attachments=attachments, meta=meta)
+                if job_id is not None:
+                    db.set_team_job_receipt(job_id, 0, task_id)
+            except LookupError as e:
+                from fastapi import HTTPException
+                raise HTTPException(404, str(e)) from e
+        
+        return task_id
 
     def hold(self, session_id: str, instruction: str, caller: str = "panel",
              timeout_s: float | None = None, meta: dict | None = None) -> str:
