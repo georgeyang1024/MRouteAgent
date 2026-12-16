@@ -95,6 +95,19 @@ def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, cal
                       attachments=attachments, meta=meta)
 
 
+def broadcast_team_rows(db, group_id: str, *, skip_session: str | None = None) -> None:
+    """把群里还没被看到的增量写进空闲成员会话（ADR 0122）。在跑的成员
+    交给下一轮派发前追同步；`skip_session` 是刚说过这句话的成员，它自己的
+    回复已在自己的历史里。用户消息一落群就 broadcast，空闲成员不必等回复。"""
+    busy = {t["session_id"] for t in db.team_active_tasks(group_id)}
+    for member in db.team_members(group_id, deleted=False):
+        if member["id"] == skip_session or member["id"] in busy:
+            continue
+        db.append_team_broadcast(member["id"],
+                                 db.team_broadcast(group_id, member["team_seen"] or 0,
+                                                   skip_speaker=member["agent"] or ""))
+
+
 def _task_team_group(db, task: dict | None) -> str:
     """一条任务属于哪个群：成员会话的 team_id，或委派时带下来的 team_group_id。"""
     if task is None:
@@ -130,17 +143,6 @@ def team_timeline_listener(db, state=None):
         except Exception:
             log.exception("could not schedule a team summary for %s", group_id)
 
-    def broadcast_to_idle(group_id: str, skip_agent: str | None = None) -> None:
-        busy = {t["session_id"] for t in db.team_active_tasks(group_id)}
-        for member in db.team_members(group_id, deleted=False):
-            if skip_agent is not None and member["agent"] == skip_agent:
-                continue
-            if member["id"] in busy:
-                continue
-            db.append_team_broadcast(member["id"],
-                                     db.team_broadcast(group_id, member["team_seen"] or 0,
-                                                       skip_speaker=member["agent"] or ""))
-
     def on_trace(receipt: str, type_: str, data: dict) -> None:
         task = db.get_task(receipt)
         if task is None:
@@ -158,7 +160,7 @@ def team_timeline_listener(db, state=None):
             mid = db.add_team_message(group, "notice", speaker, child,
                                       f"已启动子任务【{desc}】({child})；结论稍后回流群聊")
             publish(group, mid)
-            broadcast_to_idle(group)
+            broadcast_team_rows(db, group)
             return
 
         if type_ != "status" or data.get("status") not in FINAL_STATUSES:
@@ -178,7 +180,7 @@ def team_timeline_listener(db, state=None):
             group_id = session["team_id"]
             mid = db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
             publish(group_id, mid)
-            broadcast_to_idle(group_id, skip_agent=session["agent"] or "")
+            broadcast_team_rows(db, group_id, skip_session=session["id"])
             # 接力（票 04）：写时间线在前，下一位的广播一定含这条回复/错误行。
             job = db.team_job_for_receipt(group_id, receipt)
             if job is None or state is None:
@@ -211,7 +213,7 @@ def team_timeline_listener(db, state=None):
             speaker = f"子任务 {task['agent'] or '通用'}"
             mid = db.add_team_message(group, kind, speaker, receipt, text[:TEAM_CHILD_TEXT_LIMIT])
             publish(group, mid)
-            broadcast_to_idle(group)
+            broadcast_team_rows(db, group)
 
     return on_trace
 
@@ -545,7 +547,7 @@ class TaskManager:
         - 无有效点名（含无效 @）：落群时间线 user 行 + 投通用成员会话
         - 有效点名：投对应成员会话 + 仍写入群时间线 user 行（@ 原样保留）
         """
-        from .api import TEAM_SOURCE, parse_mentions, team_dispatch, team_turn_meta
+        from .api import parse_mentions, team_dispatch
         
         db = self.db
         members = db.team_members(session_id, deleted=False)
@@ -557,6 +559,8 @@ class TaskManager:
         
         # 解析点名
         mentions = parse_mentions(text, members)
+        first = (next((m for m in members if m["agent"] == mentions[0]), None) or general
+                 if mentions else general)
         
         # 落群时间线 user 行（无论是否有有效点名，都写入）
         mid = db.add_team_message(session_id, "user", "", "", text)
@@ -564,6 +568,9 @@ class TaskManager:
         row = db.team_message(session_id, mid)
         if row is not None:
             self.publish_team_message(session_id, row)
+        # ADR 0122：用户消息一落群就广播给空闲成员；被点名的成员由 team_dispatch
+        # 追同步（它拿到的本轮指令就是这条消息，不重复写一份）。
+        broadcast_team_rows(db, session_id, skip_session=first["id"])
 
         # 添加团队 job（如果有多个点名）
         job_id = db.add_team_job(session_id, mid, mentions) if len(mentions) > 1 else None
@@ -572,12 +579,7 @@ class TaskManager:
         db.clear_flag(session_id)
         
         if mentions:
-            # 有效点名：投对应成员会话（按出现顺序）
-            # first 是第一个有效点名对应的成员
-            first = next((m for m in members if m["agent"] == (mentions[0] if mentions else "")), None)
-            if first is None:
-                first = general  # 点名了不在的成员：回退到通用成员
-            
+            # 有效点名：投第一个被点名的成员（其余按 job 接力）
             # 通过 team_dispatch 投递到成员会话（群增量在派发前落进它的历史）
             try:
                 task_id = team_dispatch(self, session_id, text, first,

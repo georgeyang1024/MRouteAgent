@@ -1265,15 +1265,19 @@ class Database:
             total -= len(line)
             ids.pop(0)
             omitted += 1
-        text = prefix + "".join(line for _, line in rendered)
+        # 每一段都记着来源行 id：撤回其中一行时只删这一段，别的行仍留在历史里。
+        parts = [{"id": 0, "text": prefix}] if prefix else []
         if omitted:
             note = f"（更早的群聊消息已省略 {omitted} 条"
-            text = note + ("；更早部分见群聊摘要" if prefix else "") + "）\n" + text
+            note += ("；更早部分见群聊摘要" if prefix else "") + "）\n"
+            parts.append({"id": -1, "text": note})
+        parts += [{"id": row_id, "text": line} for row_id, line in rendered]
+        text = "".join(p["text"] for p in parts)
         seen = max(lower, through, *(ids or [0]))
         if before is not None:
             seen = max(seen, int(before))
         return {"text": text.strip(), "seen": seen, "ids": ids,
-                "summary_through": through if prefix else 0}
+                "summary_through": through if prefix else 0, "parts": parts}
 
     def append_team_broadcast(self, session_id: str, payload: dict) -> bool:
         """把一份群增量落进成员会话历史（role=user 的转发行，不进系统提示词）。
@@ -1290,28 +1294,46 @@ class Database:
                 messages = json.loads(row["messages"] or "[]")
                 messages.append({"role": "user", "content": "【群聊上下文·广播】\n" + text,
                                  "_team_broadcast": payload.get("ids") or [],
+                                 "_team_broadcast_parts": payload.get("parts") or [],
                                  "_team_summary_through": payload.get("summary_through") or 0})
                 fields["messages"] = json.dumps(messages, ensure_ascii=False)
             self.update_session(session_id, **fields)
             return bool(text)
 
     def drop_team_broadcast(self, group_id: str, message_id: int) -> int:
-        """撤回群消息时，从每个成员的历史里删掉含这一行的整条广播消息。
-        模型在已开始的那一轮里读过的文本无法收回（ADR 0122 的限制）；这里
-        只保证下一次开轮时历史里不再有它。返回删掉的消息条数。"""
+        """撤回群消息时，从成员历史的广播消息里只删这一行对应的段落；
+        同条广播里的其它行继续留着。没有分段信息的旧广播整条删除。
+        模型在已开始的那一轮里读过的文本无法收回（ADR 0122 的限制）。
+        返回改动的消息条数。"""
         with self._lock:
-            removed = 0
+            changed = 0
             for member in self.team_members(group_id, deleted=None):
                 row = self.get_session(member["id"])
                 if row is None:
                     continue
                 messages = json.loads(row["messages"] or "[]")
-                kept = [m for m in messages if message_id not in (m.get("_team_broadcast") or [])]
-                if len(kept) != len(messages):
+                out: list[dict] = []
+                touched = False
+                for msg in messages:
+                    if message_id not in (msg.get("_team_broadcast") or []):
+                        out.append(msg)
+                        continue
+                    touched = True
+                    parts = [p for p in (msg.get("_team_broadcast_parts") or [])
+                             if p.get("id") != message_id]
+                    if not parts:
+                        continue
+                    kept = dict(msg)
+                    kept["_team_broadcast"] = [p["id"] for p in parts if int(p.get("id") or 0) > 0]
+                    kept["_team_broadcast_parts"] = parts
+                    kept["content"] = ("【群聊上下文·广播】\n" +
+                                        "".join(str(p.get("text") or "") for p in parts).strip())
+                    out.append(kept)
+                if touched:
                     self.update_session(member["id"],
-                                        messages=json.dumps(kept, ensure_ascii=False))
-                    removed += len(messages) - len(kept)
-            return removed
+                                        messages=json.dumps(out, ensure_ascii=False))
+                    changed += 1
+            return changed
 
     @staticmethod
     def _team_context_line(row: dict) -> str:
@@ -1319,7 +1341,8 @@ class Database:
         if row["kind"] == "user":
             label = "用户"
         elif row["kind"] == "notice":
-            label = f"成员 {speaker} 遇到问题"
+            # notice 也可能是「已启动子任务」这样的进度提示，不一律说成出错。
+            label = f"成员 {speaker} 的提示"
         else:
             label = f"成员 {speaker}"
         return f"[{label}] {row['text']}\n"

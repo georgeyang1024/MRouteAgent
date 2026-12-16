@@ -331,7 +331,9 @@ def test_relay_runs_in_mention_order_and_next_sees_previous_reply(client, work):
     assert not any("B2 的结论" in t for t in texts)
     saved = json.loads(client.state.db.get_session(members["b2"]["session_id"])["messages"])
     broadcast = [m for m in saved if m.get("_team_broadcast")]
-    assert len(broadcast) == 1 and "[成员 a1] A1 的结论" in broadcast[0]["content"]
+    text = "\n".join(m["content"] for m in broadcast)
+    assert "[成员 a1] A1 的结论" in text
+    assert len(broadcast) == 2  # 用户消息一落群广播一次，上一位回复落库后再广播一次；不重播
     assert client.state.db.get_task(second_task_id)["instruction"] == "@a1 先做 @b2 接着做 @a1 不用两次"
     # job 已派完即删
     assert client.state.db.team_jobs_for_group(gid) == []
@@ -367,7 +369,7 @@ def test_relay_continues_after_a_failed_member(client, work):
     # ADR 0122：失败提示也广播给下一位，接力没有因此停下。当前指令仍是最后一条。
     reqs = model_requests(client.fake, "【群聊上下文·广播】")
     texts = [m["content"] for m in reqs[-1]["messages"] if m.get("role") == "user"]
-    assert any("遇到问题" in t and "boom" in t for t in texts)
+    assert any("的提示" in t and "boom" in t for t in texts)
     assert texts[-1] == "@a1 先失败 @b2 再答"
     assert client.state.db.team_jobs_for_group(gid) == []
 
@@ -1048,14 +1050,18 @@ def test_group_context_lands_in_member_history_only_once(client, work):
         return [m for m in json.loads(client.state.db.get_session(sid)["messages"])
                 if m.get("_team_broadcast")]
 
+    # 用户消息一落群就进空闲成员的历史，不等被点名成员回复
+    b2 = broadcasts(members["b2"]["session_id"])
+    assert any("第一条要记住的" in m["content"] for m in b2)
     a1 = broadcasts(members["a1"]["session_id"])
-    assert len(a1) == 1
-    assert "第一条要记住的" in a1[0]["content"] and "通用答复" in a1[0]["content"]
-    assert a1[0]["role"] == "user" and a1[0]["_team_broadcast"]
+    text = "\n".join(m["content"] for m in a1)
+    assert len(a1) == 2  # 用户消息落群一次、通用成员回复落库一次
+    assert "第一条要记住的" in text and "通用答复" in text
+    assert all(m["role"] == "user" and m["_team_broadcast"] for m in a1)
     # 同一条历史不会被后续轮次重复广播
     third = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 第三条"}).json()
     assert wait_task(client, third["task_id"])["status"] == "succeeded"
-    assert len(broadcasts(members["a1"]["session_id"])) == 1
+    assert len(broadcasts(members["a1"]["session_id"])) == 2
     # 通用成员自己的回复作为 assistant 在自己的历史里，不另广播一份给自己
     general = broadcasts(members[""]["session_id"])
     assert not any("通用答复" in m["content"] for m in general), [m["content"] for m in general]
@@ -1106,4 +1112,6 @@ def test_withdraw_removes_the_broadcast_from_member_histories(client, work):
     after = [m for m in json.loads(client.state.db.get_session(sid)["messages"])
              if m.get("_team_broadcast")]
     assert not any("会被撤回的一条" in m["content"] for m in after)
+    # 同一条广播里的其它行不跟着一起消失（ADR 0122：按行删段落）
+    assert any("hi there" in m["content"] for m in after)
     assert "@a1 留下的一条" not in [m["content"] for m in after]  # 指令是本轮自己的 user 消息
