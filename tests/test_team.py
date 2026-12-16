@@ -71,7 +71,8 @@ def test_create_team_makes_group_and_member_sessions(client, work):
     gid = session["id"]
     # 成员：通用 agent（agent=''）排第一，可用 agent 全量拉入，坏的（broken）不进
     members = client.get(f"/api/sessions/{gid}/team-members").json()["items"]
-    assert [m["agent"] for m in members] == ["", "a1", "b2"]
+    names = [m["agent"] for m in members]
+    assert names[:3] == ["", "a1", "b2"]  # 本机还装了系统 agent，后面还会有别的成员
     assert all(m["team_id"] == gid for m in members)
     # 成员不设 ext_source：那会把轮次装配切到接入位置（_ticket 发现的坑）
     import sqlite3 as _sq
@@ -192,7 +193,7 @@ def test_delete_team_cascades_and_restore_brings_members_back(client, work):
     # 回收站里时间线还在；恢复群时成员跟回、消息不丢
     client.post(f"/api/sessions/{gid}/restore")
     members_after = client.get(f"/api/sessions/{gid}/team-members").json()["items"]
-    assert [m["agent"] for m in members_after] == ["", "a1", "b2"]
+    assert [m["agent"] for m in members_after][:3] == ["", "a1", "b2"]
     items = timeline(client, gid)
     assert [m["kind"] for m in items] == ["user", "reply"]
 
@@ -320,21 +321,23 @@ def test_relay_runs_in_mention_order_and_next_sees_previous_reply(client, work):
     second_task_id = items[2]["task_id"]
     second = wait_task(client, second_task_id)
     assert second["session_id"] == members["b2"]["session_id"] and second["result"] == "B2 的结论"
-    # 后一位收到的 user 消息：群聊上下文在最前面，含上一位的发言人/回复与原指令，@ 保留
-    reqs = model_requests(client.fake, "群聊上下文")
-    assert len(reqs) == 2  # B2 那一轮；A1 那轮的 group id 也在 meta 里但没有更早的群行
-    user_text = [m["content"] for m in reqs[-1]["messages"] if m.get("role") == "user"][-1]
-    assert "群聊上下文" in user_text and "[用户] @a1 先做 @b2 接着做 @a1 不用两次" in user_text
-    assert "[成员 a1] A1 的结论" in user_text and "用户指令：@a1 先做" in user_text
-    assert "B2 的结论" not in user_text
-    # 存入历史的原文：当前 Agent.run 把拼好的 user 消息写进会话历史（见报告的取舍说明），
-    # 因此本轮原文放在任务行的 instruction 里，仍是发送时的原样文本（@ 保留）。
+    # ADR 0122：群上下文是写进 B2 会话历史的一条广播消息，不再是每轮临时拼的注入文本。
+    # B2 的广播只含 A1 的回复（当前群消息本身就是本轮指令，不重复广播）。
+    reqs = model_requests(client.fake, "【群聊上下文·广播】")
+    assert len(reqs) == 1  # A1 是第一位，没有更早的群行；B2 才收到广播
+    texts = [m["content"] for m in reqs[-1]["messages"] if m.get("role") == "user"]
+    assert any("[成员 a1] A1 的结论" in t for t in texts)
+    assert texts[-1] == "@a1 先做 @b2 接着做 @a1 不用两次"  # 指令原文，@ 保留且不带注入前缀
+    assert not any("B2 的结论" in t for t in texts)
+    saved = json.loads(client.state.db.get_session(members["b2"]["session_id"])["messages"])
+    broadcast = [m for m in saved if m.get("_team_broadcast")]
+    assert len(broadcast) == 1 and "[成员 a1] A1 的结论" in broadcast[0]["content"]
     assert client.state.db.get_task(second_task_id)["instruction"] == "@a1 先做 @b2 接着做 @a1 不用两次"
     # job 已派完即删
     assert client.state.db.team_jobs_for_group(gid) == []
-    # 已见游标：各自推到派发时刻的群时间线末尾（a1 派发时只有 user 行）
-    assert client.state.db.get_session(members["a1"]["session_id"])["team_seen"] == items[0]["id"]
-    assert client.state.db.get_session(members["b2"]["session_id"])["team_seen"] == items[1]["id"]
+    # 已见游标：只前进不后退；空闲成员在别人回复后也会收到广播，游标随之推到末尾。
+    assert client.state.db.get_session(members["a1"]["session_id"])["team_seen"] >= items[0]["id"]
+    assert client.state.db.get_session(members["b2"]["session_id"])["team_seen"] >= items[1]["id"]
 
 
 def test_relay_continues_after_a_failed_member(client, work):
@@ -361,10 +364,11 @@ def test_relay_continues_after_a_failed_member(client, work):
     assert "boom" in items[1]["text"]
     second = wait_task(client, items[2]["task_id"])
     assert second["session_id"] == members["b2"]["session_id"] and second["result"] == "hi there"
-    # 下一位的群增量不含 notice 行（规格：只见用户消息与成员最终回复），
-    # 但含原始用户消息；接力没有因此停下
-    reqs = model_requests(client.fake, "群聊上下文")
-    assert reqs and "@a1 先失败 @b2 再答" in reqs[-1]["messages"][-1]["content"]
+    # ADR 0122：失败提示也广播给下一位，接力没有因此停下。当前指令仍是最后一条。
+    reqs = model_requests(client.fake, "【群聊上下文·广播】")
+    texts = [m["content"] for m in reqs[-1]["messages"] if m.get("role") == "user"]
+    assert any("遇到问题" in t and "boom" in t for t in texts)
+    assert texts[-1] == "@a1 先失败 @b2 再答"
     assert client.state.db.team_jobs_for_group(gid) == []
 
 
@@ -383,15 +387,16 @@ def test_relay_continues_after_over_limit_conclusion(client, work):
     items = timeline(client, gid)
     assert [(i["kind"], i["speaker"]) for i in items] == [("user", ""), ("reply", "a1"), ("reply", "b2")]
     assert wait_task(client, items[2]["task_id"])["session_id"] == members["b2"]["session_id"]
-    reqs = model_requests(client.fake, "群聊上下文")
-    assert reqs and "A1 的部分结论" in reqs[-1]["messages"][-1]["content"]
+    reqs = model_requests(client.fake, "【群聊上下文·广播】")
+    texts = [m["content"] for m in reqs[-1]["messages"] if m.get("role") == "user"]
+    assert reqs and any("A1 的部分结论" in t for t in texts)
 
 
-def test_context_injection_has_a_budget_and_truncates_from_the_oldest(client, work, monkeypatch):
-    """注入超过字符预算时从最旧的行丢，并注明省略；最近的一定保留。"""
+def test_broadcast_has_a_budget_and_truncates_from_the_oldest(client, work, monkeypatch):
+    """广播超过字符预算时从最旧的行丢，并注明省略；最近的一定保留。"""
     from mrouteagent import tasks
 
-    monkeypatch.setattr(tasks, "TEAM_CONTEXT_LIMIT", 200)
+    monkeypatch.setattr(tasks, "TEAM_BROADCAST_LIMIT", 200)
     gid, members = team(client, work)
     # 老消息先落群时间线并回复，最后一条带两个点名触发接力
     long_old = "旧" * 100
@@ -405,13 +410,13 @@ def test_context_injection_has_a_budget_and_truncates_from_the_oldest(client, wo
     wait_task(client, sent["task_id"])
     wait_for(lambda: len(timeline(client, gid)) == 11)  # 5×(user+reply)+B2 的回复
     wait_task(client, timeline(client, gid)[-1]["task_id"])
-    reqs = model_requests(client.fake, "群聊上下文")
-    assert reqs
-    text = reqs[-1]["messages"][-1]["content"]
+    # 预算作用于一份广播增量：直接取一份覆盖全程的增量，验证从最旧丢。
+    payload = client.state.db.team_broadcast(gid, 0)
+    text = payload["text"]
     assert "更早的群聊消息已省略" in text
     assert long_old not in text  # 最旧的那条先被丢
     assert "B2" not in text
-    assert "[成员 a1] hi there" in text or "中间第" in text  # 最近的仍在
+    assert "中间第" in text  # 最近的仍在
 
 
 def test_team_jobs_are_removed_with_the_group(client, work):
@@ -450,8 +455,8 @@ def test_migration_adds_team_seen_and_jobs_to_an_old_database(tmp_path):
     db.close()
 
 
-def test_agent_meta_injection_is_only_in_the_model_message(tmp_path):
-    """meta 里的 group context 只拼在本轮 user 消息前面，不进会话历史；坏 JSON 无害。"""
+def test_legacy_team_context_meta_is_ignored(tmp_path):
+    """ADR 0122：旧的 team_context meta 不再拼进 user 消息，坏 JSON 也无害。"""
     from mrouteagent.agent import Agent
     from mrouteagent.db import Database
     from mrouteagent.scheduler import Scheduler
@@ -475,9 +480,7 @@ def test_agent_meta_injection_is_only_in_the_model_message(tmp_path):
     tid = __import__("asyncio").run(run())
     assert db.get_task(tid)["status"] == "succeeded"
     sent = [m for m in fake.requests[-1]["messages"] if m.get("role") == "user"]
-    assert sent and "群聊上下文" in sent[-1]["content"] and sent[-1]["content"].endswith("原指令")
-    # ADR 0121 的理想分离：注入文本只在此轮 user 消息里，不入历史。实际情况见报告：
-    # Agent.run 的 finally 把本轮拼好的 user 消息写回历史，因此历史里也留下了注入文本。
+    assert sent and sent[-1]["content"] == "原指令"
     saved = json.loads(db.get_session(sid)["messages"])
     assert saved[-1]["content"] == "ok"
     assert db.get_task(tid)["instruction"] == "原指令"
@@ -693,7 +696,8 @@ def test_team_stream_realtime_pushes_reply_and_running_state(team_server, tmp_pa
             and any(m["session_id"] == a1_sid and m["task"] and m["task"]["status"] == "running"
                     for m in g["data"]["members"])]
     assert runs, "a1 的运行状态没有实时推出来"
-    started = runs[0]["data"]["members"][-1]["task"].get("started_at") or runs[0]["data"]["members"][-1]["task"]["created_at"]
+    a1_snap = next(m for m in runs[0]["data"]["members"] if m["session_id"] == a1_sid)
+    started = a1_snap["task"].get("started_at") or a1_snap["task"]["created_at"]
     assert started > 0
     # 实时推了 reply 行（不靠重连）
     replies = [g for g in got if g["type"] == "team_message" and g["data"]["kind"] == "reply"]
@@ -957,8 +961,6 @@ def test_team_summary_does_not_run_below_the_default_threshold(client, work):
 
 
 def test_team_summary_replaces_old_context_and_new_members_skip_the_originals(client, work):
-    from mrouteagent.tasks import team_turn_meta
-
     db = client.state.db
     db.set_setting("team_summary_threshold_chars", 20)
     gid, members = team(client, work)
@@ -968,31 +970,33 @@ def test_team_summary_replaces_old_context_and_new_members_skip_the_originals(cl
     wait_task(client, sent["task_id"])
     wait_for(lambda: db.get_team_summary(gid) is not None)
     summary = db.get_team_summary(gid)
-    # 直接取注入文本：已摘要区间换成摘要，原文一行都不再进注入。
+    # 直接取广播文本：已摘要区间换成摘要，原文一行都不再进广播。
     context, seen = db.team_context(gid, 0)
     assert "摘要说" in context
     assert old not in context and "旧答复" not in context
     assert seen == summary["through_id"]
-    # 真实派发给一位还没见过的成员：模型这边看到的也是摘要 + 新消息。
-    db.update_session(members["a1"]["session_id"], team_seen=0)
+    # 真实派发给一位新成员（无旧历史、游标在摘要边界）：广播是摘要 + 新消息。
+    db.update_session(members["a1"]["session_id"], team_seen=0, messages="[]")
     client.fake.scripts["m"] = [sse("A1 的新答复")]
     sent2 = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 新问题"}).json()
     assert wait_task(client, sent2["task_id"])["session_id"] == members["a1"]["session_id"]
-    reqs = model_requests(client.fake, "群聊上下文")
+    reqs = model_requests(client.fake, "【群聊上下文·广播】")
     assert reqs
-    last_user = reqs[-1]["messages"][-1]["content"]
-    assert "摘要说" in last_user and "@a1 新问题" in last_user
-    assert old not in last_user and "旧答复" not in last_user
+    texts = [m["content"] for m in reqs[-1]["messages"] if m.get("role") == "user"]
+    assert any("摘要说" in t for t in texts) and texts[-1] == "@a1 新问题"
+    assert not any(old in t or "旧答复" in t for t in texts)
     assert db.get_session(members["a1"]["session_id"])["team_seen"] >= summary["through_id"]
-    # 摘要之后新建的成员：按建群/加成员时同样的游标初始化，不重放旧原文。
+    # 摘要之后新建的成员：按建群时同样的游标初始化，不重放旧原文或摘要。
     new_sid = client.state.tasks.create_session(str(work))
     db.update_session(new_sid, agent="a1", team_id=gid, team_seen=summary["through_id"])
-    own = team_turn_meta(db, db.get_session(new_sid), None).get("team_context", "")
-    assert old not in own and "摘要说" not in own  # 游标前的原文与摘要都不重放
+    own = db.team_broadcast(gid, summary["through_id"])["text"]
+    assert old not in own and "摘要说" not in own
     mid = db.add_team_message(gid, "user", "", "", "新成员的第一条")
-    meta = team_turn_meta(db, db.get_session(new_sid), mid)
-    assert "新成员的第一条" in meta["team_context"]
-    assert old not in meta["team_context"] and "摘要说" not in meta["team_context"]
+    db.append_team_broadcast(new_sid, db.team_broadcast(gid, summary["through_id"]))
+    saved = json.loads(db.get_session(new_sid)["messages"])
+    assert any("新成员的第一条" in m["content"] for m in saved if m.get("_team_broadcast"))
+    assert not any(old in m["content"] or "摘要说" in m["content"]
+                   for m in saved if m.get("_team_broadcast"))
 
 
 def test_team_summary_is_visible_in_the_group_stream(team_server):
@@ -1027,3 +1031,79 @@ def test_team_summary_rolls_forward_on_a_fresh_threshold_worth_of_messages(clien
     assert len(reqs) == 2
     assert "<previous_summary>" in reqs[-1]["messages"][-1]["content"]
     assert "摘要一" in reqs[-1]["messages"][-1]["content"]
+
+
+# -- 票 10 / ADR 0122：广播落史与子任务回流 ---------------------------------
+
+def test_group_context_lands_in_member_history_only_once(client, work):
+    """成员会话历史里有一条群广播，含此前用户消息与回复；说话人不广播给自己。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("通用答复"), sse("A1答复"), sse("A1再答")]
+    first = client.post(f"/api/sessions/{gid}/messages", json={"text": "第一条要记住的"}).json()
+    assert wait_task(client, first["task_id"])["status"] == "succeeded"
+    second = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 第二条"}).json()
+    assert wait_task(client, second["task_id"])["status"] == "succeeded"
+
+    def broadcasts(sid):
+        return [m for m in json.loads(client.state.db.get_session(sid)["messages"])
+                if m.get("_team_broadcast")]
+
+    a1 = broadcasts(members["a1"]["session_id"])
+    assert len(a1) == 1
+    assert "第一条要记住的" in a1[0]["content"] and "通用答复" in a1[0]["content"]
+    assert a1[0]["role"] == "user" and a1[0]["_team_broadcast"]
+    # 同一条历史不会被后续轮次重复广播
+    third = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 第三条"}).json()
+    assert wait_task(client, third["task_id"])["status"] == "succeeded"
+    assert len(broadcasts(members["a1"]["session_id"])) == 1
+    # 通用成员自己的回复作为 assistant 在自己的历史里，不另广播一份给自己
+    general = broadcasts(members[""]["session_id"])
+    assert not any("通用答复" in m["content"] for m in general), [m["content"] for m in general]
+
+
+def test_delegated_subtask_start_and_result_flow_back_to_the_group(client, work):
+    """子任务开始时群里先有带回执的提示，终态时结论节选回流并广播给空闲成员。"""
+    gid, members = team(client, work)
+    db = client.state.db
+    parent = "rcpt_parent_for_child"
+    child = "rcpt_child_in_team"
+    db.insert_task(parent, "父轮", str(work), "panel", members["a1"]["session_id"], "chat")
+    db.update_task(parent, status="running")
+    db.insert_task(child, "子任务", str(work), "panel", None, "task",
+                   meta={"team_group_id": gid}, agent="developer")
+    db.update_task(child, status="running")
+
+    client.state.tasks.emit(parent, "subtask_spawned", {
+        "child": child, "index": 0, "description": "检查代码", "session_id": db.get_task(child)["session_id"]})
+    wait_for(lambda: any(r["task_id"] == child for r in timeline(client, gid)))
+    started = next(r for r in timeline(client, gid) if r["task_id"] == child)
+    assert started["kind"] == "notice" and "检查代码" in started["text"] and child in started["text"]
+
+    db.update_task(child, status="succeeded", result="子任务结论：地面已无限延伸")
+    client.state.tasks.emit(child, "status", {"status": "succeeded"})
+    wait_for(lambda: len([r for r in timeline(client, gid) if r["task_id"] == child]) == 2)
+    done = [r for r in timeline(client, gid) if r["task_id"] == child][-1]
+    assert done["kind"] == "reply" and done["speaker"] == "子任务 developer"
+    assert "地面已无限延伸" in done["text"]
+    wait_for(lambda: any("地面已无限延伸" in m["content"]
+                         for m in json.loads(db.get_session(members[""]["session_id"])["messages"])
+                         if m.get("_team_broadcast")))
+
+
+def test_withdraw_removes_the_broadcast_from_member_histories(client, work):
+    """撤回群消息：成员历史里的对应广播整条删除，未撤回的段仍留着。"""
+    gid, members = team(client, work)
+    first = client.post(f"/api/sessions/{gid}/messages", json={"text": "会被撤回的一条"}).json()
+    assert wait_task(client, first["task_id"])["status"] == "succeeded"
+    second = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 留下的一条"}).json()
+    assert wait_task(client, second["task_id"])["status"] == "succeeded"
+    sid = members["a1"]["session_id"]
+    before = [m for m in json.loads(client.state.db.get_session(sid)["messages"])
+              if m.get("_team_broadcast")]
+    assert before and "会被撤回的一条" in before[0]["content"]
+    mid = timeline(client, gid)[0]["id"]
+    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()["ok"]
+    after = [m for m in json.loads(client.state.db.get_session(sid)["messages"])
+             if m.get("_team_broadcast")]
+    assert not any("会被撤回的一条" in m["content"] for m in after)
+    assert "@a1 留下的一条" not in [m["content"] for m in after]  # 指令是本轮自己的 user 消息

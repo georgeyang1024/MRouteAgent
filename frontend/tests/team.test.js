@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
-  teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunCards,
+  teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunByMessage,
   teamStreamApply, teamSummaryView, teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
@@ -226,18 +226,19 @@ test('the team summary notice reads the boundary from SSE without replaying the 
   assert.deepEqual(teamStreamApply(s2, { type: 'team_state', data: { members: [] } }).summary, info)
 })
 
-test('teamRunCards lists only active members with speaker, state, queue and start point', () => {
+test('teamRunByMessage maps running messages to their runner and queued members', () => {
   const state = {
     rows: [],
+    queue: [
+      { id: 7, text: 'relay', mentions: ['writer', 'reviewer'], status: 'running',
+        task_ids: ['rcpt_1', 'rcpt_2'] },
+      { id: 9, text: 'queued one', mentions: [], status: 'queued', task_ids: ['rcpt_3'] },
+    ],
     members: [
       { session_id: 'g0', agent: '', task: null },
-      { session_id: 's1', agent: 'writer', task: { id: 'rcpt_1', status: 'running', queue_position: null,
-        started_at: 100, created_at: 99 } },
-      { session_id: 's2', agent: 'reviewer', task: { id: 'rcpt_2', status: 'queued', queue_position: 2,
-        started_at: null, created_at: 101 } },
-      { session_id: 's3', agent: 'done', task: { id: 'rcpt_0', status: 'succeeded',
-        started_at: 90, created_at: 89 } },
-      { session_id: 's4' }, // 没有轮次
+      { session_id: 's1', agent: 'writer', task: { id: 'rcpt_1', status: 'running', started_at: 100 } },
+      { session_id: 's2', agent: 'reviewer', task: { id: 'rcpt_2', status: 'queued', queue_position: 2 } },
+      { session_id: 's3', agent: 'other', task: { id: 'rcpt_9', status: 'running' } }, // 别的消息的轮，不算进来
     ],
     tails: { s1: { content: 'draft', reasoning: '' } },
   }
@@ -246,25 +247,25 @@ test('teamRunCards lists only active members with speaker, state, queue and star
     { session_id: 's1', agent: 'writer', name: '📝 writer', icon: '📝' },
     { session_id: 's2', agent: 'reviewer' },
   ]
-  const cards = teamRunCards(state, members, { general: '通用 agent' })
-  assert.deepEqual(cards.map((c) => c.session_id), ['s1', 's2'])
-  assert.equal(cards[0].name, '📝 writer')
-  assert.equal(cards[0].icon, '📝')
-  assert.equal(cards[0].status, 'running')
-  assert.equal(cards[0].started_at, 100)
-  assert.equal(cards[0].task_id, 'rcpt_1')
-  assert.deepEqual(cards[0].tail, { content: 'draft', reasoning: '' })
-  assert.equal(cards[1].name, 'reviewer') // 缓存没给名字时退回 agent
-  assert.equal(cards[1].icon, '🤖')
-  assert.equal(cards[1].status, 'queued')
-  assert.equal(cards[1].queue_position, 2)
-  assert.equal(cards[1].started_at, 0) // 排队中没有耗时起点
-  // 没拉到成员表时也能画卡片：发言人退回 agent / 通用 agent
-  const bare = teamRunCards(state)
-  assert.equal(bare[0].name, 'writer')
-  assert.equal(teamRunCards({ members: [{ session_id: 'g0', agent: '', task: state.members[1].task }] },
-    null, { general: '通用 agent' })[0].name, '通用 agent')
-  assert.deepEqual(teamRunCards(null), [])
+  const runs = teamRunByMessage(state, members, { general: '通用 agent' })
+  assert.equal(runs.size, 1) // 排队中的消息不上运行数据，它去排队卡
+  const run = runs.get(7)
+  assert.equal(run.runner.session_id, 's1')
+  assert.equal(run.runner.name, '📝 writer')
+  assert.equal(run.runner.icon, '📝')
+  assert.deepEqual(run.runner.tail, { content: 'draft', reasoning: '' })
+  assert.deepEqual(run.waiting.map((w) => w.name), ['reviewer']) // 缓存没给名字时退回 agent
+  // 接力换人：writer 的轮结束、reviewer 开跑，runner 自然跟着切，尾巴换到新会话
+  state.members[1].task.status = 'succeeded'
+  state.members[2].task.status = 'running'
+  const next = teamRunByMessage(state, members, { general: '通用 agent' }).get(7)
+  assert.equal(next.runner.name, 'reviewer')
+  assert.deepEqual(next.runner.tail, { content: '', reasoning: '' })
+  // 找不到 runner（快照滞后）时仍命中该消息，runner 为空
+  state.members[2].task = null
+  const bare = teamRunByMessage(state, members, { general: '通用 agent' }).get(7)
+  assert.equal(bare.runner, null)
+  assert.deepEqual(teamRunByMessage(null), new Map())
 })
 
 // -- 票 06：停止与队列控制 ---------------------------------------------------
@@ -280,13 +281,12 @@ test('teamQueueView names @ mentions and keeps the pending message ids for withd
     { id: 9, text: '正在跑的一条', mentions: [], status: 'running', task_ids: ['rcpt_2'], created_at: 101 },
   ] }
   const items = teamQueueView(state, members)
-  assert.equal(items.length, 2)
+  assert.equal(items.length, 1) // 正在跑的那条不进排队卡，它收进时间线的消息条目
   assert.deepEqual(items[0].mentions, ['📝 writer', 'main'])
   assert.equal(items[0].id, 7) // 撤回/插话按群消息 id，不按成员回执
   assert.equal(items[0].status, 'queued')
   assert.equal(items[0].relay, true)
   assert.deepEqual(items[0].task_ids, ['rcpt_1'])
-  assert.equal(items[1].status, 'running')
   // 未知成员沿用文本里的名字，通用成员沿用 @main
   assert.deepEqual(teamQueueView({ queue: [{ id: 1, mentions: ['ghost', ''] }] }, [])[0].mentions,
     ['ghost', 'main'])
@@ -308,4 +308,13 @@ test('a withdrawn row clears its queue entry and renders as a kept placeholder',
   assert.equal(rows[0].text, '') // 时间线行保留，原文不再显示
   assert.equal(rows[0].id, 4)
   assert.equal(teamRows([{ id: 6, kind: 'user', text: '活着' }], [], {})[0].withdrawn, false)
+})
+
+test('teamRows gives delegated task results their own icon and keeps their speaker', () => {
+  const rows = teamRows([
+    { id: 9, kind: 'reply', speaker: '子任务 developer', text: '结论节选', task_id: 'rcpt_child' },
+  ], [{ agent: 'developer', name: 'developer', icon: '💻' }], {})
+  assert.equal(rows[0].name, '子任务 developer')
+  assert.equal(rows[0].icon, '🧩')
+  assert.equal(rows[0].session_id, '') // 子任务没有对应的成员会话入口
 })

@@ -30,7 +30,7 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, mergeSessions, teamCreateBody, teamMemberEntries,
-  teamOptions, teamQueueView, teamRows, teamRunCards, teamStreamApply, teamSummaryView, teamTracePaths,
+  teamOptions, teamQueueView, teamRows, teamRunByMessage, teamStreamApply, teamSummaryView, teamTracePaths,
   teamTraceView, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
@@ -460,7 +460,12 @@ const teamError = ref('')
 const teamLoading = ref(false) // 首次 caught_up 之前不画半截历史
 const teamLive = ref(emptyTeamStreamState())
 const teamRowsView = computed(() => teamRows(teamLive.value.rows, teamMembers.value, { general: t('chat.teamGeneral') }))
-const teamRunView = computed(() => teamRunCards(teamLive.value, teamMembers.value, { general: t('chat.teamGeneral') }))
+// 处理中的群消息（票 05/06 改版）：key 是用户消息行 id，画进那条消息的条目里，
+// 不再另起时间线顶部的运行卡。
+const teamRunMap = computed(() => teamRunByMessage(teamLive.value, teamMembers.value, { general: t('chat.teamGeneral') }))
+// 同一份运行数据画成时间线底部的一条「进行中」条目（按消息 id 排序）：成员署名＋状态气泡。
+const teamRunList = computed(() => [...teamRunMap.value.entries()]
+  .map(([id, run]) => ({ id, ...run })).sort((a, b) => a.id - b.id))
 // 排队列表（票 06）：待处理消息由服务端判定，前端只画 @ 标记与操作按钮。
 const teamQueue = computed(() => teamQueueView(teamLive.value, teamMembers.value))
 const teamSummary = computed(() => teamSummaryView(teamLive.value.summary))
@@ -540,13 +545,26 @@ function stopTeamStream() {
   streamDown.value = false
   teamLoading.value = false
 }
-function teamRunTime(card) {
-  const from = card.started_at || card.created_at || 0
-  return from ? fmtDuration(Math.max(0, now.value / 1000 - from)) : ''
-}
-
 // 成员列表（票 07）：team-members 的缓存也用来给群里的成员入口和气泡发言人链接。
 const teamMemberList = computed(() => teamMemberEntries(teamMembers.value, { general: t('chat.teamGeneral') }))
+
+// 标题区的成员胶囊（票 07 改版）：常驻在详情头下、永远可见，点胶囊直接进成员会话；
+// 在跑的成员转圈点、排队的成员灰点，状态来自 team_state 的成员快照。
+const teamMemberPills = computed(() => {
+  const tasks = new Map((teamLive.value.members || []).map((m) => [m.session_id, m?.task?.status || '']))
+  return teamMemberList.value.map((m) => {
+    const st = tasks.get(m.session_id) || ''
+    return { ...m, state: st === 'running' ? 'running' : st === 'queued' ? 'queued' : '' }
+  })
+})
+
+// 处理中的尾巴（票 05 改版）：有字显示最后约 400 字（半截流式文本不追全文），
+// 没字退回「思考中」打字机；找不到 runner 时两样都不画，只留动画。
+function teamRunTail(runner) {
+  const c = String(runner?.tail?.content || '').trim()
+  if (!c) return ''
+  return c.length > 400 ? '…' + c.slice(-400) : c
+}
 
 // 处理过程弹窗（票 07）：群本身没有轮次，按气泡的 task_id 走单聊看轮次的取数路径
 // （GET /tasks/{id} + /tasks/{id}/events，同 turnBriefs.js），再交给 ChatTurn 画。
@@ -2955,6 +2973,16 @@ async function confirmPurge() {
           <button class="ghost" @click="showInfo">{{ t('chat.info') }}</button>
           <!-- 删除入口只在会话列表右键菜单（软删进回收站）：顶部按钮收起抽屉后容易误点，2026-12-09 移除 -->
         </header>
+        <!-- 成员栏（票 07 改版）：常驻标题区下、时间线外，点胶囊直接进成员会话；
+             在跑的成员转圈点、排队的成员灰点，不再显示「打开对话」文字 -->
+        <div v-if="isTeam && teamMemberPills.length" class="team-head-members">
+          <a v-for="m in teamMemberPills" :key="m.session_id" class="team-member" :class="m.state"
+             :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">
+            <span class="agent-chip"><span class="nm">{{ m.icon }} {{ m.name }}</span></span>
+            <span v-if="m.state === 'running'" class="team-dot run" :title="t('chat.teamProcessing')"></span>
+            <span v-else-if="m.state === 'queued'" class="team-dot idle" :title="t('chat.teamPendingQueued')"></span>
+          </a>
+        </div>
 
         <div ref="scroller" class="messages" @scroll="onScroll">
           <div class="pin-slot">
@@ -2977,27 +3005,6 @@ async function confirmPurge() {
               <div v-if="teamSummary" class="team-summary" :title="t('chat.teamSummaryHint')">
                 {{ t('chat.teamSummaryNotice', { n: teamSummary.count }) }}
               </div>
-              <!-- 成员列表（票 07）：每个成员都在自己的会话里，点进去就能继续单聊 -->
-              <div v-if="teamMemberList.length" class="team-member-list">
-                <a v-for="m in teamMemberList" :key="m.session_id" class="team-member" :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">
-                  <span class="agent-chip"><span class="nm">{{ m.icon }} {{ m.name }}</span></span>
-                  <span class="small">{{ t('chat.teamOpenChat') }}</span>
-                </a>
-              </div>
-              <!-- 运行卡（票 05）：team_state 的在跑/排队成员，尾巴来自成员会话的 delta -->
-              <div v-for="card in teamRunView" :key="card.session_id + ':' + card.task_id" class="team-row team-running">
-                <div class="team-speaker">
-                  <a v-if="card.session_id" class="agent-chip team-member-link" :href="'#/chat/' + card.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ card.icon }} {{ card.name }}</span></a>
-                  <span v-else class="agent-chip" :title="card.name"><span class="nm">{{ card.icon }} {{ card.name }}</span></span>
-                </div>
-                <div class="bubble assistant team-run-bubble">
-                  <MarkdownView v-if="card.tail.content" :text="card.tail.content" />
-                  <span v-else class="muted">…</span>
-                </div>
-                <div class="team-meta note">
-                  <span class="stat"><UiIcon name="timer" :size="13" /> {{ card.status === 'queued' ? t('chat.teamQueue', { n: card.queue_position || 1 }) : t('chat.teamRunning', { t: teamRunTime(card) }) }}</span>
-                </div>
-              </div>
               <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
               <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="'team-' + row.kind">
                 <template v-if="row.kind === 'user'">
@@ -3019,10 +3026,21 @@ async function confirmPurge() {
                       <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: row.meta.tools }) }}</span>
                     </template>
                     <span class="spacer"></span>
-                    <button v-if="row.task_id" type="button" class="link" @click="openTeamTrace(row)">{{ t('chat.teamProcess') }}</button>
-                    <a v-if="row.session_id" class="link" :href="'#/chat/' + row.session_id">{{ t('chat.teamOpenChat') }}</a>
                   </div>
                 </template>
+              </div>
+              <!-- 进行中的成员（票 05 改版）：像一条还没落定的回复，左侧署名在跑的成员＋状态；
+                   气泡里尾巴有字显示最后一段（带光标）、没字退回思考中打字机；回复气泡一出现就随数据消失 -->
+              <div v-for="run in teamRunList" :key="'run' + run.id" class="team-row team-run-row">
+                <div class="team-speaker">
+                  <a v-if="run.runner && run.runner.session_id" class="agent-chip team-member-link" :href="'#/chat/' + run.runner.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ run.runner.icon }} {{ run.runner.name }}</span></a>
+                  <span v-else class="agent-chip"><span class="nm">…</span></span>
+                  <span class="badge working"><i></i><i></i><i></i></span>
+                </div>
+                <div class="bubble assistant">
+                  <div v-if="run.runner && teamRunTail(run.runner)" class="team-run-tail">{{ teamRunTail(run.runner) }}<span class="cursor">▍</span></div>
+                  <div v-else class="team-run-tail muted">{{ t('detail.thinkingNow') }}<span class="cursor">▍</span></div>
+                </div>
               </div>
             </template>
           </div>
@@ -3044,7 +3062,7 @@ async function confirmPurge() {
               <span v-if="item.mentions.length" class="team-mentions">
                 <span v-for="(name, i) in item.mentions" :key="i" class="team-mention">@{{ name }}</span>
               </span>
-              <span class="small muted">{{ item.status === 'running' ? t('chat.teamPendingRunning') : t('chat.teamPendingQueued') }}</span>
+              <span class="small muted">{{ t('chat.teamPendingQueued') }}</span>
               <span class="ellipsis" :title="item.text">{{ item.text }}</span>
               <button type="button" class="link" :disabled="teamCompacting"
                       :title="teamCompacting ? t('chat.interjectCompacting') : t('chat.interjectHint')"

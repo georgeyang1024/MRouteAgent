@@ -1426,31 +1426,35 @@ button.thumb:hover { filter: brightness(0.94); }
 
 /* agent 团队群时间线（票 02）：用户消息右对齐，成员回复左对齐带发言人；不画工具调用 */
 .team-timeline { max-width: 900px; margin: 0 auto; }
-.team-row { margin: 0 0 16px; }
+.team-row { margin: 0 0 18px; }
 .team-row.team-user { display: flex; justify-content: flex-end; }
 .team-row.team-user .bubble.user { margin-left: 0; max-width: 85%; }
 .team-withdrawn { opacity: 0.6; border-style: dashed; }
 /* 群聊摘要（票 09）：时间线边界提示条，不替代旧消息气泡 */
 .team-summary { margin: 0 0 18px; padding: 8px 12px; border: 1px dashed var(--accent); border-radius: 8px; text-align: center; color: var(--muted); font-size: 0.9em; }
 .team-row.team-reply .bubble.assistant { max-width: 85%; }
-.team-speaker { margin-bottom: 2px; }
+.team-speaker { margin-bottom: 4px; }
 .team-notice { text-align: center; margin: 8px 0; }
-.team-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 2px; }
+.team-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 4px; align-items: baseline; }
 .team-row.team-notice { max-width: 85%; }
 .bubble.team-error { background: var(--err-bg); border: 1px solid color-mix(in srgb, var(--err) 35%, transparent); color: var(--err); }
 
-/* agent 团队成员会话入口与单轮处理过程弹窗（票 07） */
-.team-member-list { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 0 0 18px; }
+/* 成员栏（票 07 改版）：常驻详情头下、时间线外，点胶囊直接进成员会话；
+   在跑的成员转圈点、排队的成员灰点，不再有「打开对话」文字 */
+.team-head-members { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; max-width: 900px; width: 100%; margin: 0 auto; padding: 8px 0; border-bottom: 1px solid var(--border); }
 .team-member, .team-member-link { text-decoration: none; }
 .team-member { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
-.team-member .small { color: var(--accent); }
-.team-member:hover .small { text-decoration: underline; }
+.team-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--border); }
+.team-dot.run { width: 10px; height: 10px; border: 2px solid var(--accent); border-top-color: transparent; background: transparent; animation: ui-spin 0.8s linear infinite; }
 .team-meta .spacer { flex: 1 1 auto; }
 
-/* 群实时流（票 05）：在跑/排队的成员卡，虚线区别于已落定的回复 */
-.team-row.team-running { border: 1px dashed var(--accent); border-radius: 10px; padding: 10px 12px; background: color-mix(in srgb, var(--accent) 5%, transparent); }
-.team-running .bubble.assistant { max-width: 100%; }
-.team-running .team-meta { margin-top: 6px; }
+/* 进行中的成员（票 05 改版）：时间线底部左侧一条像还没落定的回复，
+   成员署名＋三点动画，气泡里是尾巴/思考中打字机；不再是带框的运行卡 */
+.team-run-row .bubble.assistant { max-width: 85%; opacity: 0.92; }
+.team-run-row .team-speaker { display: flex; align-items: center; gap: 8px; }
+.team-run-row .badge.working { color: var(--muted); height: 16px; padding: 0; background: none; border: none; }
+.team-run-tail { color: var(--text); font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.team-run-tail .cursor { display: inline-block; margin-left: 1px; animation: blink 1s steps(2) infinite; }
 .modal.team-trace-modal { max-width: 1000px; width: calc(100vw - 32px); max-height: calc(100vh - 120px); overflow: auto; }
 .team-trace-result { max-width: 85%; margin-bottom: 12px; }
 .team-trace-loading { display: flex; align-items: center; gap: 6px; }

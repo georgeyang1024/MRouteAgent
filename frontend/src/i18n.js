@@ -224,7 +224,7 @@ const messages = {
       mentionBroken: '{name} is unavailable: {error}',
       teamTools: 'Tools {n}',
       // 群实时流（票 05）：运行中成员的卡片状态
-      teamRunning: 'Running for {t}', teamQueue: 'Queued · position {n}',
+      teamProcessing: 'Processing',
       teamDeleteTitle: 'Delete this agent team?',
       teamDeleteText: 'The team goes to the recycle bin and all of its member conversations go with it.',
       teamImagesHint: 'Images are not part of a team timeline yet. Remove them to send.',
@@ -232,7 +232,7 @@ const messages = {
       // 停止与队列控制（票 06）
       teamStopHint: 'Stop every running member turn, remove queued turns and clear relays in this team',
       teamQueueTitle: 'Pending in this team ({n})',
-      teamPendingRunning: 'Running', teamPendingQueued: 'Pending',
+      teamPendingQueued: 'Pending',
       teamWithdrawn: 'Withdrawn',
       // 群聊摘要（票 09）：时间线旧行仍在，成员收到的是摘要
       teamSummaryNotice: 'The first {n} team messages were summarized for members.',
@@ -949,7 +949,7 @@ const messages = {
       mentionBroken: '{name} 不可用：{error}',
       teamTools: '工具 {n}',
       // 群实时流（票 05）：运行中成员的卡片状态
-      teamRunning: '处理中 {t}', teamQueue: '排队第 {n} 位',
+      teamProcessing: '处理中',
       teamDeleteTitle: '删除这个 agent 团队？',
       teamDeleteText: '群会进回收站，全部成员会话也会一起删除。',
       teamImagesHint: '群时间线暂不支持图片，移除图片后再发送。',
@@ -957,7 +957,7 @@ const messages = {
       // 停止与队列控制（票 06）
       teamStopHint: '停掉本群全部在跑的成员轮，撤回排队轮并清空接力',
       teamQueueTitle: '本群待处理消息（{n} 条）',
-      teamPendingRunning: '处理中', teamPendingQueued: '待处理',
+      teamPendingQueued: '待处理',
       teamWithdrawn: '已撤回',
       // 群聊摘要（票 09）：时间线旧行仍在，成员收到的是摘要
       teamSummaryNotice: '本群前 {n} 条消息已摘要，成员收到的是摘要而非原文。',

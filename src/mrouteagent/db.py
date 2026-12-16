@@ -1222,14 +1222,25 @@ class Database:
                     "mentions": mentions, "next_position": next_position,
                     "next_agent": mentions[next_position] if next_position is not None else None}
 
+    # -- 成员会话广播（ADR 0122） ----------------------------------------
+    # 群上下文不再在每轮派发时临时拼一段注入文本，而是作为一条带 _team_broadcast
+    # 标记的 user 消息真正落进成员会话的历史。这样成员被直接打开时上下文也在，
+    # 且旧内容只存一次；team_seen 是"这条历史读到哪"的持久游标。
     def team_context(self, group_id: str, after: int) -> tuple[str, int]:
-        """成员轮注入用的群增量（只要 user/reply，不含 notice/工具输出）。
-        返回 (文本, 已见最大 id)；预算从最旧的行开始丢，并注明省略。
+        """兼容取数口：群增量的 (文本, 已见最大 id)，供测试与只读诊断用。
+        新的落史路径走 team_broadcast + append_team_broadcast（ADR 0122）。"""
+        payload = self.team_broadcast(group_id, after)
+        return payload["text"], payload["seen"]
 
-        票 09：摘要游标之前的区间用群上的摘要代替原行；之后的新行照旧注入。
-        摘要只进这段注入文本，不写回时间线。返回的 id 取 max(已摘要游标, 本段末行 id)，
-        因此成员下一轮不会第二次收到同一份摘要。"""
-        from .tasks import TEAM_CONTEXT_LIMIT  # 常量只有这一处定义（避免循环导入在函数内取）
+    def team_broadcast(self, group_id: str, after: int, before: int | None = None,
+                       skip_speaker: str | None = None) -> dict:
+        """成员还没见过的群增量，用于写进它的会话历史。
+
+        `before` 是当前正在派发的群消息 id：那条消息本身就是本轮指令，不能
+        再广播一遍；但接力时晚于它的上一位回复要照常带上。`skip_speaker`
+        跳过成员自己已写在自己历史里的回复/错误行，游标照样推进。
+        票 09 的摘要仍覆盖旧区间；返回值带 ids 供撤回级联，seen 供推进游标。"""
+        from .tasks import TEAM_BROADCAST_LIMIT  # 常量只在此处定义（避免循环导入）
         lower = max(0, int(after))
         summary = self.get_team_summary(group_id)
         through = int(summary["through_id"]) if summary else 0
@@ -1237,26 +1248,80 @@ class Database:
         if summary and lower < through and str(summary["text"] or "").strip():
             prefix = (f"[群聊摘要：覆盖前 {int(summary['count'])} 条消息]\n"
                       f"{str(summary['text']).strip()}\n")
-        rows = self._active_team_rows(group_id, max(lower, through))
-        if not rows and not prefix:
-            return "", lower
+        sql = ("SELECT id, kind, speaker, text FROM team_messages "
+               "WHERE group_id = ? AND id > ? AND withdrawn = 0 ORDER BY id")
+        rows = self.all(sql, (group_id, max(lower, through)))
+        if before is not None:
+            rows = [r for r in rows if r["id"] != int(before)]
+        if skip_speaker is not None:
+            rows = [r for r in rows if not (
+                r["kind"] in ("reply", "notice") and r["speaker"] == skip_speaker)]
         rendered = [(r["id"], self._team_context_line(r)) for r in rows]
-        omitted = 0
+        ids = [row_id for row_id, _ in rendered]
         total = sum(len(line) for _, line in rendered)
-        while len(rendered) > 1 and total > TEAM_CONTEXT_LIMIT:
+        omitted = 0
+        while len(rendered) > 1 and total > TEAM_BROADCAST_LIMIT:
             _, line = rendered.pop(0)
             total -= len(line)
+            ids.pop(0)
             omitted += 1
         text = prefix + "".join(line for _, line in rendered)
         if omitted:
             note = f"（更早的群聊消息已省略 {omitted} 条"
             text = note + ("；更早部分见群聊摘要" if prefix else "") + "）\n" + text
-        return text, max(lower, through, *(r["id"] for r in rows))
+        seen = max(lower, through, *(ids or [0]))
+        if before is not None:
+            seen = max(seen, int(before))
+        return {"text": text.strip(), "seen": seen, "ids": ids,
+                "summary_through": through if prefix else 0}
+
+    def append_team_broadcast(self, session_id: str, payload: dict) -> bool:
+        """把一份群增量落进成员会话历史（role=user 的转发行，不进系统提示词）。
+        返回是否真的写了文本；只推进游标也算一次成功调用。"""
+        with self._lock:
+            row = self.one("SELECT messages, team_id, team_seen, deleted_at FROM sessions WHERE id = ?",
+                           (session_id,))
+            if not row or not row["team_id"] or row["deleted_at"]:
+                return False
+            seen = max(int(payload.get("seen") or 0), int(row["team_seen"] or 0))
+            text = str(payload.get("text") or "")
+            fields = {"team_seen": seen}
+            if text:
+                messages = json.loads(row["messages"] or "[]")
+                messages.append({"role": "user", "content": "【群聊上下文·广播】\n" + text,
+                                 "_team_broadcast": payload.get("ids") or [],
+                                 "_team_summary_through": payload.get("summary_through") or 0})
+                fields["messages"] = json.dumps(messages, ensure_ascii=False)
+            self.update_session(session_id, **fields)
+            return bool(text)
+
+    def drop_team_broadcast(self, group_id: str, message_id: int) -> int:
+        """撤回群消息时，从每个成员的历史里删掉含这一行的整条广播消息。
+        模型在已开始的那一轮里读过的文本无法收回（ADR 0122 的限制）；这里
+        只保证下一次开轮时历史里不再有它。返回删掉的消息条数。"""
+        with self._lock:
+            removed = 0
+            for member in self.team_members(group_id, deleted=None):
+                row = self.get_session(member["id"])
+                if row is None:
+                    continue
+                messages = json.loads(row["messages"] or "[]")
+                kept = [m for m in messages if message_id not in (m.get("_team_broadcast") or [])]
+                if len(kept) != len(messages):
+                    self.update_session(member["id"],
+                                        messages=json.dumps(kept, ensure_ascii=False))
+                    removed += len(messages) - len(kept)
+            return removed
 
     @staticmethod
     def _team_context_line(row: dict) -> str:
         speaker = row["speaker"] or "通用 agent"
-        label = "用户" if row["kind"] == "user" else f"成员 {speaker}"
+        if row["kind"] == "user":
+            label = "用户"
+        elif row["kind"] == "notice":
+            label = f"成员 {speaker} 遇到问题"
+        else:
+            label = f"成员 {speaker}"
         return f"[{label}] {row['text']}\n"
 
     def _active_team_rows(self, group_id: str, after: int = 0) -> list[dict]:

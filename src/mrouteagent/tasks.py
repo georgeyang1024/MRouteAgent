@@ -45,6 +45,10 @@ _TEAM_NOTICE_TEXT = {"failed": "The turn failed.", "cancelled": "The turn was ca
 
 # 成员轮注入的群增量预算（字符数，票 04）：超出从最旧一行开始丢，并注明省略。
 TEAM_CONTEXT_LIMIT = 16000
+# ADR 0122：广播落史时单条消息的字符预算；更旧的区间由群聊摘要覆盖。
+TEAM_BROADCAST_LIMIT = 32000
+# 子任务结论回流群时间线时的节选长度：群里的成员看证据，完整结果仍在任务行。
+TEAM_CHILD_TEXT_LIMIT = 4000
 # 群聊摘要的单次生成预算（票 09）：无工具调用，只写一段可注入的文本。
 TEAM_SUMMARY_MAX_TOKENS = 1500
 # 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
@@ -67,93 +71,147 @@ def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
 
 
 def team_turn_meta(db, member: dict, message_id: int | None = None) -> dict:
-    """派发前取该成员上次见过之后的群 user/reply 增量；派发成功由调用方把游标
-    推到返回的最大 id。文本走任务 meta，不进系统提示词。meta 也携带本次群消息
-    的 id：Agent.run 可把它作为已见下界，保证同一消息上的接力每位都能看到前一位。"""
-    context, seen = db.team_context(member["team_id"], member["team_seen"] or 0)
+    """兼容取数口（ADR 0122 前用任务 meta 注入群增量）：现在派发前由
+    team_dispatch 直接把增量落进成员历史，这里只保留诊断用的元数据。"""
     meta = {}
-    if context:
-        meta[TEAM_CONTEXT_META_KEY] = context
-    if seen:
-        meta["team_seen"] = seen
     if message_id:
         meta["team_message_id"] = message_id
     return meta
 
 
 def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, caller: str,
-                  attachments: list[str] | None = None, meta: dict | None = None) -> str:
-    """把一条群消息投给某个成员会话，带上它的群增量；成功后推进已见游标。
-    tasks 是 TaskManager（监听器与请求处理器都拿得到它）。"""
+                  attachments: list[str] | None = None, before: int | None = None) -> str:
+    """把一条群消息投给某个成员会话：先把该成员没见过的群时间线增量写进它的
+    历史，再像普通消息一样投递（ADR 0122）。`before` 是当前群消息 id，它本身
+    就是本轮指令，不重复广播；接力时晚于它的上一位回复照样落史。"""
     db = tasks.db
-    task_id = tasks.send(
-        member["id"], group_message, caller=caller, attachments=attachments, meta=meta)
-    if meta and meta.get("team_seen"):
-        current = (db.get_session(member["id"]) or {}).get("team_seen") or 0
-        if meta["team_seen"] > current:
-            db.update_session(member["id"], team_seen=meta["team_seen"])
-    return task_id
+    payload = db.team_broadcast(group_id, member["team_seen"] or 0, before=before,
+                                skip_speaker=member["agent"] or "")
+    db.append_team_broadcast(member["id"], payload)
+    # meta 不再带群上下文正文，但 team_message_id 仍要留：排队列表、撤回、插话
+    # 都靠它反查这条群消息派出的轮次（票 04/06）。
+    meta = {"team_message_id": before} if before else None
+    return tasks.send(member["id"], group_message, caller=caller,
+                      attachments=attachments, meta=meta)
+
+
+def _task_team_group(db, task: dict | None) -> str:
+    """一条任务属于哪个群：成员会话的 team_id，或委派时带下来的 team_group_id。"""
+    if task is None:
+        return ""
+    session = db.get_session(task["session_id"])
+    group = (session or {}).get("team_id") or ""
+    if group:
+        return group
+    raw = task.get("meta")
+    try:
+        return str(json.loads(raw or "{}").get("team_group_id") or "")
+    except (TypeError, ValueError):
+        return ""
 
 
 def team_timeline_listener(db, state=None):
-    """群时间线回流（ADR 0121，票 03）：挂在 tasks.listeners 上（先例：接入的
-    on_trace），成员会话的聊天轮到终态时把结果写回它所属的群。
+    """群时间线回流与成员广播（ADR 0121 + 0122）：挂在 tasks.listeners 上。
 
-    反查只认 member 会话：source='chat' 且 team_id 指向群容器（普通对话会话的
-    team_id 为空，不写任何群时间线）。compaction 等非聊天轮不进群时间线。"""
+    成员会话的聊天轮到终态时把结果写回群；委派出去的子任务（带 team_group_id
+    的 meta）到终态时把结论也写回群，开始时就先写一条带回执的提示行——这样
+    长轮次在群里不是黑洞。新行写完立即广播给空闲成员会话的历史（在跑的成员
+    留给下一轮派发前追同步，避免和 Agent.run 的历史写回撞车）。"""
+
+    def publish(group_id: str, mid: int) -> None:
+        if state is None:
+            return
+        row = db.team_message(group_id, mid)
+        if row is not None:
+            state.publish_team_message(group_id, row)
+        # 票 09：活跃内容过阈值时排一次群聊摘要（每群同时最多一次）。
+        try:
+            state.schedule_team_summary(group_id)
+        except Exception:
+            log.exception("could not schedule a team summary for %s", group_id)
+
+    def broadcast_to_idle(group_id: str, skip_agent: str | None = None) -> None:
+        busy = {t["session_id"] for t in db.team_active_tasks(group_id)}
+        for member in db.team_members(group_id, deleted=False):
+            if skip_agent is not None and member["agent"] == skip_agent:
+                continue
+            if member["id"] in busy:
+                continue
+            db.append_team_broadcast(member["id"],
+                                     db.team_broadcast(group_id, member["team_seen"] or 0,
+                                                       skip_speaker=member["agent"] or ""))
 
     def on_trace(receipt: str, type_: str, data: dict) -> None:
+        task = db.get_task(receipt)
+        if task is None:
+            return
+
+        # 委派开始：群里先亮一条带子任务回执的提示，别人不必等最终结论才知道
+        # 有活正在进行（ADR 0122）。不带群归属的普通子任务不受影响。
+        if type_ == "subtask_spawned":
+            group = _task_team_group(db, task)
+            if not group:
+                return
+            child = str(data.get("child") or "")
+            desc = str(data.get("description") or "").strip()[:120]
+            speaker = (db.get_session(task["session_id"]) or {}).get("agent") or ""
+            mid = db.add_team_message(group, "notice", speaker, child,
+                                      f"已启动子任务【{desc}】({child})；结论稍后回流群聊")
+            publish(group, mid)
+            broadcast_to_idle(group)
+            return
+
         if type_ != "status" or data.get("status") not in FINAL_STATUSES:
             return
-        task = db.get_task(receipt)  # _finish 先落库后 emit，这里读到的就是终态
-        if task is None or task["mode"] != "chat":
-            return
-        session = db.get_session(task["session_id"])
-        if (not session or session["deleted_at"] or session["source"] != "chat"
-                or not session["team_id"]):
-            return
-        group_id = session["team_id"]
+        # _finish 先落库后 emit，这里读到的就是终态。
         result = (task.get("result") or "").strip()
         error = (task.get("error") or "").strip()
-        # 成功、超限有结论（部分结论）是回复；失败、已取消、超限无结论是错误气泡。
         if task["status"] in ("succeeded", "over_limit") and result:
             kind, text = "reply", result
         else:
             kind, text = "notice", error or _TEAM_NOTICE_TEXT.get(task["status"], task["status"])
-        mid = db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
-        # 票 05：新行实时推给群事件流（state 是 TaskManager；不挂监听器的场合跳过）。
-        if state is not None:
-            row = db.team_message(group_id, mid)
-            if row is not None:
-                state.publish_team_message(group_id, row)
-            # 票 09：活跃内容过阈值时排一次群聊摘要（每群同时最多一次、写库后不再重压）。
-            # 摘要生成失败只记日志，不阻断群时间线与接力。
+
+        session = db.get_session(task["session_id"])
+        if (task["mode"] == "chat" and session and not session["deleted_at"]
+                and session["source"] == "chat" and session["team_id"]):
+            # 成员轮的最终回复（ADR 0121，票 03）。compaction 等非聊天轮不进群。
+            group_id = session["team_id"]
+            mid = db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
+            publish(group_id, mid)
+            broadcast_to_idle(group_id, skip_agent=session["agent"] or "")
+            # 接力（票 04）：写时间线在前，下一位的广播一定含这条回复/错误行。
+            job = db.team_job_for_receipt(group_id, receipt)
+            if job is None or state is None:
+                return
+            advanced = db.advance_team_job(job["id"], receipt)
+            if advanced is None or advanced["next_position"] is None:
+                return
+            following = next((m for m in db.team_members(group_id, deleted=False)
+                              if m["agent"] == advanced["next_agent"]), None)
+            if following is None:
+                return  # 成员已删（v1 不可删）：停止这条队列，不悄悄换人
+            message = db.one("SELECT text FROM team_messages WHERE id = ?", (advanced["message_id"],))
+            if message is None:
+                return
             try:
-                state.schedule_team_summary(group_id)
-            except Exception:
-                log.exception("could not schedule a team summary for %s", group_id)
-        # 接力（票 04）：该轮若是某个未完成 job 的当前位置，推进到下一个成员。
-        # 写时间线在前，所以下一位的群增量一定含这条回复/错误行；失败也照推。
-        job = db.team_job_for_receipt(group_id, receipt)
-        if job is None or state is None:
+                next_receipt = team_dispatch(state, group_id, message["text"], following,
+                                             caller="panel", before=advanced["message_id"])
+                db.set_team_job_receipt(advanced["id"], advanced["next_position"], next_receipt)
+            except LookupError:
+                log.exception("could not dispatch the next team member of job %s", advanced["id"])
             return
-        advanced = db.advance_team_job(job["id"], receipt)
-        if advanced is None or advanced["next_position"] is None:
-            return
-        following = next((m for m in db.team_members(group_id, deleted=False)
-                          if m["agent"] == advanced["next_agent"]), None)
-        if following is None:
-            return  # 成员已删（v1 不可删）：停止这条队列，不悄悄换人
-        message = db.one("SELECT text FROM team_messages WHERE id = ?", (advanced["message_id"],))
-        if message is None:
-            return
-        meta = team_turn_meta(db, following, advanced["message_id"])
-        try:
-            next_receipt = team_dispatch(state, group_id, message["text"], following,
-                                         caller="panel", meta=meta)
-            db.set_team_job_receipt(advanced["id"], advanced["next_position"], next_receipt)
-        except LookupError:
-            log.exception("could not dispatch the next team member of job %s", advanced["id"])
+
+        # 委派的子任务（ADR 0122）：把结论/错误回流到发起它的群。父轮自己的回复
+        # 照旧回流，两者都留在群里——成员的历史因此看得到原始验收证据，
+        # 不只是通用成员转述过的那一句。
+        if task["mode"] == "task":
+            group = _task_team_group(db, task)
+            if not group:
+                return
+            speaker = f"子任务 {task['agent'] or '通用'}"
+            mid = db.add_team_message(group, kind, speaker, receipt, text[:TEAM_CHILD_TEXT_LIMIT])
+            publish(group, mid)
+            broadcast_to_idle(group)
 
     return on_trace
 
@@ -520,12 +578,11 @@ class TaskManager:
             if first is None:
                 first = general  # 点名了不在的成员：回退到通用成员
             
-            # 通过 team_dispatch 投递到成员会话
+            # 通过 team_dispatch 投递到成员会话（群增量在派发前落进它的历史）
             try:
-                meta = team_turn_meta(db, first, mid)
                 task_id = team_dispatch(self, session_id, text, first,
                                         caller=caller.strip() or "panel",
-                                        attachments=attachments, meta=meta)
+                                        attachments=attachments, before=mid)
                 if job_id is not None:
                     db.set_team_job_receipt(job_id, 0, task_id)
             except LookupError as e:
@@ -534,10 +591,9 @@ class TaskManager:
         else:
             # 无有效点名：投通用成员会话
             try:
-                meta = team_turn_meta(db, general, mid)
                 task_id = team_dispatch(self, session_id, text, general,
                                         caller=caller.strip() or "panel",
-                                        attachments=attachments, meta=meta)
+                                        attachments=attachments, before=mid)
                 if job_id is not None:
                     db.set_team_job_receipt(job_id, 0, task_id)
             except LookupError as e:
@@ -716,6 +772,8 @@ class TaskManager:
         jobs = self.db.delete_team_jobs(group_id, message_id)
         if not self.db.withdraw_team_message(group_id, message_id):
             return None  # 并发撤回：另一个请求已经改过了
+        # ADR 0122：成员历史里那条广播也撤掉，下次开轮不再看见已撤回的内容。
+        self.db.drop_team_broadcast(group_id, message_id)
         for task in queued:
             self.withdraw(task["id"])
         for task in running:
@@ -909,6 +967,12 @@ class TaskManager:
         continue if the selected agent has `subagents: true` (ADR 0116)."""
         receipts = ["rcpt_" + secrets.token_hex(8) for _ in specs]
         source = "subtask" if parent else "mcp"
+        # ADR 0122：群成员委派出去的子任务带上群归属，结束时结论回流群时间线。
+        # 嵌套委派沿用父任务 meta 里的同一个群 id。
+        team_group = ""
+        if parent:
+            team_group = _task_team_group(self.db, self.db.get_task(parent["id"]))
+        child_meta = {"team_group_id": team_group} if team_group else None
         # Every AgentTask works under the task settings (ADR 0035): the switches
         # of the conversation that started it are not handed down.
         for i, (receipt, spec) in enumerate(zip(receipts, specs)):
@@ -917,7 +981,7 @@ class TaskManager:
             depends_on = [{"index": d, "id": receipts[d]} for d in spec["depends_on"]]
             agent = spec.get("agent", "")  # empty string = main agent (not inherited from parent)
             self.db.insert_task(receipt, spec["prompt"], cwd, caller, session_id, "task",
-                                None, depends_on, agent=agent)
+                                None, depends_on, meta=child_meta, agent=agent)
             self._session_of[receipt] = session_id
             self._publish(self.db.add_event(receipt, "status", {"status": "queued"}))
             if parent:

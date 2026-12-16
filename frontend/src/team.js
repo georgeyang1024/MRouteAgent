@@ -121,33 +121,39 @@ export function teamStreamApply(state, ev) {
   return s
 }
 
-const TEAM_ACTIVE = ['running', 'queued']
-
-// 运行中成员的卡片：发言人、running/queued、队列位、耗时起点（started_at，
-// 没开跑时退回 created_at）。members 是 team-members 的缓存，只用来补名字和图标。
-export function teamRunCards(state, members, labels) {
+// 处理中的群消息在时间线里的呈现数据（票 05/06 改版）：key 是用户消息行 id，
+// 值是 { runner, waiting }。runner 是该消息 task_ids 里正在跑的那个成员，
+// 尾巴来自 tails 的流式 delta，接力换人时自然跟着切；waiting 是还没轮到的
+// 成员。找不到 runner（成员快照滞后等）时 runner 为 null，界面只画动画不署名。
+export function teamRunByMessage(state, members, labels) {
   const s = state || {}
   const general = labels?.general || MAIN_AGENT_NAME
   const bySid = new Map((members || []).filter((m) => m && m.session_id).map((m) => [m.session_id, m]))
   const tails = s.tails || {}
-  return (s.members || [])
-    .filter((m) => m && m.task && TEAM_ACTIVE.includes(m.task.status))
-    .map((m) => {
-      const info = bySid.get(m.session_id)
-      const task = m.task
-      return {
-        session_id: m.session_id,
-        agent: m.agent || '',
-        name: info ? (info.agent ? (info.name || info.agent) : general) : (m.agent || general),
-        icon: info?.icon || '🤖',
-        task_id: task.id || '',
-        status: task.status === 'queued' ? 'queued' : 'running',
-        queue_position: Number(task.queue_position) || 0,
-        started_at: Number(task.started_at) || 0,
-        created_at: Number(task.created_at) || 0,
-        tail: tails[m.session_id] || { content: '', reasoning: '' },
+  const nameOf = (m) => {
+    const info = bySid.get(m.session_id)
+    return { name: info ? (info.agent ? (info.name || info.agent) : general) : (m.agent || general),
+      icon: info?.icon || '🤖' }
+  }
+  const out = new Map()
+  for (const item of s.queue || []) {
+    if (!item || item.id == null || item.status !== 'running') continue
+    const ids = new Set((item.task_ids || []).map(String))
+    let runner = null
+    const waiting = []
+    for (const m of s.members || []) {
+      const task = m && m.task
+      if (!task || !ids.has(String(task.id))) continue
+      if (task.status === 'running') {
+        if (!runner) runner = { session_id: m.session_id, ...nameOf(m),
+          tail: tails[m.session_id] || { content: '', reasoning: '' } }
+      } else if (task.status === 'queued') {
+        waiting.push({ session_id: m.session_id, ...nameOf(m) })
       }
-    })
+    }
+    out.set(Number(item.id), { runner, waiting })
+  }
+  return out
 }
 
 // 群成员入口（票 07）：team-members 的每项都带一个真实成员会话 id，通用成员
@@ -211,6 +217,8 @@ export function teamRows(items, members, labels) {
   return mergeTeamMessages(items).map((m) => {
     const speaker = m.speaker || ''
     const member = byAgent.get(speaker)
+    // 子任务结论不是团队成员说的：用单独的图标，避免被误认成某位成员的回复。
+    const delegated = speaker.startsWith('子任务 ')
     // 回复和错误气泡都署名（错误气泡落在出错成员的位置）；用户消息不署名。
     const named = m.kind === 'reply' || m.kind === 'notice'
     const name = !named && !speaker ? ''
@@ -222,17 +230,19 @@ export function teamRows(items, members, labels) {
       // 用户消息没有发言人，也不给它挂成员会话入口
       speaker, name, session_id: named ? teamMemberSession(members, speaker) : '',
       meta: m.kind === 'reply' ? teamTaskMeta(m.task) : null,
-      icon: member?.icon || '🤖', created_at: m.created_at || 0,
+      icon: delegated ? '🧩' : (member?.icon || '🤖'), created_at: m.created_at || 0,
     }
   })
 }
 
-// 输入框上方的排队列表（票 06）：team_state 的 queue 是服务端判定仍待处理的
-// 群消息，这里只做展示折叠 —— @ 标记按成员缓存取名，通用成员沿用 @main。
+// 输入框上方的排队列表（票 06，2026-12-16 改版）：只画还没开跑的排队消息，
+// 正在跑的那条收进时间线的用户消息条目（teamRunByMessage），不再上卡。
+// @ 标记按成员缓存取名，通用成员沿用 @main。
 export function teamQueueView(state, members, labels) {
   const byAgent = new Map((members || []).filter((m) => m && m.session_id)
     .map((m) => [m.agent || '', m]))
-  return (state?.queue || []).filter((item) => item && item.id != null).map((item) => {
+  return (state?.queue || []).filter((item) => item && item.id != null && item.status !== 'running')
+    .map((item) => {
     const mentions = (item.mentions || []).map((agent) => {
       if (!agent) return MAIN_AGENT_NAME
       const info = byAgent.get(agent)

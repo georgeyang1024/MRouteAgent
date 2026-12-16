@@ -1076,34 +1076,9 @@ class Agent:
                           if mode == "chat" else (task["instruction"], []))
         if named:
             emit("skills_attached", {"skills": [{"name": s["name"], "path": s["path"]} for s in named]})
-        # agent 团队（ADR 0121，票 04）：群增量经任务 meta 注入本轮 user 消息，
-        # 不进系统提示词；存入会话历史的仍是原指令（见 finally 的写回）。
-        # 任务表的 meta 列读出来是 JSON 字符串，这里解析后只用群聊那几个键。
-        meta = task.get("meta")
-        if isinstance(meta, str):
-            try:
-                meta = json.loads(meta or "{}")
-            except (TypeError, ValueError):
-                meta = {}
-        if not isinstance(meta, dict):
-            meta = {}
-        context = meta.get("team_context") or ""
-        if context and mode == "chat":
-            lower = int(meta.get("team_seen") or 0)
-            bound = int(meta.get("team_message_id") or 0)
-            # 同一条群消息上的接力：群里已经写出前一位回复，但该成员的游标还没推进。
-            # 直接从任务携带的消息 id 重新取一次增量（哪怕写入与派发撞在同一时刻）。
-            if bound > lower:
-                try:
-                    group_id = session.get("team_id") if session else ""
-                    fresh, _ = (self.db.team_context(group_id, lower)
-                                if group_id and not session.get("ext_source") else ("", lower))
-                    if fresh:
-                        context = fresh
-                except Exception:
-                    pass  # 取不到就用派发时快照的增量，不阻断本轮
-            content = (f"以下是群聊上下文（其它成员对用户消息的最新回复，非你的历史）：\n{context}\n"
-                       f"---\n用户指令：{content}")
+        # agent 团队（ADR 0122）：群上下文由 team_dispatch 在派发前作为带
+        # _team_broadcast 标记的历史消息写进成员会话，轮到这里只需照常读 history。
+        # 不再逐轮拼临时注入文本，直接打开的成员会话也带着同一份上下文。
         user: dict = {"role": "user", "content": content}
         # The images the message carries go with it as `_images`, expanded per
         # model when the turn is sent; a message with images is answered by
