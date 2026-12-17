@@ -28,7 +28,7 @@ from .db import Database, exchange_model, voids_delivery
 from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, COMPACTION_ACK, COMPACTION_FOCUS, COMPACTION_PROMPT,
                        COMPACTION_REASON_FULL, COMPACTION_REASON_MANUAL, COMPACTION_RESUME,
                        COMPACTION_THRESHOLD_MAX, COMPACTION_THRESHOLD_MIN, DEFAULT_MODE_PROMPTS,
-                       DEFAULT_PARALLEL_MEMORY, DEFAULT_SETTINGS,
+                       DEFAULT_PARALLEL_MEMORY, DEFAULT_SETTINGS, MAIN_AGENT_NAME,
                        DEFAULT_SYSTEM_PROMPT, GUIDANCE_LEAD, OVER_LIMIT_NOT_RUN, OVER_LIMIT_PROMPT,
                        OVER_LIMIT_REASONS, TASK_COMPACTION_THRESHOLD)
 from .downstream import DownstreamManager
@@ -179,6 +179,52 @@ def project_instructions(cwd: str) -> str:
     )
 
 
+TEAM_MEMBER_MODE = "team_member"
+
+
+def is_team_member_session(session: dict | None) -> bool:
+    """成员模式（ADR 0124）：某个 agent 团队群上下文里的成员子会话
+    （source='chat' 且 team_id 非空）。群容器 source='team' 与普通会话不算。"""
+    return bool(session and session.get("source") == "chat" and session.get("team_id"))
+
+
+def session_mode(session: dict | None) -> str:
+    """会话的派生模式（ADR 0124）：成员会话为 team_member，其余按 source。"""
+    if is_team_member_session(session):
+        return TEAM_MEMBER_MODE
+    if session and session.get("source") == "chat":
+        return "chat"
+    return str((session or {}).get("source") or "")
+
+
+def team_member_prompt_section(db: Database, session: dict) -> str:
+    """成员模式的团队协作提示（ADR 0124）：不能使用子智能体，改为在回复里
+    @成员名 走群聊 @ 路由。成员名单从所属群实时读取，不写入提示词快照。"""
+    if not is_team_member_session(session):
+        return ""
+    team_id = session.get("team_id") or ""
+    team = db.get_session(team_id)
+    if not team or team.get("deleted_at"):
+        return ""
+    members = db.team_members(team_id, deleted=False)
+    if not members:
+        return ""
+    names = ["@" + MAIN_AGENT_NAME if not m["agent"] else "@" + m["agent"] for m in members]
+    me = "@" + (session.get("agent") or MAIN_AGENT_NAME)
+    return (
+        "<agent_team>\n"
+        f"You are {me}, a member of the agent team \"{team.get('title') or 'agent team'}\" in a group chat. "
+        "Sub-agents / AgentTasks are not available in a team member conversation: do not try to start them; "
+        "handle the work yourself or hand it to another member with a mention.\n"
+        "To ask another member to act, mention them in your final reply as @name (at the start or after a space), "
+        "for example: @reviewer please check ... . Valid member mentions in one reply are relayed in order; "
+        f"@{MAIN_AGENT_NAME} addresses the General agent. Mentioning yourself, non-members or @all is ignored. "
+        "Your reply text stays in the group timeline.\n"
+        f"Team members: {', '.join(names)}\n"
+        "</agent_team>"
+    )
+
+
 def session_options(session: dict | None) -> dict:
     """The session's own switches: MCP tools, skills, the system's skills, and
     each skill (skills.py)."""
@@ -222,12 +268,19 @@ def turn_options(db: Database, session: dict | None, settings: dict, assembled: 
     when their task setting is on (all off by default). Whatever switches an
     older task session stored are not read. With a selected agent, `assembled`
     (from agents.resolve) is this turn's switches instead (ADR 0116)."""
+    team_member = is_team_member_session(session)
     if assembled is not None:
         opts = skills.options(dict(assembled["switches"]))
         opts["skills_full"] = bool(assembled["switches"].get("skills_full"))
+        if team_member:
+            opts["tasks"] = False  # 成员模式不能用子智能体（ADR 0124）
+            opts["subagents"] = False
         return opts
     if session and session["source"] == "chat":
-        return session_options(session)
+        opts = session_options(session)
+        if team_member:
+            opts = {**opts, "tasks": False, "subagents": False}
+        return opts
     system_skills = bool(settings.get("task_system_skills", False))
     return skills.options({
         "project_mcp": False,
@@ -258,7 +311,10 @@ def images_switch(session: dict | None, settings: dict, assembled: dict | None =
 
 
 def extra_section(db: Database, session: dict | None, task: dict | None = None) -> str:
-    """Append the assistant mode paragraph selected for this turn."""
+    """Append the assistant mode paragraph selected for this turn, or the
+    team-member collaboration section (ADR 0124)."""
+    if is_team_member_session(session):
+        return team_member_prompt_section(db, session)
     if session is not None and (session["caller"] or "") == ASSISTANT_CALLER:
         meta = task or {}
         if isinstance(meta.get("meta"), str):
@@ -799,11 +855,16 @@ class Agent:
         # own agent with `subagents: true` to get the tools (ADR 0116).
         mode = (ctx.task or {}).get("mode") or ("chat" if session and session["source"] == "chat" else "task")
         top_level_turn = mode in ("chat", "compact")
-        has_task_tools = opts.get("tasks", False) and (assembled is not None or top_level_turn)
+        # 成员模式（ADR 0124）：不能用子智能体，哪怕会话/agent 配置开了 tasks。
+        team_member = is_team_member_session(session) and top_level_turn
+        has_task_tools = (opts.get("tasks", False) and (assembled is not None or top_level_turn)
+                          and not team_member)
         top_level = bool(self.manager is not None and has_task_tools)
         # A downstream server configured under this service's own name would
         # produce the task tools' names; those stay with the task tools.
-        reserved = {model_tool_name(name) for name in INPUT_SCHEMAS} if top_level else set()
+        # 成员模式同样屏蔽同名工具，防止经系统 MCP 绕到子智能体。
+        reserved = ({model_tool_name(name) for name in INPUT_SCHEMAS}
+                    if (top_level or team_member) else set())
         seen_mcp: set[str] = set()
         # Project MCP tools first: a project server of the same name wins over a
         # system one, matching the skill rule. An agent that defines `mcp` keeps

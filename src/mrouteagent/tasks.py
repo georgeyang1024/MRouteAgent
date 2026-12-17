@@ -14,9 +14,10 @@ import traceback
 from collections import deque
 from typing import Any, Iterable
 
-from .agent import Agent, OverLimit, TaskFailed, load_settings, model_label, over_limit_reason, session_options
+from .agent import (Agent, OverLimit, TaskFailed, is_team_member_session, load_settings, model_label,
+                    over_limit_reason, session_options)
 from .assistant import ASSISTANT_CALLER
-from .defaults import CONCLUSION_PROMPT, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
+from .defaults import CONCLUSION_PROMPT, MAIN_AGENT_NAME, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
 from . import files, skills, project_mcp, scratch
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
@@ -33,7 +34,6 @@ RESTART_REASON = "Interrupted by a service restart."
 
 # agent 团队（ADR 0121）：群容器会话的 source 与群里通用成员（agent=''）的展示名。
 # @main 与通用成员等价；保留名 main 与前端 agentComplete.js 的 MAIN_AGENT_NAME 一致。
-MAIN_AGENT_NAME = "main"
 # 成员会话不设 ext_source（那会把装配切到接入位置）：隐藏靠 team_id 过滤。
 TEAM_SOURCE = "team"
 TEAM_TITLE = "👥 agent团队"
@@ -49,16 +49,20 @@ TEAM_CONTEXT_LIMIT = 16000
 TEAM_BROADCAST_LIMIT = 32000
 # 子任务结论回流群时间线时的节选长度：群里的成员看证据，完整结果仍在任务行。
 TEAM_CHILD_TEXT_LIMIT = 4000
+# 成员回复 @ 成员时的自动接力最大跳数（ADR 0124）：用户首发 hop 0，
+# 成员回复触发的派发 +1；到 hop 3 的回复不再自动路由，避免互 @ 无限循环。
+TEAM_MENTION_MAX_HOPS = 3
 # 群聊摘要的单次生成预算（票 09）：无工具调用，只写一段可注入的文本。
 TEAM_SUMMARY_MAX_TOKENS = 1500
 # 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
 TEAM_CONTEXT_META_KEY = "team_context"
-_MENTION_RE = re.compile(r"(?:^|\s)@([^\s@]+)")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([^\s@]+)")
 
 
 def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
-    """服务端点名解析（票 04）：只认开头或空白后的 @；名字精确匹配成员 agent 名，
-    @main 映射到通用成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
+    """服务端点名解析（票 04，ADR 0124 放宽前界）：@ 前只要不是 ASCII 标识符字符
+    （即开头、空白、中文或标点后的 @ 都算，邮箱 x@a1 不算）；名字精确匹配成员
+    agent 名，@main 映射到通用成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
     known = {m["agent"]: m["agent"] for m in members}
     mentions: list[str] = []
     for name in _MENTION_RE.findall(text or ""):
@@ -79,29 +83,50 @@ def team_turn_meta(db, member: dict, message_id: int | None = None) -> dict:
     return meta
 
 
+def _task_hop(task: dict | None) -> int:
+    """成员轮任务的自动接力跳数（ADR 0124）：写进 meta 的 team_hop，缺省 0。"""
+    raw = (task or {}).get("meta")
+    try:
+        data = json.loads(raw or "{}")
+        return max(0, int(data.get("team_hop") or 0))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return 0
+
+
 def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, caller: str,
-                  attachments: list[str] | None = None, before: int | None = None) -> str:
+                  attachments: list[str] | None = None, before: int | None = None,
+                  hop: int = 0) -> str:
     """把一条群消息投给某个成员会话：先把该成员没见过的群时间线增量写进它的
     历史，再像普通消息一样投递（ADR 0122）。`before` 是当前群消息 id，它本身
-    就是本轮指令，不重复广播；接力时晚于它的上一位回复照样落史。"""
+    就是本轮指令，不重复广播；接力时晚于它的上一位回复照样落史。
+    `hop` 是自动接力跳数（ADR 0124），成员回复触发的派发 > 0。"""
     db = tasks.db
     payload = db.team_broadcast(group_id, member["team_seen"] or 0, before=before,
                                 skip_speaker=member["agent"] or "")
     db.append_team_broadcast(member["id"], payload)
     # meta 不再带群上下文正文，但 team_message_id 仍要留：排队列表、撤回、插话
-    # 都靠它反查这条群消息派出的轮次（票 04/06）。
-    meta = {"team_message_id": before} if before else None
+    # 都靠它反查这条群消息派出的轮次（票 04/06）；team_hop 供回复 @ 路由限深。
+    meta: dict = {}
+    if before:
+        meta["team_message_id"] = before
+    if hop:
+        meta["team_hop"] = int(hop)
     return tasks.send(member["id"], group_message, caller=caller,
-                      attachments=attachments, meta=meta)
+                      attachments=attachments, meta=meta or None)
 
 
-def broadcast_team_rows(db, group_id: str, *, skip_session: str | None = None) -> None:
+def broadcast_team_rows(db, group_id: str, *, skip_session: str | None = None,
+                        skip_agents: Iterable[str] = ()) -> None:
     """把群里还没被看到的增量写进空闲成员会话（ADR 0122）。在跑的成员
     交给下一轮派发前追同步；`skip_session` 是刚说过这句话的成员，它自己的
-    回复已在自己的历史里。用户消息一落群就 broadcast，空闲成员不必等回复。"""
+    回复已在自己的历史里；`skip_agents` 是回复点名的首位成员（它收到的是
+    本轮指令，不重复广播，ADR 0124）。用户消息一落群就 broadcast，空闲成员
+    不必等回复。"""
     busy = {t["session_id"] for t in db.team_active_tasks(group_id)}
+    skip_agents = set(skip_agents or ())
     for member in db.team_members(group_id, deleted=False):
-        if member["id"] == skip_session or member["id"] in busy:
+        if (member["id"] == skip_session or member["id"] in busy
+                or member["agent"] in skip_agents):
             continue
         db.append_team_broadcast(member["id"],
                                  db.team_broadcast(group_id, member["team_seen"] or 0,
@@ -178,29 +203,59 @@ def team_timeline_listener(db, state=None):
                 and session["source"] == "chat" and session["team_id"]):
             # 成员轮的最终回复（ADR 0121，票 03）。compaction 等非聊天轮不进群。
             group_id = session["team_id"]
-            mid = db.add_team_message(group_id, kind, session["agent"] or "", receipt, text)
+            speaker = session["agent"] or ""
+            hop = _task_hop(task)
+            members = db.team_members(group_id, deleted=False)
+            # ADR 0124：最终回复里的 @ 点名（排除自己）触发成员间接力；
+            # 超过 hop 上限只落时间线，不再自动派发。
+            route_mentions: list[str] = []
+            if kind == "reply":
+                route_mentions = [m for m in parse_mentions(text, members) if m != speaker]
+            will_route = bool(route_mentions) and hop < TEAM_MENTION_MAX_HOPS
+            mid = db.add_team_message(group_id, kind, speaker, receipt, text)
             publish(group_id, mid)
-            broadcast_team_rows(db, group_id, skip_session=session["id"])
+            # 首位被点名成员不先收广播：本轮指令就是这条回复（与用户消息 @ 规则一致）。
+            broadcast_team_rows(db, group_id, skip_session=session["id"],
+                                skip_agents=route_mentions[:1] if will_route else ())
+            # 广播已推进各成员的 team_seen，派发前重新读取成员游标，避免重复广播。
+            members = db.team_members(group_id, deleted=False)
             # 接力（票 04）：写时间线在前，下一位的广播一定含这条回复/错误行。
-            job = db.team_job_for_receipt(group_id, receipt)
-            if job is None or state is None:
-                return
-            advanced = db.advance_team_job(job["id"], receipt)
-            if advanced is None or advanced["next_position"] is None:
-                return
-            following = next((m for m in db.team_members(group_id, deleted=False)
-                              if m["agent"] == advanced["next_agent"]), None)
-            if following is None:
-                return  # 成员已删（v1 不可删）：停止这条队列，不悄悄换人
-            message = db.one("SELECT text FROM team_messages WHERE id = ?", (advanced["message_id"],))
-            if message is None:
-                return
-            try:
-                next_receipt = team_dispatch(state, group_id, message["text"], following,
-                                             caller="panel", before=advanced["message_id"])
-                db.set_team_job_receipt(advanced["id"], advanced["next_position"], next_receipt)
-            except LookupError:
-                log.exception("could not dispatch the next team member of job %s", advanced["id"])
+            if state is not None:
+                job = db.team_job_for_receipt(group_id, receipt)
+                if job is not None:
+                    advanced = db.advance_team_job(job["id"], receipt)
+                    if advanced is not None and advanced["next_position"] is not None:
+                        following = next((m for m in members
+                                          if m["agent"] == advanced["next_agent"]), None)
+                        if following is not None:
+                            message = db.one("SELECT text FROM team_messages WHERE id = ?",
+                                             (advanced["message_id"],))
+                            if message is not None:
+                                try:
+                                    next_receipt = team_dispatch(
+                                        state, group_id, message["text"], following,
+                                        caller="panel", before=advanced["message_id"], hop=hop)
+                                    db.set_team_job_receipt(advanced["id"], advanced["next_position"],
+                                                            next_receipt)
+                                except LookupError:
+                                    log.exception("could not dispatch the next team member of job %s",
+                                                  advanced["id"])
+                # ADR 0124：本条回复点名的新接力链（回复行本身作为触发消息，不新增 user 行）。
+                if will_route:
+                    first = next((m for m in members if m["agent"] == route_mentions[0]), None)
+                    if first is not None:
+                        new_job = (db.add_team_job(group_id, mid, route_mentions)
+                                   if len(route_mentions) > 1 else None)
+                        try:
+                            next_receipt = team_dispatch(state, group_id, text, first,
+                                                         caller="panel", before=mid, hop=hop + 1)
+                        except LookupError:
+                            log.exception("could not route a member reply mention to %s", first["agent"])
+                            if new_job is not None:
+                                db.delete_team_jobs(group_id, mid)
+                        else:
+                            if new_job is not None:
+                                db.set_team_job_receipt(new_job, 0, next_receipt)
             return
 
         # 委派的子任务（ADR 0122）：把结论/错误回流到发起它的群。父轮自己的回复

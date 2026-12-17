@@ -268,6 +268,9 @@ def test_parse_mentions_start_whitespace_dedup_and_invalid(tmp_path):
     assert parse_mentions("先看 @main 再看 @b2", members) == ["", "b2"]
     assert parse_mentions("@a1 @b2", members) == ["a1", "b2"]
     assert parse_mentions("@b2\n@main", members) == ["b2", ""]
+    # ADR 0124：中文/标点后的 @ 也算；邮箱仍不算
+    assert parse_mentions("做完了，@b2 请复核", members) == ["b2"]
+    assert parse_mentions("请@b2 帮忙", members) == ["b2"]
     # 无效点名、邮箱、空白后紧跟的标点都不是名字；原文本由路由侧原样保存
     assert parse_mentions("@nobody @bad x@a1 @a1!", members) == []
     assert parse_mentions("hello", members) == []
@@ -1115,3 +1118,198 @@ def test_withdraw_removes_the_broadcast_from_member_histories(client, work):
     # 同一条广播里的其它行不跟着一起消失（ADR 0122：按行删段落）
     assert any("hi there" in m["content"] for m in after)
     assert "@a1 留下的一条" not in [m["content"] for m in after]  # 指令是本轮自己的 user 消息
+
+
+# -- ADR 0123：回数、成员详情返回与上下文、已取消标识 -------------------------
+
+def test_team_turns_count_user_messages_and_member_detail_points_to_team(client, work):
+    """群对话的 turns = 未撤回的用户消息数；成员会话的 /sessions/{id} 带所属群。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("回答一"), sse("回答二")]
+    first = client.post(f"/api/sessions/{gid}/messages", json={"text": "第一条"}).json()
+    wait_task(client, first["task_id"])
+    assert client.get("/api/sessions").json()["items"][0]["turns"] == 1
+    assert client.get(f"/api/sessions/{gid}/info").json()["turns"] == 1
+
+    second = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 第二条"}).json()
+    wait_task(client, second["task_id"])
+    listing = client.get("/api/sessions?source=team").json()["items"]
+    assert listing[0]["turns"] == 2  # 一次用户发言算一回，不按成员轮数叠
+    assert client.get(f"/api/sessions/{gid}/info").json()["turns"] == 2
+
+    # 撤回的消息不算沟通回数
+    mid = next(r["id"] for r in timeline(client, gid) if r["kind"] == "user")
+    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()["ok"]
+    assert client.get("/api/sessions").json()["items"][0]["turns"] == 1
+
+    # 成员详情附带所属群，群容器自身与普通会话为 None
+    group = client.get(f"/api/sessions/{gid}").json()
+    assert group["team"] is None
+    a1 = client.get(f"/api/sessions/{members['a1']['session_id']}").json()
+    assert a1["team"] == {"id": gid, "title": group["title"]}
+    plain = client.post("/api/sessions", json={"cwd": str(work)}).json()
+    assert plain["team"] is None
+
+
+def test_each_new_team_context_has_independent_member_sub_sessions(client, work):
+    """每个新的群上下文各建自己的成员子会话：不共会话、team 指回各自的群。"""
+    gid1, members1 = team(client, work)
+    gid2, members2 = team(client, work)
+    assert gid1 != gid2
+    for agent in ("", "a1"):
+        assert members1[agent]["session_id"] != members2[agent]["session_id"]
+        s1 = client.get(f"/api/sessions/{members1[agent]['session_id']}").json()
+        s2 = client.get(f"/api/sessions/{members2[agent]['session_id']}").json()
+        assert s1["team"]["id"] == gid1 and s2["team"]["id"] == gid2
+
+
+def test_cancelled_member_turn_carries_status_for_the_badge(client, work):
+    """被取消的成员轮在群时间线行上带任务状态 cancelled（ADR 0123）。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("收尾")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 慢慢做"}).json()["task_id"]
+    wait_for(lambda: client.get(f"/api/tasks/{sent}").json()["status"] == "running")
+    wait_for(lambda: (work / "started").exists())
+    assert client.post(f"/api/sessions/{gid}/team-stop").json()["cancelled"] >= 1
+    wait_for(lambda: any(r["kind"] == "notice" and r["task_id"] == sent
+                         for r in timeline(client, gid)))
+    notice = next(r for r in timeline(client, gid) if r["task_id"] == sent and r["kind"] == "notice")
+    assert notice["speaker"] == "a1" and notice["text"]
+    assert notice["task"]["status"] == "cancelled"
+
+
+# -- ADR 0124：成员模式（禁子智能体）与成员回复 @ 路由 -------------------------
+
+def test_member_mode_has_no_subagent_tools_and_prompts_team_mentions(client, work):
+    """成员会话是 team_member 模式：即使 agent 开了 subagents 也拿不到子智能体工具；
+    提示词追加 <agent_team>；普通会话仍保留子智能体工具。"""
+    (work / ".agents" / "agents" / "a1.yaml").write_text(
+        "description: 测试 agent\nsubagents: true\n", encoding="utf-8")
+    gid, members = team(client, work)
+    plain = client.post("/api/sessions", json={"cwd": str(work), "agent": "a1"}).json()
+    plain_info = client.get(f"/api/sessions/{plain['id']}/info").json()
+    assert "mcp__mrouteagent__submit_tasks" in plain_info["tools"]
+    assert client.get(f"/api/sessions/{plain['id']}").json()["mode"] == "chat"
+    assert client.get(f"/api/sessions/{gid}").json()["mode"] == "team"
+    for key in ("", "a1"):
+        mid = members[key]["session_id"]
+        view = client.get(f"/api/sessions/{mid}").json()
+        assert view["mode"] == "team_member"
+        info = client.get(f"/api/sessions/{mid}/info").json()
+        assert not any(t.startswith("mcp__mrouteagent__") for t in info["tools"]), info["tools"]
+        assert "<agent_team>" in info["system_prompt"]
+        assert "@b2" in info["system_prompt"] and "@main" in info["system_prompt"]
+        assert "<parallel_tasks>" not in info["system_prompt"]
+
+    # 实际一轮发给模型的工具与提示词同样收口
+    client.fake.scripts["m"] = [sse("好的")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 你好"}).json()
+    assert wait_task(client, sent["task_id"])["status"] == "succeeded"
+    req = client.fake.requests[-1]
+    names = [t["function"]["name"] for t in req.get("tools", [])]
+    assert "mcp__mrouteagent__submit_tasks" not in names
+    assert "<agent_team>" in req["messages"][0]["content"]
+    assert "<parallel_tasks>" not in req["messages"][0]["content"]
+
+
+def test_agent_reply_mention_routes_to_another_member(client, work):
+    """成员最终回复里的 @ 成员触发 @ 路由：不新增 user 行，回复原文是下一位指令。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("做完了，@b2 请复核"), sse("复核通过")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 做一件事"}).json()
+    first = wait_task(client, sent["task_id"])
+    assert first["session_id"] == members["a1"]["session_id"]
+    wait_for(lambda: len(timeline(client, gid)) >= 3)
+    items = timeline(client, gid)
+    assert [(i["kind"], i["speaker"]) for i in items] == [
+        ("user", ""), ("reply", "a1"), ("reply", "b2")]
+    second_id = items[2]["task_id"]
+    second = wait_task(client, second_id)
+    assert second["session_id"] == members["b2"]["session_id"] and second["result"] == "复核通过"
+    task2 = client.state.db.get_task(second_id)
+    assert task2["instruction"] == "做完了，@b2 请复核"  # 回复原文作为指令，@ 保留
+    meta = json.loads(task2["meta"] or "{}")
+    assert meta["team_hop"] == 1 and meta["team_message_id"] == items[1]["id"]
+    # b2 拿到的是本轮指令，不是先广播一份、再指令一份
+    reqs = model_requests(client.fake, "做完了，@b2 请复核")
+    assert len(reqs) == 1
+    texts = [m["content"] for m in reqs[-1]["messages"] if m.get("role") == "user"]
+    assert texts[-1] == "做完了，@b2 请复核"
+    assert sum("做完了，@b2 请复核" in t for t in texts) == 1
+    saved = json.loads(client.state.db.get_session(members["b2"]["session_id"])["messages"])
+    broadcasts = [m["content"] for m in saved if m.get("_team_broadcast")]
+    assert not any("做完了，@b2 请复核" in c for c in broadcasts)
+    assert client.state.db.team_jobs_for_group(gid) == []
+
+
+def test_agent_reply_multiple_mentions_relay_in_order(client, work):
+    """回复里点名多个成员：按出现顺序接力，同一回复的各跳共用同一 team_hop。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("@b2 复核 @main 汇总"), sse("复核完成"), sse("已汇总")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 发起"}).json()
+    first = wait_task(client, sent["task_id"])
+    assert first["session_id"] == members["a1"]["session_id"]
+    wait_for(lambda: len(timeline(client, gid)) >= 4)
+    items = timeline(client, gid)
+    assert [(i["kind"], i["speaker"]) for i in items] == [
+        ("user", ""), ("reply", "a1"), ("reply", "b2"), ("reply", "")]
+    second = wait_task(client, items[2]["task_id"])
+    third = wait_task(client, items[3]["task_id"])
+    assert second["session_id"] == members["b2"]["session_id"] and second["result"] == "复核完成"
+    assert third["session_id"] == members[""]["session_id"] and third["result"] == "已汇总"
+    for row in items[2:]:
+        task = client.state.db.get_task(row["task_id"])
+        assert task["instruction"] == "@b2 复核 @main 汇总"
+        meta = json.loads(task["meta"] or "{}")
+        assert meta["team_hop"] == 1 and meta["team_message_id"] == items[1]["id"]
+    assert client.state.db.team_jobs_for_group(gid) == []
+
+
+def test_agent_reply_self_or_invalid_mentions_do_not_route(client, work):
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("@a1 自己 @nobody 打错 @all")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 只回一句"}).json()
+    first = wait_task(client, sent["task_id"])
+    assert first["status"] == "succeeded"
+    wait_for(lambda: len(timeline(client, gid)) == 2)
+    assert not client.state.db.team_unfinished_tasks(gid)
+    assert client.state.db.team_jobs_for_group(gid) == []
+    assert len(client.state.db.all(
+        "SELECT id FROM tasks WHERE session_id IN (SELECT id FROM sessions WHERE team_id = ?)", (gid,))) == 1
+
+
+def test_agent_mentions_stop_after_max_hops_loop_guard(client, work):
+    """A/B 互 @：自动接力到第 3 跳为止，不无限循环。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [
+        sse("@b2 ping1"), sse("@a1 ping2"), sse("@b2 ping3"), sse("@a1 ping4")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 开始互聊"}).json()
+    assert wait_task(client, sent["task_id"])["status"] == "succeeded"
+    wait_for(lambda: len(timeline(client, gid)) == 5, timeout=15)
+    wait_for(lambda: not client.state.db.team_unfinished_tasks(gid), timeout=15)
+    time.sleep(0.2)
+    items = timeline(client, gid)
+    assert len(items) == 5
+    assert [(i["kind"], i["speaker"]) for i in items] == [
+        ("user", ""), ("reply", "a1"), ("reply", "b2"), ("reply", "a1"), ("reply", "b2")]
+    hops = [json.loads(client.state.db.get_task(i["task_id"])["meta"] or "{}").get("team_hop", 0)
+            for i in items[1:]]
+    assert hops == [0, 1, 2, 3]
+    assert client.state.db.team_jobs_for_group(gid) == []
+
+
+def test_direct_member_chat_reply_mention_routes_into_team(client, work):
+    """从 agent 详情直接对话（成员会话）的回复里 @ 另一成员，同样进入群 @ 路由。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("请 @b2 接手复核"), sse("复核完成")]
+    sent = client.post(f"/api/sessions/{members['a1']['session_id']}/messages",
+                       json={"text": "把复核交给 b2"}).json()
+    first = wait_task(client, sent["task_id"])
+    assert first["session_id"] == members["a1"]["session_id"]
+    wait_for(lambda: len(timeline(client, gid)) >= 2)
+    items = timeline(client, gid)
+    assert [(i["kind"], i["speaker"]) for i in items] == [("reply", "a1"), ("reply", "b2")]
+    second = wait_task(client, items[1]["task_id"])
+    assert second["session_id"] == members["b2"]["session_id"] and second["result"] == "复核完成"
+    meta = json.loads(client.state.db.get_task(second["id"])["meta"] or "{}")
+    assert meta["team_hop"] == 1 and meta["team_message_id"] == items[0]["id"]

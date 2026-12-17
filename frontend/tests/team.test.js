@@ -3,9 +3,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
-import { emptyTeamStreamState, isTeamChoice, isTeamSession, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
+import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
   teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunByMessage,
-  teamStreamApply, teamSummaryView, teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
+  teamStreamApply, teamSummaryView, teamTaskMessageId, teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'General agent', icon: '🤖' },
@@ -317,4 +317,67 @@ test('teamRows gives delegated task results their own icon and keeps their speak
   assert.equal(rows[0].name, '子任务 developer')
   assert.equal(rows[0].icon, '🧩')
   assert.equal(rows[0].session_id, '') // 子任务没有对应的成员会话入口
+})
+
+test('cancelled member notices are flagged for the badge', () => {
+  const rows = teamRows([
+    { id: 1, kind: 'notice', speaker: 'a1', text: 'The turn was cancelled.',
+      task: { status: 'cancelled' } },
+    { id: 2, kind: 'notice', speaker: 'a1', text: 'boom from old data' },
+    { id: 3, kind: 'reply', speaker: 'a1', text: 'ok', task: { status: 'cancelled' } },
+  ], [{ agent: 'a1', name: 'a1', icon: '🔧' }], { general: '通用 agent' })
+  assert.equal(rows[0].cancelled, true)
+  assert.equal(rows[1].cancelled, false)
+  assert.equal(rows[2].cancelled, false)
+  // 旧行任务已被清理时按兜底文案认取消
+  const old = teamRows([{ id: 4, kind: 'notice', speaker: '', text: 'The turn was cancelled.' }], [], {})[0]
+  assert.equal(old.cancelled, true)
+})
+
+test('memberTimeline merges team context with own turns without duplicates', () => {
+  const turns = [{
+    task: { id: 't1', instruction: '@a1 do', created_at: 105, meta: JSON.stringify({ team_message_id: 2 }) },
+  }]
+  const items = [
+    { id: 1, kind: 'user', text: 'first', created_at: 100 },
+    { id: 2, kind: 'user', text: '@a1 do', created_at: 104 },
+    { id: 3, kind: 'notice', speaker: '', task_id: 'other', text: 'The turn was cancelled.',
+      task: { status: 'cancelled' }, created_at: 106 },
+    { id: 4, kind: 'reply', speaker: 'b2', text: 'other reply', task_id: 't2', created_at: 107 },
+    { id: 5, kind: 'reply', speaker: 'a1', text: 'mine', task_id: 't1', created_at: 110 },
+  ]
+  const members = [{ agent: '', name: '', icon: '🤖' }, { agent: 'a1', name: 'a1', icon: '🔧' }]
+  const out = memberTimeline(turns, items, members, { general: '通用 agent' })
+  assert.deepEqual(out.map((x) => x.kind === 'turn' ? 'turn' : x.row.id), [1, 'turn', 3, 4])
+  assert.equal(out[1].kind, 'turn') // 自己的轮次落在 created_at（105），在群行 3（106）之前
+  assert.equal(out[2].row.cancelled, true)
+  // 触发自己轮次的用户行（2）与自己的回复行（5）不重复画
+  const ids = out.filter((x) => x.kind === 'context').map((x) => x.row.id)
+  assert.deepEqual(ids, [1, 3, 4])
+})
+
+test('teamTaskMessageId parses task meta defensively', () => {
+  assert.equal(teamTaskMessageId({ meta: '{"team_message_id": 7}' }), 7)
+  assert.equal(teamTaskMessageId({ meta: { team_message_id: '9' } }), 9)
+  assert.equal(teamTaskMessageId({ meta: 'bad' }), 0)
+  assert.equal(teamTaskMessageId({}), 0)
+  assert.equal(teamTaskMessageId(null), 0)
+})
+
+test('teamRows unifies notice rows: outcome badges, failed details and progress info', () => {
+  const rows = teamRows([
+    { id: 1, kind: 'notice', speaker: 'a1', text: 'No model is available: none configured, or all are disabled or cooling down.',
+      task: { status: 'failed' } },
+    { id: 2, kind: 'notice', speaker: '', text: '已启动子任务【检查代码】(rcpt_1)',
+      task: { status: 'cancelled' } },
+    { id: 3, kind: 'notice', speaker: '子任务 builder', text: 'boom', task: { status: 'failed' } },
+    { id: 4, kind: 'notice', speaker: 'a1', text: 'The turn was cancelled.', task: { status: 'cancelled' } },
+    { id: 5, kind: 'notice', speaker: 'a1', text: 'The turn ended without a reply.',
+      task: { status: 'succeeded' } },
+  ], [{ agent: 'a1', name: 'a1', icon: '🔧' }], { general: '通用 agent' })
+  assert.deepEqual(rows.map((r) => r.noticeStatus), ['failed', '', 'failed', 'cancelled', 'succeeded'])
+  assert.deepEqual(rows.map((r) => r.progress), [false, true, false, false, false])
+  assert.deepEqual(rows.map((r) => r.cancelled), [false, false, false, true, false])
+  // 进度提示即使子任务后来取消也不显示「已取消」徽标
+  assert.equal(rows[1].cancelled, false)
 })

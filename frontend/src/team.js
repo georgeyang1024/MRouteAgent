@@ -223,8 +223,18 @@ export function teamRows(items, members, labels) {
     const named = m.kind === 'reply' || m.kind === 'notice'
     const name = !named && !speaker ? ''
       : member ? (member.agent ? (member.name || member.agent) : general) : (speaker || general)
+    // 提示行统一（ADR 0123/0125）：区分系统进度提示与终态结果；终态带状态徽标。
+    const progress = m.kind === 'notice' && String(m.text || '').startsWith('已启动子任务【')
+    const taskStatus = m.task?.status || ''
+    const cancelled = m.kind === 'notice' && !progress && (
+      taskStatus === 'cancelled' || m.text === 'The turn was cancelled.')
+    let noticeStatus = ''
+    if (m.kind === 'notice' && !progress) {
+      noticeStatus = taskStatus ||
+        (cancelled ? 'cancelled' : (m.text === 'The turn failed.' ? 'failed' : ''))
+    }
     return {
-      id: m.id, kind: m.kind, withdrawn: !!m.withdrawn,
+      id: m.id, kind: m.kind, withdrawn: !!m.withdrawn, cancelled, progress, noticeStatus,
       // 撤回只留时间线行占位，不再显示原文
       text: m.withdrawn ? '' : (m.text || ''), task_id: m.task_id || '',
       // 用户消息没有发言人，也不给它挂成员会话入口
@@ -233,6 +243,40 @@ export function teamRows(items, members, labels) {
       icon: delegated ? '🧩' : (member?.icon || '🤖'), created_at: m.created_at || 0,
     }
   })
+}
+
+// 成员子会话的任务属于哪条群消息（ADR 0123）：派发时写在任务 meta 的
+// team_message_id；没有或坏数据返回 0。
+export function teamTaskMessageId(task) {
+  try {
+    const raw = task?.meta
+    const meta = typeof raw === 'string' ? (raw ? JSON.parse(raw) : {}) : (raw || {})
+    return Number(meta?.team_message_id) || 0
+  } catch { return 0 }
+}
+
+// 成员子会话详情的时间线（ADR 0123）：所属群的上下文行 + 本成员自己的轮次，
+// 按时间合并成一条。自己的任务对应的群用户行/回复行不重复画（由 ChatTurn 画），
+// 只保留触发它的那条用户消息以外的上下文。turns 与 teamRows 的形状由调用方传入。
+export function memberTimeline(turns, items, members, labels) {
+  const own = new Map()
+  for (const t of turns || []) if (t?.task?.id) own.set(String(t.task.id), t)
+  const trigger = new Map()
+  for (const t of own.values()) {
+    const mid = teamTaskMessageId(t.task)
+    if (mid) trigger.set(String(mid), t)
+  }
+  const out = []
+  for (const row of teamRows(items, members, labels)) {
+    if (row.task_id && own.has(String(row.task_id))) continue
+    if (row.kind === 'user' && trigger.has(String(row.id))) continue
+    out.push({ kind: 'context', key: 'ctx-' + row.id, at: Number(row.created_at) || 0, row })
+  }
+  for (const t of own.values()) {
+    out.push({ kind: 'turn', key: 'turn-' + t.task.id, at: Number(t.task.created_at) || 0, turn: t })
+  }
+  out.sort((a, b) => (a.at - b.at) || (a.kind === 'context' ? -1 : 1))
+  return out
 }
 
 // 输入框上方的排队列表（票 06，2026-12-16 改版）：只画还没开跑的排队消息，

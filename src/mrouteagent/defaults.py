@@ -4,6 +4,8 @@ Everything here can be overridden from the panel; "restore default" reads back
 from this module.
 """
 
+# agent 团队（ADR 0121/0124）：群里通用成员的 @ 名，也是成员模式判定/提示共用的保留名。
+MAIN_AGENT_NAME = "main"
 # The compaction threshold of every AgentTask (MCP, panel-created, started by a
 # batch): fixed, with no setting of its own (ADR 0059).
 TASK_COMPACTION_THRESHOLD = 0.85

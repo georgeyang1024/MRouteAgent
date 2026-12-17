@@ -29,9 +29,9 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
   chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
-import { emptyTeamStreamState, isTeamChoice, isTeamSession, mergeSessions, teamCreateBody, teamMemberEntries,
-  teamOptions, teamQueueView, teamRows, teamRunByMessage, teamStreamApply, teamSummaryView, teamTracePaths,
-  teamTraceView, TEAM_VALUE } from '../team'
+import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mergeSessions, mergeTeamMessages,
+  teamCreateBody, teamMemberEntries, teamOptions, teamQueueView, teamRows, teamRunByMessage, teamStreamApply,
+  teamSummaryView, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -455,6 +455,9 @@ const streamDown = ref(false)
 // GET /sessions/{id}/team-stream 的 SSE：followTrace 负责分页、按行 id 去重、
 // 断线退避重连（ADR 0019/0048），这里只把事件折进状态再画出来。
 const isTeam = computed(() => isTeamSession(session.value))
+// 成员子会话（ADR 0123）：属于某个群的成员会话。详情显示该群的上下文 + 自己的轮次，
+// 标题上方给返回群的链接；群容器自身不是成员详情。
+const isMember = computed(() => !!(session.value && session.value.team))
 const teamMembers = ref([]) // team-members 缓存：名字与图标；SSE 的 team_state 只给 agent
 const teamError = ref('')
 const teamLoading = ref(false) // 首次 caught_up 之前不画半截历史
@@ -473,6 +476,11 @@ const teamBusy = computed(() => (teamLive.value.members || []).some((m) => m?.ta
 const teamCompacting = computed(() => (teamLive.value.members || []).some((m) => m?.task?.mode === 'compact' && m.task.status === 'running'))
 const TEAM_BATCH = 500
 let teamStream = null // followTrace 订阅，和单聊的 trace 分开
+// 成员详情里的群上下文（ADR 0123）：订阅所属群的 team-stream 只收 team_message 行，
+// 与成员自己的 turns 合并画成一条时间线。
+const memberCtxRows = ref([])
+const memberCtxLoading = ref(false)
+let memberCtxStream = null
 
 // delta 跟单聊的 live 一样攒 100ms 再写状态：token 来得比渲染快。
 const pendingTeamLive = new Map() // session_id -> { content, reasoning, reset }
@@ -544,6 +552,38 @@ function stopTeamStream() {
   pendingTeamLive.clear()
   streamDown.value = false
   teamLoading.value = false
+}
+function loadMemberTeamMembers(teamId) {
+  api.get(`/sessions/${teamId}/team-members`).then((res) => {
+    if (session.value?.team?.id === teamId) teamMembers.value = res.items || []
+  }).catch(() => {})
+}
+function startMemberContext(teamId) {
+  if (!teamId) return
+  memberCtxLoading.value = true
+  loadMemberTeamMembers(teamId)
+  memberCtxStream = followTrace({
+    path: `/sessions/${teamId}/team-stream`,
+    limit: TEAM_BATCH,
+    onEvent: (ev) => {
+      if (session.value?.team?.id !== teamId) return
+      if (ev.type === 'team_message' && ev.data?.id != null) {
+        memberCtxRows.value = mergeTeamMessages(memberCtxRows.value, [ev.data])
+      }
+    },
+    onCaughtUp: ({ initial }) => {
+      if (session.value?.team?.id !== teamId) return
+      memberCtxLoading.value = false
+      if (initial) nextTick(() => stickToBottom(true))
+    },
+    onDown: (down) => { if (session.value?.team?.id === teamId) streamDown.value = down },
+  })
+}
+function stopMemberContext() {
+  memberCtxStream?.stop()
+  memberCtxStream = null
+  memberCtxRows.value = []
+  memberCtxLoading.value = false
 }
 // 成员列表（票 07）：team-members 的缓存也用来给群里的成员入口和气泡发言人链接。
 const teamMemberList = computed(() => teamMemberEntries(teamMembers.value, { general: t('chat.teamGeneral') }))
@@ -809,6 +849,16 @@ const agentInfo = computed(() => session.value?.agent_info || null)
 const sessionIsAgent = computed(() => !!(session.value && session.value.agent))
 const agentLabel = computed(() => (agentInfo.value && agentInfo.value.name
   ? chipText(agentInfo.value) : `🤖 ${t('chat.agentMain')}`))
+// 成员详情的标题：显示成员名（通用成员显示通用 agent），群名在标题上方的返回链接里。
+const headerTitle = computed(() => {
+  if (!session.value) return ''
+  if (isMember.value) {
+    return session.value.agent
+      ? (agentInfo.value?.name || session.value.agent)
+      : t('chat.teamGeneral')
+  }
+  return session.value.title || t('chat.untitled')
+})
 // A broken agent (file gone or invalid) shows in red; the next turn fails on it.
 const agentBroken = computed(() => !!agentInfo.value && agentInfo.value.status !== 'ok')
 const agentTitle = computed(() => chipTitle(agentInfo.value, t('chat.agentMain'),
@@ -2167,6 +2217,7 @@ function onEvent(ev) {
 async function open() {
   stopStream()
   stopTeamStream()
+  stopMemberContext()
   closeTeamTrace()
   teamLive.value = emptyTeamStreamState()
   teamMembers.value = []
@@ -2223,7 +2274,11 @@ async function open() {
       loadingHistory.value = false
       loadTeamMembers()
       startTeamStream(props.id)
-    } else startStream(props.id)
+    } else {
+      startStream(props.id)
+      // 成员子会话（ADR 0123）：拉所属群的上下文，与自己的轮次合并显示
+      if (session.value.team?.id) startMemberContext(session.value.team.id)
+    }
     loadActivity()
   } else loadingHistory.value = false // nothing to load: show the empty state
 }
@@ -2374,6 +2429,7 @@ onUnmounted(() => {
   setAttached([])
   stopStream()
   stopTeamStream()
+  stopMemberContext()
   closeTeamTrace()
   stopAll?.()
   clearInterval(tick)
@@ -2432,6 +2488,10 @@ const turns = computed(() => {
   }
   return out
 })
+// 成员详情的时间线（ADR 0123）：所属群上下文 + 自己轮次，按时间合并。
+const memberTimelineView = computed(() => memberTimeline(
+  turns.value, memberCtxRows.value, teamMembers.value, { general: t('chat.teamGeneral') }))
+const memberLoading = computed(() => loadingHistory.value || memberCtxLoading.value)
 // 群容器自己不跑轮：它的停止按钮跟着成员轮状态亮，composer 的排队字样照旧只看普通会话。
 const busy = computed(() => turns.value.some((turn) => turn.running))
 // Re-evaluate the pinned pill whenever the rendered turns change, and settle
@@ -2959,13 +3019,22 @@ async function confirmPurge() {
       </div>
       <template v-else>
         <header class="conv-head">
-          <div style="min-width: 0; flex: 1">
-            <div class="row" style="flex-wrap: nowrap">
-              <strong class="ellipsis">{{ session.title || t('chat.untitled') }}</strong>
-              <span v-if="session.agent" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle"><span class="nm">{{ agentLabel }}</span></span>
-              <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
+          <div class="conv-head-main">
+            <!-- 成员详情（ADR 0123）：标题左侧返回所属群，类似手机返回 -->
+            <a v-if="session.team" class="team-back" :href="'#/chat/' + session.team.id"
+               :title="t('chat.teamBack', { title: session.team.title || t('chat.teamName') })"
+               :aria-label="t('chat.teamBack', { title: session.team.title || t('chat.teamName') })">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+            </a>
+            <div class="conv-head-text">
+              <div class="row" style="flex-wrap: nowrap; align-items: center">
+                <strong class="ellipsis">{{ headerTitle }}</strong>
+                <!-- 成员详情标题已是成员名，胶囊只在该 agent 不可用时用来提示 -->
+                <span v-if="session.agent && (!isMember || agentBroken)" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle"><span class="nm">{{ agentLabel }}</span></span>
+                <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
+              </div>
+              <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
             </div>
-            <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
           </div>
           <a class="activity-link" :class="{ idle: !activityCount }" href="#" role="button" :title="t('chat.activityHint')" @click.prevent="openActivity">{{ t('chat.activity') }}<span v-if="activityCount" class="activity-count">{{ activityCount }}</span></a>
           <button v-if="isTeam && teamBusy" type="button" class="danger" :title="t('chat.teamStopHint')" @click="stop">{{ t('chat.stop') }}</button>
@@ -3006,7 +3075,7 @@ async function confirmPurge() {
                 {{ t('chat.teamSummaryNotice', { n: teamSummary.count }) }}
               </div>
               <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
-              <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="'team-' + row.kind">
+              <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="['team-' + row.kind, { 'team-cancelled': row.cancelled }]">
                 <template v-if="row.kind === 'user'">
                   <div v-if="row.withdrawn" class="bubble user team-withdrawn"><span class="muted">{{ t('chat.teamWithdrawn') }}</span></div>
                   <div v-else class="bubble user"><MarkdownView :text="row.text" /></div>
@@ -3017,7 +3086,12 @@ async function confirmPurge() {
                     <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ row.icon }} {{ row.name }}</span></a>
                     <span v-else class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span>
                   </div>
-                  <div v-if="row.kind === 'notice'" class="bubble team-error"><MarkdownView :text="row.text" /></div>
+                  <!-- 提示行（ADR 0125）：统一左对齐卡片；终态带状态徽标，进度提示为中性信息 -->
+                  <div v-if="row.kind === 'notice'" class="bubble team-notice-bubble"
+                       :class="{ cancelled: row.cancelled, failed: row.noticeStatus === 'failed', progress: row.progress }">
+                    <StatusBadge v-if="row.noticeStatus && row.noticeStatus !== 'succeeded'" :status="row.noticeStatus" />
+                    <div v-if="row.text && !row.cancelled" class="team-notice-text"><MarkdownView :text="row.text" /></div>
+                  </div>
                   <div v-else class="bubble assistant"><MarkdownView :text="row.text" /></div>
                   <div v-if="row.meta || row.task_id || row.session_id" class="team-meta note">
                     <template v-if="row.meta">
@@ -3042,6 +3116,42 @@ async function confirmPurge() {
                   <div v-else class="team-run-tail muted">{{ t('detail.thinkingNow') }}<span class="cursor">▍</span></div>
                 </div>
               </div>
+            </template>
+          </div>
+          <!-- 成员子会话详情（ADR 0123）：所属群的上下文行 + 本成员自己的轮次，按时间合并 -->
+          <div v-else-if="isMember" class="team-timeline member-timeline">
+            <div v-if="memberLoading" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
+            <template v-else>
+              <p v-if="!memberTimelineView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
+              <template v-for="item in memberTimelineView" :key="item.key">
+                <ChatTurn v-if="item.kind === 'turn'" :turn="item.turn" :live="live" @diff="openDiff" />
+                <div v-else class="team-row" :class="['team-' + item.row.kind, { 'team-cancelled': item.row.cancelled }]">
+                  <template v-if="item.row.kind === 'user'">
+                    <div v-if="item.row.withdrawn" class="bubble user team-withdrawn"><span class="muted">{{ t('chat.teamWithdrawn') }}</span></div>
+                    <div v-else class="bubble user"><MarkdownView :text="item.row.text" /></div>
+                  </template>
+                  <template v-else>
+                    <div class="team-speaker">
+                      <a v-if="item.row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + item.row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></a>
+                      <span v-else class="agent-chip" :title="item.row.name"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></span>
+                    </div>
+                    <div v-if="item.row.kind === 'notice'" class="bubble team-notice-bubble"
+                         :class="{ cancelled: item.row.cancelled, failed: item.row.noticeStatus === 'failed', progress: item.row.progress }">
+                      <StatusBadge v-if="item.row.noticeStatus && item.row.noticeStatus !== 'succeeded'" :status="item.row.noticeStatus" />
+                      <div v-if="item.row.text && !item.row.cancelled" class="team-notice-text"><MarkdownView :text="item.row.text" /></div>
+                    </div>
+                    <div v-else class="bubble assistant"><MarkdownView :text="item.row.text" /></div>
+                    <div v-if="item.row.meta || item.row.task_id || item.row.session_id" class="team-meta note">
+                      <template v-if="item.row.meta">
+                        <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(item.row.meta.seconds) }}</span>
+                        <span v-if="item.row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ item.row.meta.model }}</span></span>
+                        <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: item.row.meta.tools }) }}</span>
+                      </template>
+                      <span class="spacer"></span>
+                    </div>
+                  </template>
+                </div>
+              </template>
             </template>
           </div>
           <template v-else>

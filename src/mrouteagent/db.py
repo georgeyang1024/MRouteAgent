@@ -477,7 +477,7 @@ def run_schema(conn: sqlite3.Connection, script: str) -> None:
 # 一条群时间线行连同它那一轮的概要（票 03 起就在用，票 05 的单行读取复用同一份）。
 TEAM_MESSAGE_SELECT = (
     "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, tm.withdrawn, "
-    "t.started_at, t.finished_at, t.models, t.tool_calls "
+    "t.started_at, t.finished_at, t.status AS task_status, t.models, t.tool_calls "
     "FROM team_messages tm LEFT JOIN tasks t ON t.id = tm.task_id")
 
 
@@ -1054,7 +1054,10 @@ class Database:
     def _team_item(self, row: dict) -> dict:
         item = {k: row[k] for k in ("id", "kind", "speaker", "task_id", "text", "created_at")}
         item["withdrawn"] = int(row["withdrawn"] or 0)
+        # status 供群视图把已取消的成员轮画成「已取消」标识（ADR 0123）；
+        # 轮次行被清理时 task 仍为 None，前端按兜底文案识别旧取消行。
         item["task"] = ({"started_at": row["started_at"], "finished_at": row["finished_at"],
+                         "status": row["task_status"] or "",
                          "models": row["models"], "tool_calls": row["tool_calls"]}
                         if row["task_id"] else None)
         return item

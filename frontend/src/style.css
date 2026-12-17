@@ -786,6 +786,12 @@ main.wide { max-width: none; padding: 0; }
 .conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px 20px; }
 .placeholder { margin: auto; text-align: center; max-width: 420px; }
 .conv-head { display: flex; gap: 10px; align-items: center; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+/* 详情头主块 + 成员返回按钮（ADR 0123）：返回在标题左侧，标题与工作目录共用同一条左对齐线 */
+.conv-head-main { min-width: 0; flex: 1; display: flex; align-items: center; gap: 4px; }
+.conv-head-text { min-width: 0; flex: 1; }
+/* 手机式圆形返回箭头 */
+.team-back { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 0 0 0 -4px; border-radius: 50%; color: var(--muted); text-decoration: none; }
+.team-back:hover { background: var(--secondary); color: var(--text); }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* No top padding here: in Chromium a sticky child of a scroll container with
    padding-top can never rise above the content-box top, so the pinned card
@@ -1434,10 +1440,18 @@ button.thumb:hover { filter: brightness(0.94); }
 .team-summary { margin: 0 0 18px; padding: 8px 12px; border: 1px dashed var(--accent); border-radius: 8px; text-align: center; color: var(--muted); font-size: 0.9em; }
 .team-row.team-reply .bubble.assistant { max-width: 85%; }
 .team-speaker { margin-bottom: 4px; }
-.team-notice { text-align: center; margin: 8px 0; }
+.team-notice { text-align: left; margin: 8px 0; }
+/* 提示行统一卡片（ADR 0125）：左对齐署名 + 状态徽标；失败带错误色，进度为中性信息 */
+.team-row.team-cancelled { text-align: left; }
 .team-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 4px; align-items: baseline; }
 .team-row.team-notice { max-width: 85%; }
-.bubble.team-error { background: var(--err-bg); border: 1px solid color-mix(in srgb, var(--err) 35%, transparent); color: var(--err); }
+.bubble.team-notice-bubble { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px;
+  background: var(--secondary); border: 1px solid var(--border); color: var(--muted); padding: 8px 12px; }
+.bubble.team-notice-bubble.cancelled { display: inline-flex; align-items: center; color: var(--text); padding: 6px 10px; }
+.bubble.team-notice-bubble.failed { background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 35%, transparent); color: var(--err); }
+.bubble.team-notice-bubble.progress { color: var(--muted); }
+.team-notice-text { min-width: 0; flex: 1 1 auto; }
+.team-notice-text .md, .team-notice-text p { margin: 0; }
 
 /* 成员栏（票 07 改版）：常驻详情头下、时间线外，点胶囊直接进成员会话；
    在跑的成员转圈点、排队的成员灰点，不再有「打开对话」文字 */

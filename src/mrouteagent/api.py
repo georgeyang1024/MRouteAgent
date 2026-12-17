@@ -30,7 +30,7 @@ from . import terminal
 from .assistant import ASSISTANT_CALLER
 from .db import FINAL_STATUSES, LastAdminError
 from .tools import bgshell
-from .agent import compaction_threshold, model_label, session_options, system_instructions_file, turn_options
+from .agent import compaction_threshold, model_label, session_mode, session_options, system_instructions_file, turn_options
 from .auth import WRITE_METHODS, extract_token
 from .defaults import (ARCHIVE_RETENTION_MAX, ARCHIVE_RETENTION_MIN, RETENTION_MAX, RETENTION_MIN,
                        COMPACTION_THRESHOLD_MAX,
@@ -612,7 +612,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         rows = db.all(
             f"SELECT s.id, s.title, s.cwd, s.source, s.caller, s.marker, s.flag, s.agent, s.created_at, s.updated_at, "
             f"s.options, s.ext_source, "
-            f"(SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS turns, "
+            # 群对话的回数 = 群时间线里未撤回的用户消息数（ADR 0123）；
+            # 普通对话照旧数任务行，群的一次多成员接力仍算一回。
+            f"(CASE WHEN s.source = 'team' THEN "
+            f"(SELECT COUNT(*) FROM team_messages tm WHERE tm.group_id = s.id "
+            f"AND tm.kind = 'user' AND tm.withdrawn = 0) "
+            f"ELSE (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) END) AS turns, "
             f"COALESCE((SELECT status FROM tasks t WHERE t.session_id = s.id AND t.status IN ('queued', 'running') "
             f"ORDER BY t.rowid LIMIT 1), "  # the turn in progress, not a message waiting behind it
             f"(SELECT status FROM tasks t WHERE t.session_id = s.id ORDER BY created_at DESC LIMIT 1)) AS status, "
@@ -755,6 +760,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         del session["messages"]  # the model-side history; the panel shows the trace instead
         session["flag"] = session["flag"] if session["flag"] in MARKS else ""
         session["options"] = session_options(session)
+        # 派生模式（ADR 0124）：成员会话为 team_member，其它按 source。
+        session["mode"] = session_mode(session)
+        # 成员会话附带所属群（ADR 0123），供详情页标题旁的返回入口与上下文取数；
+        # 群容器和普通会话为 None。
+        session["team"] = None
+        if session.get("team_id"):
+            team = db.get_session(session["team_id"])
+            if team and not team["deleted_at"]:
+                session["team"] = {"id": team["id"], "title": team["title"]}
         tasks = db.all("SELECT * FROM tasks WHERE session_id = ? ORDER BY created_at", (session_id,))
         for t in tasks:
             t["models"] = json.loads(t["models"])
@@ -1247,10 +1261,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 if m not in models:
                     models.append(m)
         mode = tasks[-1]["mode"] if tasks else ("chat" if session["source"] == "chat" else "task")
+        turns = len(tasks)
+        if session["source"] == TEAM_SOURCE:
+            # 群时间线里未撤回的用户消息数，与 /sessions 的回数同口径（ADR 0123）。
+            turns = int(db.one("SELECT COUNT(*) AS n FROM team_messages WHERE group_id = ? "
+                               "AND kind = 'user' AND withdrawn = 0", (session_id,))["n"])
         return {
             "id": session["id"], "title": session["title"], "cwd": session["cwd"], "source": session["source"],
             "caller": session["caller"], "created_at": session["created_at"], "updated_at": session["updated_at"],
-            "mode": mode, "turns": len(tasks), "rounds": sum(t["rounds"] for t in tasks),
+            "mode": mode, "turns": turns, "rounds": sum(t["rounds"] for t in tasks),
             "tool_calls": sum(t["tool_calls"] for t in tasks),
             "tool_calls_by_name": dict(sorted(by_tool.items(), key=lambda kv: (-kv[1], kv[0]))),
             "prompt_tokens": sum(t["prompt_tokens"] for t in tasks),
