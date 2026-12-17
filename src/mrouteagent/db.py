@@ -188,6 +188,16 @@ CREATE TABLE IF NOT EXISTS events (
   type TEXT NOT NULL,
   data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  sender TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  created_at REAL NOT NULL,
+  read_at REAL
+);
+CREATE INDEX IF NOT EXISTS task_messages_task ON task_messages(task_id, status);
 CREATE TABLE IF NOT EXISTS tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -1331,6 +1341,49 @@ class Database:
         self.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*fields.values(), task_id))
         if "status" in fields:
             self._turn_moved(None, task_id)
+
+    # -- appended messages for an AgentTask (ADR 0123) -----------------------
+    # One row per message the caller sends to a task: sender, content, time
+    # and state (queued, read, discarded). Kept in the database so a restart
+    # does not lose unread messages.
+    def add_task_message(self, task_id: str, content: str, sender: str = "") -> dict:
+        cur = self.execute(
+            "INSERT INTO task_messages(task_id, sender, content, status, created_at) "
+            "VALUES(?, ?, ?, 'queued', ?)",
+            (task_id, sender, content, time.time()))
+        return self.one("SELECT * FROM task_messages WHERE id = ?", (cur.lastrowid,))
+
+    def queued_task_messages(self, task_id: str) -> list[dict]:
+        return self.all("SELECT * FROM task_messages WHERE task_id = ? AND status = 'queued' ORDER BY id",
+                        (task_id,))
+
+    def count_queued_messages(self, task_id: str) -> int:
+        return self.one(
+            "SELECT COUNT(*) AS n FROM task_messages WHERE task_id = ? AND status = 'queued'",
+            (task_id,))["n"]
+
+    def take_queued_messages(self, task_id: str) -> list[dict]:
+        """Mark every queued message of this task as read and return them in
+        send order, so each becomes its own user message in the context."""
+        with self._lock:
+            rows = self.queued_task_messages(task_id)
+            if rows:
+                ids = [r["id"] for r in rows]
+                marks = ",".join("?" * len(ids))
+                self.execute(
+                    f"UPDATE task_messages SET status = 'read', read_at = ? WHERE id IN ({marks})",
+                    (time.time(), *ids))
+            return rows
+
+    def discard_queued_messages(self, task_id: str) -> list[dict]:
+        """Mark every queued message of this task as discarded and return them."""
+        with self._lock:
+            rows = self.queued_task_messages(task_id)
+            if rows:
+                ids = [r["id"] for r in rows]
+                marks = ",".join("?" * len(ids))
+                self.execute(f"UPDATE task_messages SET status = 'discarded' WHERE id IN ({marks})", ids)
+            return rows
 
     def clear_flag(self, session_id: str) -> None:
         """A person sent the session a message: whatever mark it had is gone and

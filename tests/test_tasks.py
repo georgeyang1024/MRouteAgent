@@ -261,7 +261,7 @@ async def test_mcp_execute_wait_status_cancel(db, tmp_path):
     face = McpFace(db, tm)
     async with Client(face.server) as client:
         names = [t.name for t in (await client.list_tools()).tools]
-        assert names == ["submit_tasks", "wait", "status", "cancel", "generate_conclusion"]
+        assert names == ["submit_tasks", "wait", "status", "cancel", "generate_conclusion", "send_message"]
 
         r = await client.call_tool("submit_tasks", {"tasks": [{"prompt": "check things"}], "cwd": str(tmp_path)})
         assert not r.is_error

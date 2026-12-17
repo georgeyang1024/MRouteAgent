@@ -1,6 +1,6 @@
-"""The task tools: submit_tasks, wait, status, cancel, generate_conclusion.
+"""The task tools: submit_tasks, wait, status, cancel, generate_conclusion, send_message.
 
-One definition serves two callers. The MCP endpoint offers the five tools to
+One definition serves two callers. The MCP endpoint offers the six tools to
 outside agents, and a top-level turn of this service gets the very same tools
 for its own model, under the names an outside agent sees after connecting this
 service as an MCP server: `mcp__mrouteagent__submit_tasks`,
@@ -12,7 +12,8 @@ delegation, with it on delegation may continue, with no limit on levels.
 
 `submit_tasks` takes a whole batch: tasks without `dependsOn` start at once
 and run in parallel, the others start when the tasks they name have succeeded.
-It returns the task ids immediately; `wait`, `status`, `cancel` and `generate_conclusion` work on ids.
+It returns the task ids immediately; `wait`, `status`, `cancel`,
+`generate_conclusion` and `send_message` work on ids.
 """
 
 from __future__ import annotations
@@ -113,6 +114,11 @@ INPUT_SCHEMAS = {
     "status": {"type": "object", "properties": {"ids": _IDS}, "required": ["ids"]},
     "cancel": {"type": "object", "properties": {"ids": _IDS}, "required": ["ids"]},
     "generate_conclusion": {"type": "object", "properties": {"ids": _IDS}, "required": ["ids"]},
+    "send_message": {
+        "type": "object",
+        "properties": {"id": _param("id"), "message": _param("message")},
+        "required": ["id", "message"],
+    },
 }
 
 
@@ -125,6 +131,11 @@ def input_schemas(db: Database) -> dict:
 
 class BadArguments(Exception):
     """Arguments the caller has to fix; the message goes back as the tool error."""
+
+
+class TaskMessageError(Exception):
+    """An appended message cannot be sent to this task (ADR 0123); the message
+    goes back as the tool error."""
 
 
 def _list(value: Any, name: str) -> list:
@@ -205,7 +216,11 @@ def render_task(task_id: str, task: dict | None) -> str:
             lines.append(f"queue_position: {task['queue_position']}")
         elif _waiting_for(task):
             lines.append(f"waiting_for: {_waiting_for(task)}")
+    if task.get("queued_messages"):
+        lines.append(f"queued_messages: {task['queued_messages']}")
     text = "\n".join(lines)
+    if task.get("dropped_messages"):
+        text += f"\n\ndropped unread messages: {task['dropped_messages']}"
     if task.get("result"):
         # A generated conclusion is stored in the result without changing the
         # task's status, so `wait` and `status` hand it back alongside the
@@ -255,6 +270,8 @@ class TaskTools:
         try:
             if name == "submit_tasks":
                 return await self._execute(args, caller, cwd, parent, settings), False
+            if name == "send_message":
+                return self._send_message(args, caller, parent), False
             if name not in INPUT_SCHEMAS:
                 return f"Unknown tool: {name}", True
             ids = [str(i).strip() for i in _list(args.get("ids"), "ids") if str(i).strip()]
@@ -290,8 +307,26 @@ class TaskTools:
                     raise BadArguments(str(e)) from None
                 tasks = await self.manager.wait_all(ids, timeout, parent["id"] if parent else None)
             return render_tasks(ids, tasks), all(t is None for t in tasks)
-        except BadArguments as e:
+        except (BadArguments, TaskMessageError) as e:
             return str(e), True
+
+    def _send_message(self, args: dict, caller: str, parent: dict | None) -> str:
+        receipt = args.get("id")
+        if not isinstance(receipt, str) or not receipt.strip():
+            raise BadArguments("`id` must be a non-empty AgentTask id.")
+        message = args.get("message")
+        if not isinstance(message, str) or not message.strip():
+            raise BadArguments("`message` must be non-empty text.")
+        receipt = receipt.strip()
+        _, outcome = self.manager.send_message(receipt, message.strip(), sender=caller, parent=parent)
+        if outcome == "queued":
+            return (f"Message queued for {receipt}: it will be delivered when the task starts. "
+                    "Call `wait` with this same id to collect its result.")
+        if outcome == "running":
+            return (f"Message queued for {receipt}: it will be delivered after the current step finishes. "
+                    "Call `wait` with this same id to collect its result.")
+        return (f"Task {receipt} was reopened with this message: it continues from its previous context. "
+                "Call `wait` with this same id to collect its new result.")
 
     async def _execute(self, args: dict, caller: str, default_cwd: str | None,
                        parent: dict | None, settings: dict | None) -> str:
@@ -344,7 +379,7 @@ def model_tool_name(name: str) -> str:
 
 
 def task_tools(db: Database, cwd: str | None = None) -> list[Tool]:
-    """The five tools for the model of a top-level turn, under their mcp__<server>__<tool> names."""
+    """The six tools for the model of a top-level turn, under their mcp__<server>__<tool> names."""
     descriptions = advertised_descriptions(db, cwd)
     schemas = input_schemas(db)
 

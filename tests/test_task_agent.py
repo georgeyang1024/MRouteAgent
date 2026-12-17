@@ -424,7 +424,8 @@ async def test_subagents_false_agent_cannot_delegate(state, tmp_path, layout, se
             # This task runs with leaf agent (subagents=false)
             # It should NOT have task tools available
             tool_names = [c["function"]["name"] for c in task.get("tools") or []]
-            task_tools = [mcp(n) for n in ("submit_tasks", "wait", "status", "cancel", "generate_conclusion")]
+            task_tools = [mcp(n) for n in ("submit_tasks", "wait", "status", "cancel", "generate_conclusion",
+                                            "send_message")]
             for t in task_tools:
                 assert t not in tool_names, f"Task tool {t} should not be available to leaf agent"
             return await super().run(task, emit)

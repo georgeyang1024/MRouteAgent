@@ -44,6 +44,24 @@ def _pick() -> Callable[[], float]:
 now: Callable[[], float] = _pick()
 
 
+class LimitClock:
+    """One turn's limit clock on the run clock (ADR 0103, 0123). `reset` starts
+    the limit over from now — when the task reads an appended caller message —
+    and wakes whoever watches the hard backstop through `event`."""
+
+    def __init__(self):
+        self.since = now()
+        self.event: Any = None
+
+    def ran(self) -> float:
+        return now() - self.since
+
+    def reset(self) -> None:
+        self.since = now()
+        if self.event is not None:
+            self.event.set()
+
+
 async def wait_for(aw: Awaitable[Any], timeout: float | None) -> Any:
     """`asyncio.wait_for` on the run clock: raises asyncio.TimeoutError once
     `timeout` seconds of running time have passed, cancelling what it waits

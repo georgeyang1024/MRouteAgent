@@ -334,7 +334,7 @@ GUIDANCE_LEAD = ("Standing guidance shared by every conversation and every futur
                  "worth keeping instead, save it through the memory entries (write_memory). When the user "
                  "names a tool explicitly, follow that.")
 
-# The five AgentTask tools. The same definitions serve the MCP endpoint and the
+# The six AgentTask tools. The same definitions serve the MCP endpoint and the
 # model of a top-level turn, which calls them mcp__mrouteagent__submit_tasks, mcp__mrouteagent__wait, …; the
 # panel can edit the descriptions.
 DEFAULT_TOOL_DESCRIPTIONS = {
@@ -386,6 +386,21 @@ DEFAULT_TOOL_DESCRIPTIONS = {
         "task that already has a generated conclusion is returned as-is; a failed generation is not stored "
         "and can be retried."
     ),
+    "send_message": (
+        "Send an additional message to one AgentTask by id without interrupting it: a running task reads "
+        "it after its current step, a queued task reads it when it starts, and a task that already ended "
+        "(succeeded, failed, over_limit or cancelled within the last 24 hours) is reopened with its full "
+        "context and reads the message. The message carries the fixed marker `[Message from the caller]`; "
+        "treat it as coming from the same caller that assigned the task, and when it conflicts with earlier "
+        "instructions the newest message takes precedence while the rest stay in effect. Steps and the time "
+        "limit start afresh when the task reads the message. Returns at once and says where the message is "
+        "going; call `wait` with the same id for the result. Only AgentTasks accept this tool: chat messages "
+        "and manual compactions refuse it (use the conversation's own queue, withdraw or interrupt). There "
+        "is no ownership check — anyone with the id can send. Reopening runs without waiting for a "
+        "concurrency slot; per-model limits still apply. Cancelling drops unread messages. In the sentinel "
+        "conversation this tool sends to a person, while `mcp__mrouteagent__send_message` sends to an "
+        "AgentTask."
+    ),
 }
 
 TOOL_PARAM_DESCRIPTIONS = {
@@ -416,7 +431,22 @@ TOOL_PARAM_DESCRIPTIONS = {
         "The name is resolved against the task's working directory: project agents first, then system agents. "
         "If the agent is not found or invalid, the entire batch is rejected with a list of available agents."
     ),
+    "id": "One AgentTask id (receipt) returned by `submit_tasks`.",
+    "message": (
+        "The additional message for the AgentTask, in natural language. It is delivered as a user message "
+        "from the same caller, marked `[Message from the caller]`."
+    ),
 }
+
+# The fixed marker every appended message carries in the task's context, and
+# the rule for handling it (ADR 0121, 0123). The rule is attached by code right
+# after the task mode paragraph, not stored in the editable mode text, so mode
+# text saved in the panel before this feature still carries it.
+CALLER_MESSAGE_MARKER = "[Message from the caller]"
+CALLER_MESSAGE_RULES = """\
+<caller_messages>
+The caller that assigned this AgentTask may send you additional messages while you work, or after you finish. Each arrives as a user message starting with `[Message from the caller]`; treat it as coming from the same caller that gave you this task. When a message conflicts with earlier instructions, the newest message takes precedence; all other instructions stay in effect. When you give your final result, make it complete on its own: include the conclusions for both the original assignment and the added messages.
+</caller_messages>"""
 
 # What `{scratch}` in the system prompt becomes for a turn whose tools can
 # create files (ADR 0045); `{path}` is the scratchpad directory every session

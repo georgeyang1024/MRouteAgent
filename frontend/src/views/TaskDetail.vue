@@ -174,6 +174,10 @@ async function cancel() {
       <MarkdownView :text="task.instruction" />
     </div>
 
+    <div v-if="task.queued_messages" class="card small muted">
+      {{ t('detail.queuedMessages', { n: task.queued_messages }) }}
+    </div>
+
     <!-- why it failed or went over its limit first, then the conclusion written from it -->
     <div v-if="task.error" class="card">
       <h3>{{ t('detail.error') }}</h3>
@@ -226,6 +230,12 @@ async function cancel() {
               <template v-else-if="ev.events[0].type === 'escalation'">{{ t('detail.escalation', { from: ev.events[0].data.from, to: ev.events[0].data.to, tokens: ev.events[0].data.context_tokens.toLocaleString(), fromWindow: ev.events[0].data.from_window.toLocaleString(), toWindow: ev.events[0].data.to_window.toLocaleString() }) }}</template>
             </div>
           </template>
+
+          <div v-else-if="ev.type === 'caller_message'" class="ev info caller-message">
+            <span class="when">{{ fmtTime(ev.ts) }}</span>
+            <strong>{{ t('detail.callerMessage', { sender: ev.data.sender || 'caller' }) }}</strong>
+            <div class="markdown" style="margin-top: 4px"><MarkdownView :text="ev.data.content" /></div>
+          </div>
 
           <div v-else-if="ev.type === 'status'" class="ev" :class="{ bad: ev.data.status === 'failed', warn: ['over_limit', 'timeout'].includes(ev.data.status) }">
             <span class="when">{{ fmtTime(ev.ts) }}</span>
