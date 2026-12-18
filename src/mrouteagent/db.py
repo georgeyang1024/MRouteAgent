@@ -646,6 +646,28 @@ class Database:
         if usage_cols and "response_id" not in usage_cols:
             self._conn.execute("ALTER TABLE model_usage ADD COLUMN response_id TEXT NOT NULL DEFAULT ''")
 
+        # 追加消息（ADR 0126）早期的表结构把字段叫 text / caller / state：
+        # 改名留底并把已有行迁到当前结构（sender / content / status / read_at），
+        # 否则 SCHEMA 里的 task_messages 索引会因缺少 status 列而失败。
+        msg_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(task_messages)")]
+        if msg_cols and "status" not in msg_cols:
+            self._conn.execute("ALTER TABLE task_messages RENAME TO task_messages_legacy")
+            self._conn.execute("""CREATE TABLE task_messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+              sender TEXT NOT NULL DEFAULT '',
+              content TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'queued',
+              created_at REAL NOT NULL,
+              read_at REAL
+            )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS task_messages_task ON task_messages(task_id, status)")
+            self._conn.execute(
+                "INSERT INTO task_messages(id, task_id, sender, content, status, created_at, read_at) "
+                "SELECT id, task_id, caller, text, "
+                "CASE WHEN state IN ('queued', 'read', 'discarded') THEN state ELSE 'read' END, "
+                "created_at, CASE WHEN state = 'queued' THEN NULL ELSE created_at END "
+                "FROM task_messages_legacy WHERE task_id IN (SELECT id FROM tasks)")
         # Team messages table (spec 0121): add if missing for existing databases.
         tm_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_messages)")]
         if "id" not in tm_cols:

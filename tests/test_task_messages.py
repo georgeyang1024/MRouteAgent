@@ -574,3 +574,43 @@ def test_send_message_is_advertised_and_editable_like_the_other_task_tools(db, t
     assert tool_descriptions(state2.db)["send_message"] == "Custom send."
     schema = input_schemas(state2.db)["send_message"]
     assert schema["required"] == ["id", "message"]
+
+
+def test_legacy_task_messages_table_is_migrated(tmp_path):
+    """Earlier builds of ADR 0126 stored task_messages as text/caller/state."""
+    import sqlite3
+    from mrouteagent.db import Database
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL,
+          source TEXT NOT NULL, caller TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+          updated_at REAL NOT NULL);
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, session_id TEXT, mode TEXT NOT NULL DEFAULT 'task',
+          instruction TEXT NOT NULL, cwd TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL);
+        CREATE TABLE task_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+          text TEXT NOT NULL, caller TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+          state TEXT NOT NULL DEFAULT 'queued');
+        INSERT INTO sessions(id, title, cwd, source, created_at, updated_at)
+          VALUES ('s_old', 'old', '/tmp', 'mcp', 1, 1);
+        INSERT INTO tasks(id, session_id, instruction, cwd, status, created_at)
+          VALUES ('rcpt_old', 's_old', 'go', '/tmp', 'succeeded', 1);
+        INSERT INTO task_messages(task_id, text, caller, created_at, state)
+          VALUES ('rcpt_old', 'already read', 'claude-code', 2, 'read');
+        INSERT INTO task_messages(task_id, text, caller, created_at, state)
+          VALUES ('rcpt_old', 'still queued', 'claude-code', 3, 'queued');
+    """)
+    con.commit()
+    con.close()
+
+    db = Database(path)
+    cols = [r["name"] for r in db.all("PRAGMA table_info(task_messages)")]
+    assert {"id", "task_id", "sender", "content", "status", "created_at", "read_at"} <= set(cols)
+    rows = db.all("SELECT * FROM task_messages ORDER BY id")
+    assert [(r["sender"], r["content"], r["status"]) for r in rows] == [
+        ("claude-code", "already read", "read"),
+        ("claude-code", "still queued", "queued")]
+    assert rows[0]["read_at"] == 2 and rows[1]["read_at"] is None
+    assert db.count_queued_messages("rcpt_old") == 1
+    db.close()
