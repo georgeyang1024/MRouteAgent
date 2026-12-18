@@ -652,7 +652,8 @@ def test_session_switches_for_mcp_and_skills(tmp_path, monkeypatch):
         # .mcp.json, so no tools from it)
         assert [t for t in info["tools"] if t.startswith("mcp__")] == [
             "mcp__mrouteagent__submit_tasks", "mcp__mrouteagent__wait", "mcp__mrouteagent__status",
-            "mcp__mrouteagent__cancel", "mcp__mrouteagent__generate_conclusion"]
+            "mcp__mrouteagent__cancel", "mcp__mrouteagent__generate_conclusion",
+            "mcp__mrouteagent__send_message"]
         assert "read" in info["tools"]
         assert "- release:" in info["system_prompt"] and "- lint:" not in info["system_prompt"]
         assert "<parallel_tasks>" in info["system_prompt"]

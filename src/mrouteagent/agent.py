@@ -25,7 +25,8 @@ from . import agents, assistant, attachments, generation, integrations, llm, mem
 from .assistant import ASSISTANT_CALLER, prompt_section as assistant_prompt_section
 from .schedules import schedule_tools
 from .db import Database, exchange_model, voids_delivery
-from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, COMPACTION_ACK, COMPACTION_FOCUS, COMPACTION_PROMPT,
+from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, CALLER_MESSAGE_MARKER, CALLER_MESSAGE_RULES,
+                       COMPACTION_ACK, COMPACTION_FOCUS, COMPACTION_PROMPT,
                        COMPACTION_REASON_FULL, COMPACTION_REASON_MANUAL, COMPACTION_RESUME,
                        COMPACTION_THRESHOLD_MAX, COMPACTION_THRESHOLD_MIN, DEFAULT_MODE_PROMPTS,
                        DEFAULT_PARALLEL_MEMORY, DEFAULT_SETTINGS, MAIN_AGENT_NAME,
@@ -380,6 +381,11 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
     same (ADR 0116); existing callers leave it out."""
     template = template if template is not None else (db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT)
     section = db.get_setting(f"mode_prompt_{mode}") or DEFAULT_MODE_PROMPTS.get(mode, "")
+    # The rules for appended caller messages are attached by code right after
+    # the task mode paragraph, so mode text saved in the panel earlier carries
+    # them too (ADR 0126).
+    if mode == "task":
+        section = section.rstrip() + "\n\n" + CALLER_MESSAGE_RULES
     if "{mode}" not in template:
         template = template.rstrip() + "\n\n{mode}\n"
     if "{parallel_tools}" not in template:  # a prompt saved before the variable existed
@@ -932,7 +938,9 @@ class Agent:
                 and time.localtime(snap["updated_at"])[:3] == time.localtime()[:3]
                 and (snap.get("agent_sig") or "") == agent_signature(assembled)):
             version = self.db.get_system_prompt(snap["prompt_id"])
-            if version:
+            # A snapshot stored before the appended-message rule existed is
+            # recomposed once, so the task prompt always carries it.
+            if version and not (mode == "task" and CALLER_MESSAGE_MARKER not in version["content"]):
                 return version["content"]
         entries = self.memory.guidance_entries() if "memory_search" in tool_names else None
         task_cwd = session.get("cwd") if session else None
@@ -1068,11 +1076,16 @@ class Agent:
         return {"system_prompt": prompt, "tools": json.dumps(schemas, ensure_ascii=False, indent=2),
                 "tool_groups": groups, "variables": variables, "tokens": llm.estimate_tokens(counted)}
 
-    async def run(self, task: dict, emit: Emit, time_limit: float = 0) -> str:
+    async def run(self, task: dict, emit: Emit, time_limit: float = 0, clock: Any = None,
+                  resume: bool = False) -> str:
         """Run one turn and return its answer. `time_limit` (seconds, 0 for
         none) is soft: once it has passed, the step in progress finishes and
         the turn wraps up the way a turn at its step limit does, raising
-        OverLimit (ADR 0103). A compaction has no steps and ignores it."""
+        OverLimit (ADR 0103). A compaction has no steps and ignores it.
+        `resume` continues an AgentTask reopened from a final state: its
+        history is already stored and the queued messages are the new input
+        (ADR 0126). `clock` is the run-clock time limit shared with the task
+        manager, so reading appended messages restarts it."""
         # The turn's clock starts here, the moment the task manager starts it
         # running (`started_at`): connecting its MCP servers and building its
         # prompt count too. It is the run clock - the hours the computer slept
@@ -1147,14 +1160,30 @@ class Agent:
         carried = [i for i in json.loads(task.get("attachments") or "[]") if isinstance(i, str)] if mode == "chat" else []
         if carried:
             user["_images"] = carried
-        messages: list[dict] = [system, *history, user]
+        # Task messages appended by the caller (ADR 0126): at the start a task
+        # reads whatever was queued while it waited, after its own instruction
+        # (or, when it was reopened, after its stored history).
+        appended: list[dict] = []
+        if mode == "task":
+            for m in self.db.take_queued_messages(task["id"]):
+                emit("caller_message", {"message_id": m["id"], "sender": m["sender"],
+                                        "content": m["content"]})
+                appended.append({"role": "user", "content": CALLER_MESSAGE_MARKER + "\n" + m["content"]})
+        if resume:
+            # The previous run already stored the original instruction and
+            # everything after it in the session history; only a task that
+            # ended before storing any history needs the instruction back.
+            base = history if history else [{"role": "user", "content": task["instruction"]}]
+            messages: list[dict] = [system, *base, *appended]
+        else:
+            messages = [system, *history, user, *appended]
         tools_tokens = llm.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
         box = [messages]  # the loop replaces the list on compaction; `finally` needs the latest
         over: dict = {}  # set by the loop once the turn is over its limit
         try:
             return await self._loop(task, emit, settings, box, system, schemas, handlers, tools_tokens, session,
                                     images, images.on and bool(carried), time_limit=time_limit, over=over,
-                                    since=since, assembled=assembled)
+                                    since=since, assembled=assembled, clock=clock, resume=resume)
         except TaskFailed as e:
             if over.get("reason"):  # the wrap-up call itself failed: still over the limit
                 # Text written next to refused tool calls is all the conclusion there is.
@@ -1270,14 +1299,16 @@ class Agent:
                     schemas: list[dict], handlers: dict, tools_tokens: int, session: dict | None,
                     images: Any = None, vision: bool = False, time_limit: float = 0,
                     over: dict | None = None, since: float | None = None,
-                    assembled: dict | None = None) -> str:
+                    assembled: dict | None = None, clock: Any = None, resume: bool = False) -> str:
         """`vision`: the message carries images, so every model of this turn
         is a vision model — the first one, failover, a busy model's stand-in,
         the compaction summarizer, retries (ADR 0053).
 
         `time_limit` is the turn's soft time limit; `over` receives the
         failure reason once the turn is over its steps or its time, so a
-        failed wrap-up still ends over the limit (ADR 0103)."""
+        failed wrap-up still ends over the limit (ADR 0103). `clock` is the
+        shared run-clock limit state: reading appended caller messages resets
+        it, together with the step budget (ADR 0126)."""
         messages: list[dict] = box[0]
         if over is None:
             over = {}
@@ -1291,6 +1322,9 @@ class Agent:
         # trace is watched in one place, so every such path is covered here.
         since = runclock.now() if since is None else since
         ran = lambda: runclock.now() - since  # seconds this turn has run
+        if clock is None and time_limit and time_limit > 0:
+            clock = runclock.LimitClock()
+        limit_ran = clock.ran if clock is not None else ran
         clean = [True]
         shown = emit
 
@@ -1316,15 +1350,24 @@ class Agent:
 
         # Retries spent since the last successful call, for when every model has failed.
         retry = {"used": 0}
+        # A reopened task keeps its stats and prefers the last model it used,
+        # so the prompt cache stays warm; when that model is unavailable the
+        # normal selection takes over (ADR 0126).
+        resume_last = ""
+        if resume:
+            labels = json.loads(task.get("models") or "[]")
+            resume_last = labels[-1] if isinstance(labels, list) and labels else ""
         model = None
         if pinned_id:
             model = self._pinned_model(pinned_id)
             if model is None:
-                raise TaskFailed("The model this session pinned no longer exists; pick another in the model picker.")
-            if vision and not model.get("vision"):
+                if not resume:
+                    raise TaskFailed("The model this session pinned no longer exists; pick another in the model picker.")
+                pinned_id = 0
+            elif vision and not model.get("vision"):
                 raise TaskFailed(f"This message carries images, but the pinned model {model_label(model)} does not "
                                  "take images. Pin a model ticked to take images, or send the message without them.")
-            if not self.scheduler.usable(model) or self.scheduler.full(model):
+            elif not self.scheduler.usable(model) or self.scheduler.full(model):
                 if self.scheduler.full(model):
                     reason, until = "busy", 0
                 elif model["cooldown_until"] > time.time():
@@ -1336,6 +1379,11 @@ class Agent:
                 model = None
             else:
                 emit("model_selected", {"model": model_label(model), "tier": model["tier"], "pinned": True})
+        if model is None and resume_last:
+            candidate = next((m for m in self.db.list_models() if model_label(m) == resume_last), None)
+            if candidate and self.scheduler.usable(candidate) and (not vision or candidate.get("vision")):
+                model = candidate
+                emit("model_selected", {"model": model_label(model), "tier": model["tier"]})
         if model is None:
             model = self.scheduler.pick(last_id, order=order, vision=vision)
             if model is None:
@@ -1347,9 +1395,21 @@ class Agent:
         images.model = model
         if chat_session:  # the model in use when the person spoke: the global "last used" (ADR 0027)
             self.db.set_setting("last_chat_model_id", model["id"])
-        stats = {"models": [model_label(model)], "rounds": 0, "tool_calls": 0,
-                 "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "gen_ms": 0,
-                 "context_tokens": 0, "context_window": model["context_window"]}
+        if resume:
+            stats = {"models": list(json.loads(task.get("models") or "[]")),
+                     "rounds": int(task.get("rounds") or 0), "tool_calls": int(task.get("tool_calls") or 0),
+                     "prompt_tokens": int(task.get("prompt_tokens") or 0),
+                     "completion_tokens": int(task.get("completion_tokens") or 0),
+                     "cached_tokens": int(task.get("cached_tokens") or 0),
+                     "gen_ms": float(task.get("gen_ms") or 0),
+                     "context_tokens": int(task.get("context_tokens") or 0),
+                     "context_window": model["context_window"]}
+            if model_label(model) not in stats["models"]:
+                stats["models"].append(model_label(model))
+        else:
+            stats = {"models": [model_label(model)], "rounds": 0, "tool_calls": 0,
+                     "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "gen_ms": 0,
+                     "context_tokens": 0, "context_window": model["context_window"]}
         self._save_stats(task["id"], stats)
 
         # Context accounting: `base_tokens` is what the provider reported for the
@@ -1368,6 +1428,7 @@ class Agent:
         # A session limit of 0 lifts the cap; otherwise None or 0 falls back to
         # the system default for the mode.
         limit_steps = int(session_limit) if isinstance(session_limit, int) and session_limit > 0 or session_limit == 0 else int(settings["max_steps_chat" if mode == "chat" else "max_steps_task"] or 0)
+        steps_mark = stats["rounds"]  # the step budget starts over when messages are read (ADR 0126)
         concluding = False
         wrap_up_asks = 0  # wrap-up calls answered with tool calls only (ADR 0103)
         wrap_up_prompt = ""  # the message that told the model to stop, once over the limit
@@ -1384,7 +1445,33 @@ class Agent:
                 stats["models"].append(model_label(new))
                 self._save_stats(task["id"], stats)
 
+        def drain_messages() -> bool:
+            """Take every queued caller message at this step boundary: each becomes
+            its own user message after the fixed marker, the step and time budgets
+            start afresh, and an over-limit wrap-up is cancelled (ADR 0126)."""
+            nonlocal steps_mark, concluding, wrap_up_asks, wrap_up_prompt, wrap_up_text
+            if mode != "task":
+                return False
+            rows = self.db.take_queued_messages(task["id"])
+            if not rows:
+                return False
+            for m in rows:
+                emit("caller_message", {"message_id": m["id"], "sender": m["sender"],
+                                        "content": m["content"]})
+                messages.append({"role": "user", "content": CALLER_MESSAGE_MARKER + "\n" + m["content"]})
+            steps_mark = stats["rounds"]
+            if clock is not None:
+                clock.reset()
+            if concluding:
+                concluding = False
+                wrap_up_asks = 0
+                wrap_up_prompt = ""
+                wrap_up_text = ""
+                over.clear()
+            return True
+
         while True:
+            drain_messages()  # a step boundary: read messages that arrived meanwhile
             used = base_tokens + llm.estimate_message_tokens(messages[base_index:], images, images.sees(model))
             limit = model["context_window"] * threshold
             if used >= limit and not just_compacted:
@@ -1417,8 +1504,8 @@ class Agent:
             # conclude. Nothing before it changes - system prompt, tools,
             # tool_choice, history - so the provider's prompt cache still holds.
             if not concluding:
-                kind = ("steps" if limit_steps and stats["rounds"] >= limit_steps
-                        else "time" if timed and ran() >= time_limit else "")
+                kind = ("steps" if limit_steps and stats["rounds"] - steps_mark >= limit_steps
+                        else "time" if timed and limit_ran() >= time_limit else "")
                 if kind:
                     concluding = True
                     limit_of = limit_steps if kind == "steps" else time_limit
@@ -1426,7 +1513,7 @@ class Agent:
                     over["kind"] = kind
                     if kind == "time":
                         # Timed from the start up to here, like the cut-off it replaces (ADR 0100).
-                        self.log_timeout_delivery(task["id"], ran())
+                        self.log_timeout_delivery(task["id"], limit_ran())
                     reason = OVER_LIMIT_REASONS[kind].format(limit=limit_of)
                     wrap_up_prompt = OVER_LIMIT_PROMPT.format(reason=reason)
                     messages.append({"role": "user", "content": wrap_up_prompt})
@@ -1441,6 +1528,12 @@ class Agent:
             if slot_model is not model:
                 switch(slot_model)
                 continue  # re-check the context against the new model's window
+            if mode == "task" and self.db.count_queued_messages(task["id"]):
+                # A message arrived while waiting for a model slot: it is read
+                # before this next step's call, and the loop checks again.
+                self.scheduler.release(slot_model)
+                drain_messages()
+                continue
             call_model = model
             try:
                 resp = await llm.chat(
@@ -1549,6 +1642,8 @@ class Agent:
                                              "output": OVER_LIMIT_NOT_RUN, "is_error": True, "duration_ms": 0})
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": OVER_LIMIT_NOT_RUN})
                     continue
+                if drain_messages():
+                    continue  # a message arrived during the wrap-up: carry on with it
                 if over.get("kind") == "steps" and clean[0]:
                     self._log_delivery(task, session, stats, ran() * 1000)
                 if no_conclusion:
@@ -1558,6 +1653,8 @@ class Agent:
                 raise OverLimit(msg.get("content") or "", over["reason"])
 
             if not calls:
+                if drain_messages():
+                    continue  # the model finished, but a new message is waiting
                 if clean[0]:
                     self._log_delivery(task, session, stats, ran() * 1000)
                 return msg.get("content") or ""

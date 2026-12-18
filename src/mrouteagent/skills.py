@@ -92,7 +92,7 @@ def options(raw: dict | None) -> dict:
         # bash_background / powershell_background trio. Session-only.
         "bash_bg": raw.get("bash_bg") is not False,
         # The task-tools switch: whether this conversation's model gets the
-        # five task tools and the parallel-tasks prompt section. Session-only,
+        # six task tools and the parallel-tasks prompt section. Session-only,
         # like schedules and bash_bg.
         "tasks": raw.get("tasks") is not False,
         # The common modify-and-execute switch: whether the model gets the

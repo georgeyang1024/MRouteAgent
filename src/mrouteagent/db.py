@@ -228,6 +228,16 @@ CREATE TABLE IF NOT EXISTS events (
   type TEXT NOT NULL,
   data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  sender TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  created_at REAL NOT NULL,
+  read_at REAL
+);
+CREATE INDEX IF NOT EXISTS task_messages_task ON task_messages(task_id, status);
 CREATE TABLE IF NOT EXISTS tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -636,6 +646,28 @@ class Database:
         if usage_cols and "response_id" not in usage_cols:
             self._conn.execute("ALTER TABLE model_usage ADD COLUMN response_id TEXT NOT NULL DEFAULT ''")
 
+        # 追加消息（ADR 0126）早期的表结构把字段叫 text / caller / state：
+        # 改名留底并把已有行迁到当前结构（sender / content / status / read_at），
+        # 否则 SCHEMA 里的 task_messages 索引会因缺少 status 列而失败。
+        msg_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(task_messages)")]
+        if msg_cols and "status" not in msg_cols:
+            self._conn.execute("ALTER TABLE task_messages RENAME TO task_messages_legacy")
+            self._conn.execute("""CREATE TABLE task_messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+              sender TEXT NOT NULL DEFAULT '',
+              content TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'queued',
+              created_at REAL NOT NULL,
+              read_at REAL
+            )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS task_messages_task ON task_messages(task_id, status)")
+            self._conn.execute(
+                "INSERT INTO task_messages(id, task_id, sender, content, status, created_at, read_at) "
+                "SELECT id, task_id, caller, text, "
+                "CASE WHEN state IN ('queued', 'read', 'discarded') THEN state ELSE 'read' END, "
+                "created_at, CASE WHEN state = 'queued' THEN NULL ELSE created_at END "
+                "FROM task_messages_legacy WHERE task_id IN (SELECT id FROM tasks)")
         # Team messages table (spec 0121): add if missing for existing databases.
         tm_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_messages)")]
         if "id" not in tm_cols:
@@ -1779,6 +1811,49 @@ class Database:
         self.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*fields.values(), task_id))
         if "status" in fields:
             self._turn_moved(None, task_id)
+
+    # -- appended messages for an AgentTask (ADR 0126) -----------------------
+    # One row per message the caller sends to a task: sender, content, time
+    # and state (queued, read, discarded). Kept in the database so a restart
+    # does not lose unread messages.
+    def add_task_message(self, task_id: str, content: str, sender: str = "") -> dict:
+        cur = self.execute(
+            "INSERT INTO task_messages(task_id, sender, content, status, created_at) "
+            "VALUES(?, ?, ?, 'queued', ?)",
+            (task_id, sender, content, time.time()))
+        return self.one("SELECT * FROM task_messages WHERE id = ?", (cur.lastrowid,))
+
+    def queued_task_messages(self, task_id: str) -> list[dict]:
+        return self.all("SELECT * FROM task_messages WHERE task_id = ? AND status = 'queued' ORDER BY id",
+                        (task_id,))
+
+    def count_queued_messages(self, task_id: str) -> int:
+        return self.one(
+            "SELECT COUNT(*) AS n FROM task_messages WHERE task_id = ? AND status = 'queued'",
+            (task_id,))["n"]
+
+    def take_queued_messages(self, task_id: str) -> list[dict]:
+        """Mark every queued message of this task as read and return them in
+        send order, so each becomes its own user message in the context."""
+        with self._lock:
+            rows = self.queued_task_messages(task_id)
+            if rows:
+                ids = [r["id"] for r in rows]
+                marks = ",".join("?" * len(ids))
+                self.execute(
+                    f"UPDATE task_messages SET status = 'read', read_at = ? WHERE id IN ({marks})",
+                    (time.time(), *ids))
+            return rows
+
+    def discard_queued_messages(self, task_id: str) -> list[dict]:
+        """Mark every queued message of this task as discarded and return them."""
+        with self._lock:
+            rows = self.queued_task_messages(task_id)
+            if rows:
+                ids = [r["id"] for r in rows]
+                marks = ",".join("?" * len(ids))
+                self.execute(f"UPDATE task_messages SET status = 'discarded' WHERE id IN ({marks})", ids)
+            return rows
 
     def clear_flag(self, session_id: str) -> None:
         """A person sent the session a message: whatever mark it had is gone and

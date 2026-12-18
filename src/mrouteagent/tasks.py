@@ -26,7 +26,7 @@ from .db import FINAL_STATUSES, Database, exchange_model
 from .integrations import event_keep_days
 from .scheduler import USAGE_REFRESH_S
 from .schedules import SCHEDULE_CALLER
-from .tasktools import TaskTools
+from .tasktools import TaskMessageError, TaskTools
 
 log = logging.getLogger(__name__)
 
@@ -293,6 +293,9 @@ CONCLUDABLE_STATUSES = ("cancelled", "failed", "over_limit")
 # 0103). It is stopped hard only when it is still going this long after the
 # limit plus the longest a command may run.
 WRAP_UP_GRACE_S = 120.0
+# How long after its last end a final AgentTask can still be reopened by an
+# appended message (ADR 0126).
+REOPEN_MAX_AGE_S = 24 * 3600
 
 # Modes whose tasks are turns of a conversation: one at a time per session, in
 # the order sent. "compact" is a turn that replaces the history by a summary.
@@ -349,7 +352,7 @@ class TaskManager:
         # The task tools reach the queue through the agent's tool context;
         # attaching here avoids a circular import (tasks builds on agent).
         agent.manager = self
-        self.tools = TaskTools(db, self)  # five task tools: for MCP callers and for turns
+        self.tools = TaskTools(db, self)  # six task tools: for MCP callers and for turns
         self.queue: deque[str] = deque()
         self.running: dict[str, asyncio.Task] = {}
         self._done: dict[str, asyncio.Event] = {}
@@ -360,6 +363,12 @@ class TaskManager:
         self._parent_of: dict[str, str] = {}  # child receipt -> parent receipt
         self._dependents: dict[str, set[str]] = {}  # receipt -> held tasks that wait for it
         self._cancelling: set[str] = set()  # running tasks already asked to stop
+        # Tasks reopened from a final state (ADR 0126): they start directly
+        # without waiting for a concurrency slot, and the turn that reopened
+        # one takes it down when that turn ends while it is still unfinished.
+        self._reopen_pending: dict[str, dict] = {}  # receipt -> info while the old runner exits
+        self._unmetered: set[str] = set()  # running receipts that do not count against max_concurrency
+        self._reopened_children: dict[str, set[str]] = {}  # parent turn -> receipts it reopened
         self._generating: dict[str, asyncio.Event] = {}  # one conclusion generation per receipt
         self._conclusion_errors: dict[str, str] = {}  # transient failure shown to callers, never stored
         self._team_summary_tasks: dict[str, asyncio.Task] = {}  # one in-flight team summary per group
@@ -378,7 +387,9 @@ class TaskManager:
         # had not started and simply run now.
         self._loop = asyncio.get_running_loop()
         for row in self.db.all("SELECT id FROM tasks WHERE status = 'running'"):
-            self._finish(row["id"], "failed", error=RESTART_REASON)
+            # Unread appended messages stay queued: a later send reopens the
+            # task and reads them along with the new message (ADR 0126).
+            self._finish(row["id"], "failed", error=RESTART_REASON, reopen_unread=False)
         for row in self.db.all("SELECT id FROM tasks WHERE status = 'queued' ORDER BY created_at"):
             self._settle(row["id"])  # queues it, unless it still waits for other tasks
         self._purger = asyncio.create_task(self._purge_loop(), name="purge")
@@ -1096,11 +1107,13 @@ class TaskManager:
 
     def get(self, receipt: str) -> dict | None:
         task = self.db.get_task(receipt)
-        if task and task["status"] == "queued":
-            try:
-                task["queue_position"] = list(self.queue).index(receipt) + 1
-            except ValueError:
-                task["queue_position"] = None
+        if task:
+            if task["status"] == "queued":
+                try:
+                    task["queue_position"] = list(self.queue).index(receipt) + 1
+                except ValueError:
+                    task["queue_position"] = None
+            task["queued_messages"] = self.db.count_queued_messages(receipt)
         return task
 
     async def wait_all(self, receipts: list[str], timeout: float, waiter: str | None = None) -> list[dict | None]:
@@ -1125,33 +1138,134 @@ class TaskManager:
                 self._pump()
 
     async def wait(self, receipt: str, timeout: float) -> dict | None:
-        task = self.get(receipt)
+        """Wait until the task is final, or for `timeout` seconds. A task that
+        is reopened while being waited on (ADR 0126) is still waited for, not
+        returned in its renewed running state."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            task = self.get(receipt)
+            if task is None or task["status"] in FINAL_STATUSES:
+                return task
+            event = self._done.setdefault(receipt, asyncio.Event())
+            try:
+                await asyncio.wait_for(event.wait(), max(0.0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                return self.get(receipt)
+
+    def send_message(self, receipt: str, message: str, sender: str = "",
+                     parent: dict | None = None) -> tuple[dict, str]:
+        """Send an additional caller message to an AgentTask (ADR 0126).
+
+        A queued task reads it when it starts; a running task after its current
+        step; a task that already ended is reopened with its full context. The
+        message is stored first, so it survives a restart. Returns the task row
+        and the outcome (`queued`, `running`, or `reopened`). Raises
+        `TaskMessageError` when the task cannot take one."""
+        task = self.db.get_task(receipt)
+        if task is None:
+            raise TaskMessageError(f"Task {receipt} not found (unknown id, or the task has expired).")
+        if (task.get("mode") or "task") != "task":
+            raise TaskMessageError(
+                f"{receipt} is a conversation message, not an AgentTask: only AgentTasks accept additional "
+                "messages. Use the conversation's own queue, withdraw or interrupt to talk to a conversation.")
+        status = task["status"]
+        if status == "cancelling" or receipt in self._cancelling:
+            raise TaskMessageError(
+                f"Task {receipt} is being cancelled; wait until it shows cancelled, then send the message again.")
+        sender_name = (sender or "").strip() or "caller"
+        parent_id = parent["id"] if parent else None
+        if status in ("queued", "running"):
+            self.db.add_task_message(receipt, message, sender_name)
+            return task, status
+        finished = float(task.get("finished_at") or 0)
+        if not finished or time.time() - finished > REOPEN_MAX_AGE_S:
+            raise TaskMessageError(
+                f"Task {receipt} ended more than 24 hours ago; submit it again as a new task.")
+        self.db.add_task_message(receipt, message, sender_name)
+        self._reopen(task, parent_id)
+        return self.db.get_task(receipt), "reopened"
+
+    def _set_owner(self, receipt: str, parent_id: str | None) -> None:
+        """The turn that reopened a task owns it; an MCP caller (no parent)
+        detaches it from any earlier owner (ADR 0126)."""
+        old = self._parent_of.pop(receipt, None)
+        if old is not None:
+            children = self._children.get(old)
+            if children is not None:
+                children.discard(receipt)
+            reopened = self._reopened_children.get(old)
+            if reopened is not None:
+                reopened.discard(receipt)
+        if parent_id:
+            self._parent_of[receipt] = parent_id
+            self._children.setdefault(parent_id, set()).add(receipt)
+            self._reopened_children.setdefault(parent_id, set()).add(receipt)
+
+    def _reopen(self, task: dict, parent_id: str | None = None) -> None:
+        """Bring a final AgentTask back to running under its old receipt and
+        start a new run from its stored context (ADR 0126)."""
+        receipt = task["id"]
+        pending_old = receipt in self.running
+        self.db.update_task(receipt, status="running", result=None, error=None, finished_at=None,
+                            started_at=task.get("started_at") or time.time())
+        self._cancelling.discard(receipt)
+        self._set_owner(receipt, parent_id)
+        self._done.pop(receipt, None)  # a new wait creates a fresh event
+        self._session_of[receipt] = task["session_id"]
+        self.emit(receipt, "status", {"status": "running", "reopened": True})
+        if pending_old:
+            # The old runner is still winding down: the new one starts right
+            # after it exits, while a wait called now already sees it running.
+            self._reopen_pending[receipt] = {"parent": parent_id}
+            return
+        self._start_direct(receipt)
+
+    def _start_direct(self, receipt: str) -> None:
+        """Start a reopened task's run directly, bypassing the queue and the
+        concurrency count (per-model limits still apply, ADR 0126)."""
+        if self._stopping:
+            return
+        task = self.db.get_task(receipt)
         if task is None or task["status"] in FINAL_STATUSES:
-            return task
-        event = self._done.setdefault(receipt, asyncio.Event())
-        try:
-            await asyncio.wait_for(event.wait(), max(0.0, timeout))
-        except asyncio.TimeoutError:
-            pass
-        return self.get(receipt)
+            return
+        self._session_of[receipt] = task["session_id"]
+        runner = asyncio.create_task(self._run_one(receipt, reopened=True), name=f"task:{receipt}")
+        runner.add_done_callback(lambda _fut, r=receipt: self._on_runner_done(r))
+        self.running[receipt] = runner
+        self._unmetered.add(receipt)
 
     def cancel(self, receipt: str) -> dict | None:
         task = self.db.get_task(receipt)
         if task is None or task["status"] in FINAL_STATUSES:
             return task
+        if receipt in self._reopen_pending:
+            # A reopened task is waiting for its old runner to exit: cancel it
+            # without starting the new runner.
+            self._reopen_pending.pop(receipt, None)
+            dropped = len(self.db.discard_queued_messages(receipt))
+            self._finish(receipt, "cancelled", reopen_unread=False)
+            self._forget_child(receipt)
+            out = self.db.get_task(receipt) or task
+            out["dropped_messages"] = dropped
+            return out
         if receipt in self.running:
             self._cancelling.add(receipt)
+            dropped = len(self.db.discard_queued_messages(receipt))
             self.running[receipt].cancel()  # _run_one records the final status
             task["status"] = "cancelling"
+            task["dropped_messages"] = dropped
             return task
         try:
             self.queue.remove(receipt)
         except ValueError:
             pass  # held for its dependencies or behind an earlier turn, so never queued
-        self._finish(receipt, "cancelled")
+        dropped = len(self.db.discard_queued_messages(receipt))
+        self._finish(receipt, "cancelled", reopen_unread=False)
         self._forget_child(receipt)
         self._pump()  # a turn that waited behind this one may have been queued
-        return self.db.get_task(receipt)
+        out = self.db.get_task(receipt) or task
+        out["dropped_messages"] = dropped
+        return out
 
     @staticmethod
     def _clip(text: Any, limit: int) -> str:
@@ -1298,8 +1412,10 @@ class TaskManager:
             return
         limit = max(1, int(self.db.get_setting("max_concurrency")))
         # A turn blocked in `wait` holds a runner but is idle: not counting it
-        # keeps a slot free for the tasks it waits for.
-        active = len(self.running) - len(self._waiting.keys() & self.running.keys())
+        # keeps a slot free for the tasks it waits for. A reopened task runs
+        # directly and does not count against the limit either (ADR 0126).
+        idle = (self._waiting.keys() | self._unmetered) & self.running.keys()
+        active = len(self.running) - len(idle)
         while self.queue and active < limit:
             receipt = self.queue.popleft()
             # Marked running here, not inside the coroutine, so a task is never
@@ -1319,6 +1435,14 @@ class TaskManager:
         stopped = receipt in self._cancelling
         self.running.pop(receipt, None)
         self._cancelling.discard(receipt)
+        self._unmetered.discard(receipt)
+        if receipt in self._reopen_pending:
+            # A reopened task's old runner has exited: its new runner starts
+            # now from the stored context; its owner and session stay as they are.
+            self._reopen_pending.pop(receipt, None)
+            self._start_direct(receipt)
+            self._pump()
+            return
         self._session_of.pop(receipt, None)
         self._waiting.pop(receipt, None)  # a parent that died while waiting frees its slot again
         # A runner cancelled before its first step never reaches its own
@@ -1327,28 +1451,89 @@ class TaskManager:
         status = task["status"] if task else None
         if task and status not in FINAL_STATUSES:
             if self._stopping:
-                self._finish(receipt, "failed", error=RESTART_REASON)
+                self._finish(receipt, "failed", error=RESTART_REASON, reopen_unread=False)
             else:
-                self._finish(receipt, "cancelled")
+                self._finish(receipt, "cancelled", reopen_unread=False)
             status = self.db.get_task(receipt)["status"]
         # A finished child must not hand its slot to a queued task when its
         # parent is about to resume and reclaim its own; the parent's wait_all
         # pumps in that case. If the parent keeps waiting for other tasks, or
         # is not waiting, or is already gone (cancelled, crashed), backfill here.
         parent = self._parent_of.pop(receipt, None)
+        skip_pump = False
         if parent is not None:
             self._drop_child(parent, receipt)
+            reopened = self._reopened_children.get(parent)
+            if reopened is not None:
+                reopened.discard(receipt)
+                if not reopened:
+                    self._reopened_children.pop(parent, None)
             waits = self._waiting.get(parent)
             if waits and all(self._all_final(w) for w in waits):
-                return
+                skip_pump = True
         if stopped or status == "cancelled":
             self._cancel_children(receipt)
-        self._pump()
+        if task is not None and (task.get("mode") or "task") in TURN_MODES:
+            # A conversation turn manages what it reopened: unfinished ones go
+            # down with the turn when it ends, however it ends (ADR 0126).
+            self._cancel_reopened_children(receipt)
+        if not skip_pump:
+            self._pump()
 
-    async def _run_one(self, receipt: str) -> None:
+    def _cancel_reopened_children(self, parent: str) -> None:
+        """Cancel the tasks this turn reopened that are still unfinished when
+        the turn ends (ADR 0126)."""
+        children = self._reopened_children.pop(parent, None)
+        if not children:
+            return
+        for child in list(children):
+            if self._parent_of.get(child) != parent:
+                continue
+            self._parent_of.pop(child, None)
+            self._drop_child(parent, child)
+            current = self.db.get_task(child)
+            if current is not None and current["status"] not in FINAL_STATUSES:
+                self.cancel(child)
+
+    async def _wait_with_limit(self, coro, clock: runclock.LimitClock, timeout: float):
+        """Run `coro` under the hard backstop on the run clock, watching the
+        clock for resets when appended messages restart the limit (ADR 0126)."""
+        runner = asyncio.ensure_future(coro)
+        reset = clock.event
+        while True:
+            if runner.done():
+                return runner.result()
+            left = timeout - clock.ran()
+            if left <= 0:
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+                raise asyncio.TimeoutError
+            reset.clear()
+            waiter = asyncio.ensure_future(reset.wait())
+            try:
+                done, _ = await asyncio.wait({runner, waiter}, timeout=left,
+                                             return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                waiter.cancel()
+                runner.cancel()
+                await asyncio.gather(waiter, runner, return_exceptions=True)
+                raise
+            if not waiter.done():
+                waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            if runner in done:
+                return runner.result()
+            # Either the clock was reset (loop again with its new start) or
+            # the loop's timer fired; the next pass checks runclock.ran().
+
+    async def _run_one(self, receipt: str, reopened: bool = False) -> None:
         task = self.db.get_task(receipt)
         if task is None:
             return
+        if reopened:
+            # Its background shells died with the previous end; a reopened
+            # task starts with none (ADR 0126).
+            await bgshell.kill_session(task["session_id"])
         limit = self._time_limit(task)
         # The time limit is soft (ADR 0103): once it has passed, the agent lets
         # the step in progress finish and wraps up. The hard stop is a backstop
@@ -1357,17 +1542,22 @@ class TaskManager:
         # Both limits count the time the turn ran, not the hours the computer
         # slept in between (runclock).
         grace = 0.0 if task["mode"] == "compact" else self._wrap_up_grace()
+        clock = runclock.LimitClock() if limit > 0 else None
+        if clock is not None:
+            clock.event = asyncio.Event()
         since = runclock.now()
         try:
-            result = await runclock.wait_for(
-                self.agent.run(task, lambda type_, data: self.emit(receipt, type_, data), time_limit=limit),
-                limit + grace if limit > 0 else None,
-            )
+            coro = self.agent.run(task, lambda type_, data: self.emit(receipt, type_, data),
+                                  time_limit=limit, clock=clock, resume=reopened)
+            if clock is not None:
+                result = await self._wait_with_limit(coro, clock, limit + grace)
+            else:
+                result = await coro
         except asyncio.TimeoutError:
             if not self.db.one("SELECT 1 AS x FROM events WHERE task_id = ? AND type = 'over_limit' LIMIT 1",
                                (receipt,)):
                 # not logged yet: it never reached its wrap-up
-                self.agent.log_timeout_delivery(receipt, runclock.now() - since)
+                self.agent.log_timeout_delivery(receipt, clock.ran() if clock else runclock.now() - since)
             reason = over_limit_reason("time", limit)
             if grace:
                 reason += f" It did not wrap up within {grace:g} more seconds, so it was stopped."
@@ -1376,7 +1566,7 @@ class TaskManager:
             self._finish(receipt, "over_limit", result=e.conclusion or None, error=e.reason)
         except TaskFailed as e:
             # the last model timing out counts as a timed-out wait
-            self.agent.log_timeout_delivery(receipt, runclock.now() - since)
+            self.agent.log_timeout_delivery(receipt, clock.ran() if clock else runclock.now() - since)
             self._finish(receipt, "failed", error=str(e))
         except asyncio.CancelledError:
             pass  # _on_runner_done records cancelled, or interrupted on shutdown
@@ -1419,10 +1609,14 @@ class TaskManager:
                 return limit
         return float(self.db.get_setting("task_timeout_s") or 0)
 
-    def _finish(self, receipt: str, status: str, result: str | None = None, error: str | None = None) -> None:
+    def _finish(self, receipt: str, status: str, result: str | None = None, error: str | None = None,
+                *, reopen_unread: bool = True) -> None:
         task = self.db.get_task(receipt)
         if task is None:
             return
+        if status == "cancelled":
+            # Cancelling still ends at once: unread messages are dropped (ADR 0126).
+            self.db.discard_queued_messages(receipt)
         # 结束时一并打上沟通标记（ADR 0063）：这时本轮用过的模型已全部记进 `models`。
         self.db.update_task(receipt, status=status, result=result, error=error, finished_at=time.time(),
                             **({"exchange": 1} if is_exchange(task, status) else {}))
@@ -1444,6 +1638,12 @@ class TaskManager:
         for dependent in self._dependents.pop(receipt, ()):
             self._settle(dependent)  # starts it, or skips it when this task did not succeed
         self._settle_next_turn(task["session_id"])  # a message that waited behind this turn
+        # A message that was sent while the task was still running but missed
+        # its last check reopens it right away, still owned by its turn (ADR 0126).
+        if reopen_unread and status != "cancelled" and self.db.count_queued_messages(receipt):
+            current = self.db.get_task(receipt)
+            if current is not None:
+                self._reopen(current, self._parent_of.get(receipt))
 
     def _all_final(self, receipts: set[str]) -> bool:
         for receipt in receipts:

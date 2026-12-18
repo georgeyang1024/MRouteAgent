@@ -337,16 +337,16 @@ async def test_only_top_level_turns_get_the_task_tools(db, tmp_path):
     fake = FakeLLM({"m": [sse("ok")]})
     tm = manager(db, fake)
     await tm.start()
-    five = [mcp(n) for n in ("submit_tasks", "wait", "status", "cancel", "generate_conclusion")]
+    six = [mcp(n) for n in ("submit_tasks", "wait", "status", "cancel", "generate_conclusion", "send_message")]
     await tm.wait(tm.send(tm.create_session(str(tmp_path)), "chat message"), 5)
     await tm.wait(tm.submit("panel task", str(tmp_path), "panel", source="panel"), 5)
     (mcp_task,) = await execute(tm, tmp_path, [{"prompt": "from an mcp caller"}])
     await tm.wait(mcp_task, 5)
     chat, panel, delegated = fake.requests
-    assert tool_names(chat)[-5:] == five
+    assert tool_names(chat)[-6:] == six
     # delegation stops at one level and starts in a conversation only: no
     # AgentTask, the panel's included, may start AgentTasks (ADR 0035)
-    assert not set(five) & set(tool_names(delegated)) and not set(five) & set(tool_names(panel))
+    assert not set(six) & set(tool_names(delegated)) and not set(six) & set(tool_names(panel))
     assert "<parallel_tasks>" not in panel["messages"][0]["content"]
     assert "<parallel_tasks>" in chat["messages"][0]["content"]
     assert "<parallel_tasks>" not in delegated["messages"][0]["content"]
@@ -354,9 +354,10 @@ async def test_only_top_level_turns_get_the_task_tools(db, tmp_path):
     async with Client(McpFace(db, tm).server) as client:
         listed = {mcp(t.name): (t.description, t.input_schema) for t in (await client.list_tools()).tools}
     assert list(listed) == ["mcp__mrouteagent__submit_tasks", "mcp__mrouteagent__wait", "mcp__mrouteagent__status",
-                            "mcp__mrouteagent__cancel", "mcp__mrouteagent__generate_conclusion"]
+                            "mcp__mrouteagent__cancel", "mcp__mrouteagent__generate_conclusion",
+                            "mcp__mrouteagent__send_message"]
     offered = {c["function"]["name"]: (c["function"]["description"], c["function"]["parameters"])
-               for c in chat["tools"] if c["function"]["name"] in five}
+               for c in chat["tools"] if c["function"]["name"] in six}
     assert offered == listed
     await tm.stop()
 
@@ -448,7 +449,8 @@ def test_panel_is_told_both_names_of_the_task_tools(tmp_path):
         assert meta["task_tools"] == [
             {"name": "submit_tasks", "model_name": "mcp__mrouteagent__submit_tasks"}, {"name": "wait", "model_name": "mcp__mrouteagent__wait"},
             {"name": "status", "model_name": "mcp__mrouteagent__status"}, {"name": "cancel", "model_name": "mcp__mrouteagent__cancel"},
-            {"name": "generate_conclusion", "model_name": "mcp__mrouteagent__generate_conclusion"}]
+            {"name": "generate_conclusion", "model_name": "mcp__mrouteagent__generate_conclusion"},
+            {"name": "send_message", "model_name": "mcp__mrouteagent__send_message"}]
         # they are MCP tools, so neither the built-in tool list nor the downstream servers have them
         names = [t["name"] for t in meta["builtin_tools"]]
         assert "read" in names and not any("submit_task" in n for n in names)
@@ -480,7 +482,8 @@ async def test_task_tools_follow_the_sub_agents_switch_alone(db, tmp_path):
     for request in (on, mcp_off):
         assert mcp("submit_tasks") in tool_names(request) and "<parallel_tasks>" in request["messages"][0]["content"]
     for request in (off, panel):  # sub-agents off, and any AgentTask: no tools, no prompt section
-        assert not {mcp(n) for n in ("submit_tasks", "wait", "status", "cancel", "generate_conclusion")} & set(tool_names(request))
+        assert not {mcp(n) for n in ("submit_tasks", "wait", "status", "cancel", "generate_conclusion",
+                                     "send_message")} & set(tool_names(request))
         assert "<parallel_tasks>" not in request["messages"][0]["content"]
     # the MCP endpoint for other agents is a separate switch and keeps working
     async with Client(McpFace(db, tm).server) as client:
