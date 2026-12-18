@@ -1,4 +1,4 @@
-# MRouteAgent 0.4.1
+# MRouteAgent 0.6.0
 
 English | [简体中文](README.zh-CN.md)
 
