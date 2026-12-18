@@ -4,6 +4,7 @@ the panel itself at /."""
 from __future__ import annotations
 
 import mimetypes
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -12,9 +13,10 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import asr, prices
+from . import asr, llm, prices
 from .agent import Agent
 from .api import build_api
+from .tasks import team_timeline_listener
 from .auth import extract_token
 from .assistant import AssistantManager
 from .db import Database, default_data_dir
@@ -54,11 +56,22 @@ class State:
         self.scheduler = Scheduler(self.db)
         self.downstream = DownstreamManager(self.db)
         self.project_mcp = ProjectMcpManager()
-        self.http = httpx.AsyncClient()
-        self.agent = Agent(self.db, self.scheduler, self.downstream, self.http, self.project_mcp)
+        # One shared client for every model call (agent.py hands it to llm.chat).
+        # Keepalive connections are not pooled: the panel host's proxy switches
+        # its exit node from time to time, which kills the tunnels behind pooled
+        # connections, and a call that picks one of the corpses fails until the
+        # five-second keepalive expiry drops them. Every call opens its tunnel
+        # through the exit that is current now instead.
+        self.http = llm.make_http_client()
+        self._http_reset_at = 0.0
+        self.agent = Agent(self.db, self.scheduler, self.downstream, self.http, self.project_mcp,
+                           http_owner=self)
         # 语音输入的本机识别器（ADR 0060）：模型下载由 `mrouteagent serve` 在启动时触发，测试里不下载。
         self.asr = asr.Engine(str(self.db.path))
         self.tasks = TaskManager(self.db, self.agent)
+        # 群时间线回流（ADR 0121，票 03）：成员会话的轮次到终态时，把最终回复
+        # 或错误写回它所属的群；普通对话会话的轮次不写（team_id 为空）。
+        self.tasks.listeners.append(team_timeline_listener(self.db, self.tasks))
         # A run_then shell's result goes through the ordinary send path, like a
         # scheduled task's prompt does (ADR 0117).
         bgshell.deliver = self.tasks.send
@@ -80,6 +93,27 @@ class State:
         await self.assistant.start()
         await self.magpie.start()
         await self.probe_runtime()
+
+    def reset_http(self) -> None:
+        """Replace the shared HTTP client with a fresh one (agent.py asks for
+        this when a call ended in httpx.PoolTimeout).
+
+        The shared client's pool can wedge for good: pool entries that are
+        neither idle nor closed never leave it, so every acquire waits out the
+        pool timeout and every model call fails with httpx.PoolTimeout while
+        the process holds no connection at all (seen after the proxy's exit
+        switches killed tunnels in bulk). Dropping the client and building a
+        new one clears it: calls still in flight keep their own references and
+        finish or fail on the old pool, the next call starts on the fresh one.
+        Rate limited to one rebuild a minute, so a storm of failures cannot
+        turn into a storm of rebuilds."""
+        now = time.monotonic()
+        if now - self._http_reset_at < 60:
+            return
+        self._http_reset_at = now
+        self.http = llm.make_http_client()
+        self.agent.http = self.http
+        self.magpie.http = self.http
 
     async def probe_runtime(self) -> None:
         """Run the configured programs' version flag once, so the system prompt's

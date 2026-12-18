@@ -28,7 +28,7 @@ from .db import Database, exchange_model, voids_delivery
 from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, COMPACTION_ACK, COMPACTION_FOCUS, COMPACTION_PROMPT,
                        COMPACTION_REASON_FULL, COMPACTION_REASON_MANUAL, COMPACTION_RESUME,
                        COMPACTION_THRESHOLD_MAX, COMPACTION_THRESHOLD_MIN, DEFAULT_MODE_PROMPTS,
-                       DEFAULT_PARALLEL_MEMORY, DEFAULT_SETTINGS,
+                       DEFAULT_PARALLEL_MEMORY, DEFAULT_SETTINGS, MAIN_AGENT_NAME,
                        DEFAULT_SYSTEM_PROMPT, GUIDANCE_LEAD, OVER_LIMIT_NOT_RUN, OVER_LIMIT_PROMPT,
                        OVER_LIMIT_REASONS, TASK_COMPACTION_THRESHOLD)
 from .downstream import DownstreamManager
@@ -179,6 +179,52 @@ def project_instructions(cwd: str) -> str:
     )
 
 
+TEAM_MEMBER_MODE = "team_member"
+
+
+def is_team_member_session(session: dict | None) -> bool:
+    """成员模式（ADR 0124）：某个 agent 团队群上下文里的成员子会话
+    （source='chat' 且 team_id 非空）。群容器 source='team' 与普通会话不算。"""
+    return bool(session and session.get("source") == "chat" and session.get("team_id"))
+
+
+def session_mode(session: dict | None) -> str:
+    """会话的派生模式（ADR 0124）：成员会话为 team_member，其余按 source。"""
+    if is_team_member_session(session):
+        return TEAM_MEMBER_MODE
+    if session and session.get("source") == "chat":
+        return "chat"
+    return str((session or {}).get("source") or "")
+
+
+def team_member_prompt_section(db: Database, session: dict) -> str:
+    """成员模式的团队协作提示（ADR 0124）：不能使用子智能体，改为在回复里
+    @成员名 走群聊 @ 路由。成员名单从所属群实时读取，不写入提示词快照。"""
+    if not is_team_member_session(session):
+        return ""
+    team_id = session.get("team_id") or ""
+    team = db.get_session(team_id)
+    if not team or team.get("deleted_at"):
+        return ""
+    members = db.team_members(team_id, deleted=False)
+    if not members:
+        return ""
+    names = ["@" + MAIN_AGENT_NAME if not m["agent"] else "@" + m["agent"] for m in members]
+    me = "@" + (session.get("agent") or MAIN_AGENT_NAME)
+    return (
+        "<agent_team>\n"
+        f"You are {me}, a member of the agent team \"{team.get('title') or 'agent team'}\" in a group chat. "
+        "Sub-agents / AgentTasks are not available in a team member conversation: do not try to start them; "
+        "handle the work yourself or hand it to another member with a mention.\n"
+        "To ask another member to act, mention them in your final reply as @name (at the start or after a space), "
+        "for example: @reviewer please check ... . Valid member mentions in one reply are relayed in order; "
+        f"@{MAIN_AGENT_NAME} addresses the General agent. Mentioning yourself, non-members or @all is ignored. "
+        "Your reply text stays in the group timeline.\n"
+        f"Team members: {', '.join(names)}\n"
+        "</agent_team>"
+    )
+
+
 def session_options(session: dict | None) -> dict:
     """The session's own switches: MCP tools, skills, the system's skills, and
     each skill (skills.py)."""
@@ -222,12 +268,19 @@ def turn_options(db: Database, session: dict | None, settings: dict, assembled: 
     when their task setting is on (all off by default). Whatever switches an
     older task session stored are not read. With a selected agent, `assembled`
     (from agents.resolve) is this turn's switches instead (ADR 0116)."""
+    team_member = is_team_member_session(session)
     if assembled is not None:
         opts = skills.options(dict(assembled["switches"]))
         opts["skills_full"] = bool(assembled["switches"].get("skills_full"))
+        if team_member:
+            opts["tasks"] = False  # 成员模式不能用子智能体（ADR 0124）
+            opts["subagents"] = False
         return opts
     if session and session["source"] == "chat":
-        return session_options(session)
+        opts = session_options(session)
+        if team_member:
+            opts = {**opts, "tasks": False, "subagents": False}
+        return opts
     system_skills = bool(settings.get("task_system_skills", False))
     return skills.options({
         "project_mcp": False,
@@ -258,7 +311,10 @@ def images_switch(session: dict | None, settings: dict, assembled: dict | None =
 
 
 def extra_section(db: Database, session: dict | None, task: dict | None = None) -> str:
-    """Append the assistant mode paragraph selected for this turn."""
+    """Append the assistant mode paragraph selected for this turn, or the
+    team-member collaboration section (ADR 0124)."""
+    if is_team_member_session(session):
+        return team_member_prompt_section(db, session)
     if session is not None and (session["caller"] or "") == ASSISTANT_CALLER:
         meta = task or {}
         if isinstance(meta.get("meta"), str):
@@ -595,12 +651,16 @@ def render_transcript(messages: list[dict], cap: int | None) -> str:
 
 class Agent:
     def __init__(self, db: Database, scheduler: Scheduler, downstream: DownstreamManager | None = None,
-                 http_client: httpx.AsyncClient | None = None, project_mcp=None):
+                 http_client: httpx.AsyncClient | None = None, project_mcp=None, http_owner=None):
         self.db = db
         self.scheduler = scheduler
         self.downstream = downstream
         self.project_mcp = project_mcp
         self.http = http_client
+        # The owner of the shared HTTP client (app.State): when a call ends in
+        # httpx.PoolTimeout the pool is wedged for good, and only the owner can
+        # replace the client (see _note_pool_wedge).
+        self.http_owner = http_owner
         # The TaskManager attaches itself here after construction (avoids a
         # circular import); the task tools reach the queue through it.
         self.manager: Any = None
@@ -609,6 +669,16 @@ class Agent:
         self.assistant: Any = None
         self.store = attachments.Store(db)  # the image files and rows (ADR 0053)
         self.memory = memory.Memory(db.path)  # memory entries (ADR 0054)
+
+    def _note_pool_wedge(self, e: llm.LLMError) -> None:
+        """A call ended in httpx.PoolTimeout: the shared client's pool never
+        granted a connection and does not clear by itself, so every following
+        call would fail the same way (this is how a turn can spin on timeouts
+        while the panel's model test, on a fresh client, keeps succeeding).
+        The owner replaces the client, and the next attempt starts on a fresh
+        pool."""
+        if e.pool and self.http_owner is not None:
+            self.http_owner.reset_http()
 
     @staticmethod
     def _selected_agent(session: dict | None, task: dict | None) -> tuple[str, str]:
@@ -785,11 +855,16 @@ class Agent:
         # own agent with `subagents: true` to get the tools (ADR 0116).
         mode = (ctx.task or {}).get("mode") or ("chat" if session and session["source"] == "chat" else "task")
         top_level_turn = mode in ("chat", "compact")
-        has_task_tools = opts.get("tasks", False) and (assembled is not None or top_level_turn)
+        # 成员模式（ADR 0124）：不能用子智能体，哪怕会话/agent 配置开了 tasks。
+        team_member = is_team_member_session(session) and top_level_turn
+        has_task_tools = (opts.get("tasks", False) and (assembled is not None or top_level_turn)
+                          and not team_member)
         top_level = bool(self.manager is not None and has_task_tools)
         # A downstream server configured under this service's own name would
         # produce the task tools' names; those stay with the task tools.
-        reserved = {model_tool_name(name) for name in INPUT_SCHEMAS} if top_level else set()
+        # 成员模式同样屏蔽同名工具，防止经系统 MCP 绕到子智能体。
+        reserved = ({model_tool_name(name) for name in INPUT_SCHEMAS}
+                    if (top_level or team_member) else set())
         seen_mcp: set[str] = set()
         # Project MCP tools first: a project server of the same name wins over a
         # system one, matching the skill rule. An agent that defines `mcp` keeps
@@ -1062,6 +1137,9 @@ class Agent:
                           if mode == "chat" else (task["instruction"], []))
         if named:
             emit("skills_attached", {"skills": [{"name": s["name"], "path": s["path"]} for s in named]})
+        # agent 团队（ADR 0122）：群上下文由 team_dispatch 在派发前作为带
+        # _team_broadcast 标记的历史消息写进成员会话，轮到这里只需照常读 history。
+        # 不再逐轮拼临时注入文本，直接打开的成员会话也带着同一份上下文。
         user: dict = {"role": "user", "content": content}
         # The images the message carries go with it as `_images`, expanded per
         # model when the turn is sent; a message with images is answered by
@@ -1374,6 +1452,7 @@ class Agent:
                     images=images,
                 )
             except llm.LLMError as e:
+                self._note_pool_wedge(e)
                 emit("delta", {"kind": "reset", "text": ""})  # drop whatever was streamed from the failed call
                 if pinned_id:  # no failover on a pinned model: retry it alone
                     model = await self._retry_pinned(call_model, str(e), emit, retry, timeout=e.timeout,
@@ -1684,6 +1763,7 @@ class Agent:
                                       max_tokens=max_tokens, client=self.http,
                                       session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id)
             except llm.LLMError as e:
+                self._note_pool_wedge(e)
                 if pinned_id:  # a pinned model is retried alone, like the main loop
                     nxt = await self._retry_pinned(call_model, str(e), emit, retry or {}, timeout=e.timeout,
                                                    status=e.status)
@@ -1727,12 +1807,15 @@ class Agent:
 
     async def one_shot(self, task: dict, emit: Emit, prompt: str, *, start_label: str = "",
                        max_switches: int = 2, deadline_s: float,
-                       max_tokens: int = 2000) -> str:
-        """Generate a conclusion with one tool-free model call.
+                       max_tokens: int = 2000,
+                       system: str = "You write reports about ended AgentTasks.") -> str:
+        """Generate a conclusion (or a team summary, 票 09) with one tool-free model call.
 
         The starting model and the failover path are the ones the ended
         AgentTask used; unlike a turn, the call writes no session history and
         does not overwrite the task's model/step statistics (ADR 0101).
+        `system` only changes the one line of framing: the default keeps the
+        conclusion behavior exactly as it was.
         """
         settings = load_settings(self.db)
         order = str(settings.get("model_sort_task") or "speed")
@@ -1760,12 +1843,14 @@ class Agent:
                 try:
                     resp = await llm.chat(
                         call_model,
-                        [{"role": "system", "content": "You write reports about ended AgentTasks."},
+                        [{"role": "system", "content": system},
                          {"role": "user", "content": prompt}],
                         None, idle_timeout=idle, first_token_timeout=first,
                         max_tokens=max_tokens, client=self.http,
-                        session_id=(self.db.get_task(task["id"]) or {}).get("session_id") or task["id"])
+                        session_id=task.get("session_id")
+                        or (self.db.get_task(task["id"]) or {}).get("session_id") or task["id"])
                 except llm.LLMError as e:
+                    self._note_pool_wedge(e)
                     if switches >= max_switches:
                         raise TaskFailed(f"Summary failed after {switches} switches: {e}") from None
                     switches += 1

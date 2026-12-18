@@ -8,6 +8,7 @@ import json
 import math
 import os
 import platform
+import re
 import time
 from typing import Any, Iterable
 from pathlib import Path
@@ -27,9 +28,9 @@ from . import activity
 from . import prices
 from . import terminal
 from .assistant import ASSISTANT_CALLER
-from .db import LastAdminError
+from .db import FINAL_STATUSES, LastAdminError
 from .tools import bgshell
-from .agent import compaction_threshold, model_label, session_options, system_instructions_file, turn_options
+from .agent import compaction_threshold, model_label, session_mode, session_options, system_instructions_file, turn_options
 from .auth import WRITE_METHODS, extract_token
 from .defaults import (ARCHIVE_RETENTION_MAX, ARCHIVE_RETENTION_MIN, RETENTION_MAX, RETENTION_MIN,
                        COMPACTION_THRESHOLD_MAX,
@@ -39,7 +40,9 @@ from .downstream import parse_mcp_servers
 from .memory import GUIDANCE_MAX_CHARS, GUIDANCE_MAX_ENTRIES, MemoryInputError
 from .tasktools import DESCRIPTIONS_KEY, INPUT_SCHEMAS, model_tool_name, tool_descriptions
 from .scheduler import Scheduler
-from .tasks import TurnNotInterruptible, prerequisite_results
+from .tasks import (TEAM_SOURCE, TEAM_TITLE, MAIN_AGENT_NAME, parse_mentions,
+                    team_dispatch, team_timeline_listener, team_turn_meta,
+                    TurnNotInterruptible, prerequisite_results)
 from .tools.shell import local_cwd
 from .tools import builtin_tools
 
@@ -50,8 +53,6 @@ MASK = "•"
 OLD_MASK = "…"
 SECRET_SETTINGS = ("tavily_api_key", "firecrawl_api_key")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
-
-
 def normalize_origin(value: str) -> str:
     """A browser origin in canonical `scheme://host[:port]` form, or "" when
     the value is not one (e.g. `null` or a URL with a path)."""
@@ -244,6 +245,8 @@ class SettingsIn(BaseModel):
     auto_failover_models: int | None = None  # max distinct models tried in one automatic turn
     # The chat default of the compaction threshold, a fraction of the context window (ADR 0059).
     compaction_threshold_chat: float | None = None
+    # 群聊摘要阈值（票 09）：未摘要活跃时间线的字符数，正整数。
+    team_summary_threshold_chars: int | None = None
     retention_days: float | None = None
     # How long a hard-deleted session's archive is kept (ADR 0067).
     archive_retention_days: float | None = None
@@ -377,6 +380,8 @@ class SessionIn(SessionUpdateIn):
     # "last" pins the session to the last-used model (ADR 0027), a snapshot of
     # settings.last_chat_model_id taken when the conversation is created.
     last_model: bool | None = None
+    # agent 团队（ADR 0121）：真即建群而不是普通对话；agent 字段被忽略。
+    team: bool | None = None
 
 
 # 改动抽屉的请求体（spec 0113）：路径必须给；逐条撤回带记录序号；应用带全文；收起带动作汇总。
@@ -594,7 +599,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # Deleted sessions live in the recycle bin (GET /trash), not in any list here;
         # integration sessions only on the integration page (ADR 0057), the
         # assistant's session only on the assistant tab (ADR 0073).
-        where, params = ["s.deleted_at IS NULL", "s.ext_source = ''", "s.caller != 'assistant'"], []
+        where, params = ["s.deleted_at IS NULL", "s.ext_source = ''", "s.caller != 'assistant'", "s.team_id = ''"], []
         if source:
             where.append("s.source = ?")
             params.append(source)
@@ -607,7 +612,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         rows = db.all(
             f"SELECT s.id, s.title, s.cwd, s.source, s.caller, s.marker, s.flag, s.agent, s.created_at, s.updated_at, "
             f"s.options, s.ext_source, "
-            f"(SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS turns, "
+            # 群对话的回数 = 群时间线里未撤回的用户消息数（ADR 0123）；
+            # 普通对话照旧数任务行，群的一次多成员接力仍算一回。
+            f"(CASE WHEN s.source = 'team' THEN "
+            f"(SELECT COUNT(*) FROM team_messages tm WHERE tm.group_id = s.id "
+            f"AND tm.kind = 'user' AND tm.withdrawn = 0) "
+            f"ELSE (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) END) AS turns, "
             f"COALESCE((SELECT status FROM tasks t WHERE t.session_id = s.id AND t.status IN ('queued', 'running') "
             f"ORDER BY t.rowid LIMIT 1), "  # the turn in progress, not a message waiting behind it
             f"(SELECT status FROM tasks t WHERE t.session_id = s.id ORDER BY created_at DESC LIMIT 1)) AS status, "
@@ -750,6 +760,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         del session["messages"]  # the model-side history; the panel shows the trace instead
         session["flag"] = session["flag"] if session["flag"] in MARKS else ""
         session["options"] = session_options(session)
+        # 派生模式（ADR 0124）：成员会话为 team_member，其它按 source。
+        session["mode"] = session_mode(session)
+        # 成员会话附带所属群（ADR 0123），供详情页标题旁的返回入口与上下文取数；
+        # 群容器和普通会话为 None。
+        session["team"] = None
+        if session.get("team_id"):
+            team = db.get_session(session["team_id"])
+            if team and not team["deleted_at"]:
+                session["team"] = {"id": team["id"], "title": team["title"]}
         tasks = db.all("SELECT * FROM tasks WHERE session_id = ? ORDER BY created_at", (session_id,))
         for t in tasks:
             t["models"] = json.loads(t["models"])
@@ -768,6 +787,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             session["agent_info"] = None
             session["agent_config"] = None
         return session
+
 
     @api.post("/sessions")
     async def create_session(body: SessionIn):
@@ -799,6 +819,28 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             # changes and the two can never disagree.
             body = body.model_copy(update={"agent": body.agent.strip()[:64]})
             _agent_model_fields(cwd, body.agent)
+        if body.team:
+            # agent 团队（ADR 0121）：建群＝一条群容器会话（source='team'，列表可见，
+            # 永不跑轮次）加每个成员一条真实会话（不进列表，team_id 指回群容器，
+            # ext_source 留空：成员按对话位置装配）。成员是建群时刻全部可用的 agent 全量拉入，
+            # 通用 agent（agent=''）隐式在场、排第一。
+            gid = state.tasks.create_session(cwd, source=TEAM_SOURCE,
+                                             title=(body.title or "").strip() or TEAM_TITLE)
+            if any(getattr(body, name) is not None for name in _SESSION_SETTINGS_FIELDS):
+                rename_session(gid, body)
+            member_agents = [""]  # 通用 agent 隐式在场，排第一
+            for a in agents.available(cwd):
+                if a.get("name") and a["name"] not in member_agents:
+                    member_agents.append(a["name"])
+            summary = db.get_team_summary(gid)  # 建群后的摘要边界（新群没有，游标为 0）
+            for name in member_agents:
+                mid = state.tasks.create_session(cwd, title=name or TEAM_TITLE)
+                # 票 09：摘要后新建的成员直接从游标开始；不重放已摘要的旧原文。
+                db.update_session(mid, agent=name, team_id=gid,
+                                  team_seen=int(summary["through_id"]) if summary else 0)
+            return _session(gid)
+
+        # Regular session creation (existing behavior)
         session_id = state.tasks.create_session(cwd, title=(body.title or "").strip())
         body = body.model_copy(update={"flag": None})  # a new session starts unmarked (ADR 0056)
         # The settings the dialog chose go through the same handler the dialog
@@ -1120,7 +1162,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(409, f"agent <{name}> 还被{'、'.join(blockers)}用着，请先在对应设置里换掉")
         if not path.is_file():
             # 文件已经不在了：没有东西可删，清掉还指着这个名字的会话与任务，
-            # 列表里那一行才消失（空名字 = 主 agent）。
+            # 列表里那一行才消失（空名字 = 通用 agent）。
             with db.transaction() as tx:
                 sessions = tx.execute("UPDATE sessions SET agent = '' WHERE agent = ?", (name,)).rowcount
                 tasks = tx.execute("UPDATE tasks SET agent = '' WHERE agent = ?", (name,)).rowcount
@@ -1219,10 +1261,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 if m not in models:
                     models.append(m)
         mode = tasks[-1]["mode"] if tasks else ("chat" if session["source"] == "chat" else "task")
+        turns = len(tasks)
+        if session["source"] == TEAM_SOURCE:
+            # 群时间线里未撤回的用户消息数，与 /sessions 的回数同口径（ADR 0123）。
+            turns = int(db.one("SELECT COUNT(*) AS n FROM team_messages WHERE group_id = ? "
+                               "AND kind = 'user' AND withdrawn = 0", (session_id,))["n"])
         return {
             "id": session["id"], "title": session["title"], "cwd": session["cwd"], "source": session["source"],
             "caller": session["caller"], "created_at": session["created_at"], "updated_at": session["updated_at"],
-            "mode": mode, "turns": len(tasks), "rounds": sum(t["rounds"] for t in tasks),
+            "mode": mode, "turns": turns, "rounds": sum(t["rounds"] for t in tasks),
             "tool_calls": sum(t["tool_calls"] for t in tasks),
             "tool_calls_by_name": dict(sorted(by_tool.items(), key=lambda kv: (-kv[1], kv[0]))),
             "prompt_tokens": sum(t["prompt_tokens"] for t in tasks),
@@ -1260,7 +1307,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if blocked:
                 raise HTTPException(400, f"this session runs under agent <{effective_agent}>: "
                                          f"{', '.join(sorted(blocked))} come from the agent's configuration "
-                                         "and cannot be set on the session (switch to the main agent first)")
+                                         "and cannot be set on the session (switch to the General agent first)")
         if body.title is not None:
             fields["title"] = body.title.strip()[:200]
         if body.marker is not None:
@@ -1548,6 +1595,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         """Soft-delete: the session goes to the recycle bin, from where the
         panel can restore it."""
         session = _session(session_id)
+        if session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：删群级联删全部成员会话；
+            # 群时间线行不删——回收站恢复后消息还在，彻底删除时才清。
+            for member in db.team_members(session_id):
+                await state.tasks.delete_session(member["id"])
         await state.tasks.delete_session(session_id)
         # The next message of its outside conversation starts a new session (ADR 0057).
         state.integrations.forget_session(session_id)
@@ -1567,9 +1619,14 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/sessions/{session_id}/restore")
     def restore_session(session_id: str):
-        if not db.get_session(session_id):
+        session = db.get_session(session_id)
+        if not session:
             raise HTTPException(404, "session not found")
         db.restore_session(session_id)
+        if session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：群回回收站时成员跟着回。
+            for member in db.team_members(session_id):
+                db.restore_session(member["id"])
         return {"ok": True}
 
     @api.delete("/trash/{session_id}")
@@ -1579,6 +1636,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         session = db.get_session(session_id)
         if not session or not session["deleted_at"]:
             raise HTTPException(404, "session not in the recycle bin")
+        if session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：彻底删群时成员会话与群时间线一起清。
+            for member in db.team_members(session_id):
+                db.purge_session(member["id"])
+            db.purge_team_messages(session_id)
         await state.tasks.delete_session(session_id)
         db.purge_session(session_id)
         return {"ok": True}
@@ -1635,6 +1697,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if body.attachments:
                 raise HTTPException(400, "a message with images needs text too")
             raise HTTPException(400, "the message is empty")
+        session = db.get_session(session_id)
+        if session and session["source"] == TEAM_SOURCE:
+            # agent 团队（ADR 0121）：路由、接力与时间线落库都在 TaskManager.send
+            # 里做（定时任务与回送同一条路）；这里只做图片的会话级校验。
+            general = next((m for m in db.team_members(session_id, deleted=False) if not m["agent"]), None)
+            ids = _check_images(general["id"], body.attachments) if body.attachments else []
+            task_id = state.tasks.send(session_id, body.text.strip(), caller=body.caller.strip() or "panel",
+                                       interrupt=body.interrupt, attachments=ids)
+            return {"task_id": task_id, "is_team": True, "waiting": state.tasks.is_waiting(task_id)}
         ids = _check_images(session_id, body.attachments) if body.attachments else []
         try:
             task_id = state.tasks.send(session_id, body.text.strip(), caller=body.caller.strip() or "panel",
@@ -1646,6 +1717,82 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         db.clear_flag(session_id)
         # waiting: an earlier turn is still going, so this message starts when that one ends
         return {"task_id": task_id, "waiting": state.tasks.is_waiting(task_id)}
+
+    @api.get("/sessions/{session_id}/team-messages")
+    def list_team_messages(session_id: str, after: int = 0):
+        """群时间线（ADR 0121）：建群以来的用户消息与成员回复，after 之后增量。"""
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "session not found")
+        return {"items": db.list_team_messages(session_id, after=after),
+                "summary": db.team_summary_info(session_id)}
+
+    @api.get("/sessions/{session_id}/team-members")
+    def list_team_members(session_id: str):
+        """群成员（ADR 0121）：通用 agent（agent=''）排第一，每个成员带 agent brief。"""
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "session not found")
+        cwd = session["cwd"]
+        cache: dict = {}
+        items = []
+        for member in db.team_members(session_id, deleted=False):
+            brief = ({"name": "", "icon": "🤖", "status": "ok", "error": "", "description": "通用成员"}
+                     if not member["agent"] else _agent_brief(cwd, member["agent"], cache))
+            items.append({"session_id": member["id"], "agent": member["agent"],
+                          "team_id": session_id, **brief})
+        return {"items": items}
+
+    def _team_session(session_id: str) -> dict:
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "team session not found")
+        return session
+
+    @api.post("/sessions/{session_id}/team-stop")
+    async def stop_team(session_id: str):
+        """群顶停止（票 06）：停掉整个群在跑与排队的成员轮，清空接力 job。"""
+        _team_session(session_id)
+        return state.tasks.team_stop(session_id)
+
+    @api.get("/sessions/{session_id}/team-queue")
+    def list_team_queue(session_id: str):
+        """待处理群消息（票 06）：群视图输入框上方那张列表的取数口。"""
+        _team_session(session_id)
+        return {"items": _team_pending(session_id)}
+
+    @api.post("/sessions/{session_id}/team-messages/{message_id}/withdraw")
+    async def withdraw_team_message(session_id: str, message_id: int):
+        """撤回一条群消息：停掉它派出的轮、删它的 job，时间线行标 withdrawn。"""
+        _team_session(session_id)
+        result = state.tasks.team_withdraw_message(session_id, message_id)
+        if result is None:
+            raise HTTPException(404, "team message not found")
+        if result["already"]:
+            raise HTTPException(409, "this message was already withdrawn")
+        return result
+
+    @api.post("/sessions/{session_id}/team-messages/{message_id}/interject")
+    async def interject_team_message(session_id: str, message_id: int):
+        """让一条待处理群消息立即开跑（ADR 0036：压缩中不能插话）。"""
+        _team_session(session_id)
+        try:
+            result = state.tasks.team_interject_message(session_id, message_id)
+        except TurnNotInterruptible as e:
+            raise HTTPException(409, str(e)) from e
+        if result is None:
+            raise HTTPException(409, "this message is already running or finished")
+        return result
+
+    @api.get("/sessions/{session_id}/team-stream")
+    def stream_team_messages(session_id: str, after: int = 0, limit: int = 500):
+        """群事件流（ADR 0121，票 05）：backlog = 群时间线行（按页，最多 limit 条）+
+        成员运行状态快照，caught_up 之后实时推新行、成员状态变化与正在流式的回复
+        增量。群容器专用；GET team-messages 仍在，作为不跟流时的取数口。"""
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"] or session["source"] != TEAM_SOURCE:
+            raise HTTPException(404, "session not found")
+        return _team_sse(session_id, max(0, int(after)), max(1, min(int(limit), 500)))
 
     # -- images (ADR 0053) ----------------------------------------------------
     @api.post("/attachments")
@@ -2039,7 +2186,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         task["agent"] = task.get("agent") or ""
         # The agent this turn actually ran under, as the detail table shows it
         # (ADR 0116 §6): icon, status and the reason when its file is gone.
-        # Main agent has no brief at all, so it can never be mistaken for a
+        # General agent has no brief at all, so it can never be mistaken for a
         # broken one.
         task["agent_brief"] = _agent_brief(task["cwd"], task["agent"]) if task["agent"] else None
         return task
@@ -2104,6 +2251,96 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                         yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
             finally:
                 state.tasks.unsubscribe(key, q)
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    def _sse_data(payload: dict) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def _team_pending(group_id: str) -> list[dict]:
+        """待处理消息（票 06）：群里还有在跑/排队轮或未完成 job 的 user 行。
+        点名按建群成员表解析（接力途中从 job 取），前端据此画 @ 标记。"""
+        members = db.team_members(group_id, deleted=False)
+        items = []
+        for row in db.team_pending_messages(group_id):
+            tasks = db.team_tasks_for_message(group_id, row["id"])
+            jobs = db.team_jobs_for_message(group_id, row["id"])
+            mentions = (jobs[0]["mentions"] if jobs else parse_mentions(row["text"], members))
+            items.append({
+                "id": row["id"], "text": row["text"], "created_at": row["created_at"],
+                "mentions": mentions,
+                "status": "running" if any(t["status"] == "running" for t in tasks) else "queued",
+                "task_ids": [t["id"] for t in tasks],
+                "relay": bool(jobs),
+            })
+        return items
+
+    def _team_state(group_id: str) -> dict:
+        """群的成员运行状态快照（票 05）+ 待处理队列（票 06）：每个在世成员
+        一条，带它当前在跑/排队的轮与队列位（没有轮就是 task: null）。
+        群视图的「处理中」卡和输入框上方的排队列表都画这个。"""
+        active = {r["session_id"]: r for r in db.team_active_tasks(group_id)}
+        members = []
+        for member in db.team_members(group_id, deleted=False):
+            task = active.get(member["id"])
+            item = {"session_id": member["id"], "agent": member["agent"] or "", "task": None}
+            if task:
+                position = None
+                if task["status"] == "queued" and task["id"] in state.tasks.queue:
+                    position = list(state.tasks.queue).index(task["id"]) + 1
+                item["task"] = {"id": task["id"], "status": task["status"], "mode": task["mode"],
+                                "queue_position": position, "started_at": task["started_at"],
+                                "created_at": task["created_at"]}
+            members.append(item)
+        return {"members": members, "queue": _team_pending(group_id),
+                "summary": db.team_summary_info(group_id)}
+
+    def _team_sse(group_id: str, after: int, limit: int) -> StreamingResponse:
+        async def gen():
+            # 先订阅再读 backlog：窗口里写入的行两边都会出现，事件带行 id，客户端
+            # 按 id 去重（followTrace 的 after 语义），既不画两张也不丢。
+            q = state.tasks.subscribe("*")
+            try:
+                for row in db.list_team_messages(group_id, after=after, limit=limit):
+                    yield _sse_data({"id": row["id"], "type": "team_message", "data": row})
+                snapshot = _team_state(group_id)
+                yield _sse_data({"type": "team_state", "data": snapshot})
+                # Marker after the replay (the same contract as `_sse`): the view
+                # waits for it before showing the history it just received.
+                yield 'data: {"type": "caught_up"}\n\n'
+                member_ids = {m["session_id"] for m in snapshot["members"]}
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), 15)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    type_ = ev.get("type")
+                    if type_ in ("team_message", "team_summary"):
+                        # Only this group's events: '*' carries every group's writes.
+                        if ev.get("session_id") == group_id:
+                            yield _sse_data(ev)
+                            # 新行、撤回标记或新摘要都会改变快照，提示条要跟着更新。
+                            fresh = _team_state(group_id)
+                            if fresh != snapshot:
+                                snapshot = fresh
+                                member_ids = {m["session_id"] for m in fresh["members"]}
+                                yield _sse_data({"type": "team_state", "data": fresh})
+                    elif type_ == "status":
+                        # Any turn moving can change a member's state or its queue
+                        # position (another session freeing a slot counts too), so
+                        # recompute and push only when it differs.
+                        fresh = _team_state(group_id)
+                        if fresh != snapshot:
+                            snapshot = fresh
+                            member_ids = {m["session_id"] for m in fresh["members"]}
+                            yield _sse_data({"type": "team_state", "data": fresh})
+                    elif type_ == "delta" and ev.get("session_id") in member_ids:
+                        # Streamed text of a member's turn: the running card's tail.
+                        yield _sse_data(ev)
+            finally:
+                state.tasks.unsubscribe("*", q)
 
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -2578,6 +2815,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if "compaction_threshold_chat" in data:
             _check_threshold("compaction_threshold_chat", data["compaction_threshold_chat"])
             db.set_setting("compaction_threshold_chat", float(data["compaction_threshold_chat"]))
+        if "team_summary_threshold_chars" in data:
+            if int(data["team_summary_threshold_chars"]) < 1:
+                raise HTTPException(400, "team_summary_threshold_chars must be at least 1")
+            db.set_setting("team_summary_threshold_chars", int(data["team_summary_threshold_chars"]))
         if "probe_programs" in data:
             value = (data["probe_programs"] or "").strip()
             if value != str(db.get_setting("probe_programs") or ""):

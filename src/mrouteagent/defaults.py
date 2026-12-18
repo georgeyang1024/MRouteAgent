@@ -4,6 +4,8 @@ Everything here can be overridden from the panel; "restore default" reads back
 from this module.
 """
 
+# agent 团队（ADR 0121/0124）：群里通用成员的 @ 名，也是成员模式判定/提示共用的保留名。
+MAIN_AGENT_NAME = "main"
 # The compaction threshold of every AgentTask (MCP, panel-created, started by a
 # batch): fixed, with no setting of its own (ADR 0059).
 TASK_COMPACTION_THRESHOLD = 0.85
@@ -44,6 +46,9 @@ DEFAULT_SETTINGS = {
     # a conversation may carry its own (ADR 0059, 0102).
     "compaction_threshold_chat": 0.85,
     "summary_max_tokens": 5000,  # upper bound of the progress summary
+    # 群聊摘要（ADR 0121，票 09）：未摘要的活跃群时间线字符数超过它就让通用成员
+    # 压一次摘要；0 或负数不触发，由 API 校验拦下。
+    "team_summary_threshold_chars": 20000,
     "mcp_enabled": True,  # whether the MCP endpoint accepts callers; the panel works either way
     # Auto-selection order: "low" = small tier numbers first, "high" = large
     # first, "usage" = most-used model first, "speed" = fastest measured output
@@ -357,7 +362,7 @@ DEFAULT_TOOL_DESCRIPTIONS = {
         "message uses only ## Conclusion and ## Evidence — no To do. Each task may optionally specify "
         "an `agent` parameter (name) to choose which agent runs it; the name is resolved against the "
         "task's working directory (project agents first, then system agents). If omitted, the task runs "
-        "with the main agent. If the agent is not found or invalid, the entire batch is rejected with "
+        "with the General agent. If the agent is not found or invalid, the entire batch is rejected with "
         "a list of available agents."
     ),
     "wait": (
@@ -412,7 +417,7 @@ TOOL_PARAM_DESCRIPTIONS = {
     "ids": "AgentTask ids returned by `submit_tasks`; pass all the ids you care about in one call.",
     "timeout_s": WAIT_TIMEOUT_NOTE,
     "agent": (
-        "Optional agent name for this task. When omitted or empty, the task runs with the main agent. "
+        "Optional agent name for this task. When omitted or empty, the task runs with the General agent. "
         "The name is resolved against the task's working directory: project agents first, then system agents. "
         "If the agent is not found or invalid, the entire batch is rejected with a list of available agents."
     ),
@@ -535,6 +540,23 @@ with the seven sections above:
 # message and this reply, so the user's next message follows an assistant
 # message as usual.
 COMPACTION_ACK = "Understood. I will continue from this progress summary."
+
+# 群聊摘要（票 09）：通用成员的一次无工具调用。只生成文本，不写任何会话历史或群
+# 时间线；{count} 是这次吃进去的活跃行数，{transcript} 可带上一版摘要和本次原文。
+TEAM_SUMMARY_SYSTEM = "You summarize an agent team's group chat for its members."
+TEAM_SUMMARY_PROMPT = """\
+Summarize this agent team's group chat for the other members. Write in the language of the
+conversation and keep it compact. Cover exactly these three points:
+1. 关键决定 / Key decisions — what the group decided, with the reason when it is stated.
+2. 未完事项 / Unfinished items — what is still open, who owns it if known.
+3. 成员结论 / Members' conclusions — each speaker's conclusion point, named by speaker.
+Do not invent anything, do not answer the conversation yourself, and do not include tool calls.
+If a previous summary is supplied, merge it into the new summary instead of repeating it.
+
+<chat count="{count}">
+{transcript}
+</chat>
+"""
 
 COMPACTION_RESUME = """\
 You were carrying out work for a user. Your earlier work log was replaced by the progress \

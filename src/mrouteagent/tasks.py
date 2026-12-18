@@ -7,15 +7,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import time
 import traceback
 from collections import deque
-from typing import Any
+from typing import Any, Iterable
 
-from .agent import Agent, OverLimit, TaskFailed, load_settings, over_limit_reason, session_options
+from .agent import (Agent, OverLimit, TaskFailed, is_team_member_session, load_settings, model_label,
+                    over_limit_reason, session_options)
 from .assistant import ASSISTANT_CALLER
-from .defaults import CONCLUSION_PROMPT
+from .defaults import CONCLUSION_PROMPT, MAIN_AGENT_NAME, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
 from . import files, skills, project_mcp, scratch
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
@@ -29,6 +31,247 @@ from .tasktools import TaskTools
 log = logging.getLogger(__name__)
 
 RESTART_REASON = "Interrupted by a service restart."
+
+# agent 团队（ADR 0121）：群容器会话的 source 与群里通用成员（agent=''）的展示名。
+# @main 与通用成员等价；保留名 main 与前端 agentComplete.js 的 MAIN_AGENT_NAME 一致。
+# 成员会话不设 ext_source（那会把装配切到接入位置）：隐藏靠 team_id 过滤。
+TEAM_SOURCE = "team"
+TEAM_TITLE = "👥 agent团队"
+
+# 群时间线里没有错误文本时的兜底文案（失败、已取消、超限无结论）。
+_TEAM_NOTICE_TEXT = {"failed": "The turn failed.", "cancelled": "The turn was cancelled.",
+                     "over_limit": "The turn reached its limit without a conclusion.",
+                     "succeeded": "The turn ended without a reply."}
+
+# 成员轮注入的群增量预算（字符数，票 04）：超出从最旧一行开始丢，并注明省略。
+TEAM_CONTEXT_LIMIT = 16000
+# ADR 0122：广播落史时单条消息的字符预算；更旧的区间由群聊摘要覆盖。
+TEAM_BROADCAST_LIMIT = 32000
+# 子任务结论回流群时间线时的节选长度：群里的成员看证据，完整结果仍在任务行。
+TEAM_CHILD_TEXT_LIMIT = 4000
+# 成员回复 @ 成员时的自动接力最大跳数（ADR 0124）：用户首发 hop 0，
+# 成员回复触发的派发 +1；到 hop 3 的回复不再自动路由，避免互 @ 无限循环。
+TEAM_MENTION_MAX_HOPS = 3
+# 群聊摘要的单次生成预算（票 09）：无工具调用，只写一段可注入的文本。
+TEAM_SUMMARY_MAX_TOKENS = 1500
+# 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
+TEAM_CONTEXT_META_KEY = "team_context"
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([^\s@]+)")
+
+
+def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
+    """服务端点名解析（票 04，ADR 0124 放宽前界）：@ 前只要不是 ASCII 标识符字符
+    （即开头、空白、中文或标点后的 @ 都算，邮箱 x@a1 不算）；名字精确匹配成员
+    agent 名，@main 映射到通用成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
+    known = {m["agent"]: m["agent"] for m in members}
+    mentions: list[str] = []
+    for name in _MENTION_RE.findall(text or ""):
+        # 正则按捕获组返回名字，@ 前面那个空白不计入；同名的多种写法不会漏掉。
+        target = "" if name == MAIN_AGENT_NAME else known.get(name)
+        if target is None or target in mentions:
+            continue
+        mentions.append(target)
+    return mentions
+
+
+def team_turn_meta(db, member: dict, message_id: int | None = None) -> dict:
+    """兼容取数口（ADR 0122 前用任务 meta 注入群增量）：现在派发前由
+    team_dispatch 直接把增量落进成员历史，这里只保留诊断用的元数据。"""
+    meta = {}
+    if message_id:
+        meta["team_message_id"] = message_id
+    return meta
+
+
+def _task_hop(task: dict | None) -> int:
+    """成员轮任务的自动接力跳数（ADR 0124）：写进 meta 的 team_hop，缺省 0。"""
+    raw = (task or {}).get("meta")
+    try:
+        data = json.loads(raw or "{}")
+        return max(0, int(data.get("team_hop") or 0))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return 0
+
+
+def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, caller: str,
+                  attachments: list[str] | None = None, before: int | None = None,
+                  hop: int = 0) -> str:
+    """把一条群消息投给某个成员会话：先把该成员没见过的群时间线增量写进它的
+    历史，再像普通消息一样投递（ADR 0122）。`before` 是当前群消息 id，它本身
+    就是本轮指令，不重复广播；接力时晚于它的上一位回复照样落史。
+    `hop` 是自动接力跳数（ADR 0124），成员回复触发的派发 > 0。"""
+    db = tasks.db
+    payload = db.team_broadcast(group_id, member["team_seen"] or 0, before=before,
+                                skip_speaker=member["agent"] or "")
+    db.append_team_broadcast(member["id"], payload)
+    # meta 不再带群上下文正文，但 team_message_id 仍要留：排队列表、撤回、插话
+    # 都靠它反查这条群消息派出的轮次（票 04/06）；team_hop 供回复 @ 路由限深。
+    meta: dict = {}
+    if before:
+        meta["team_message_id"] = before
+    if hop:
+        meta["team_hop"] = int(hop)
+    return tasks.send(member["id"], group_message, caller=caller,
+                      attachments=attachments, meta=meta or None)
+
+
+def broadcast_team_rows(db, group_id: str, *, skip_session: str | None = None,
+                        skip_agents: Iterable[str] = ()) -> None:
+    """把群里还没被看到的增量写进空闲成员会话（ADR 0122）。在跑的成员
+    交给下一轮派发前追同步；`skip_session` 是刚说过这句话的成员，它自己的
+    回复已在自己的历史里；`skip_agents` 是回复点名的首位成员（它收到的是
+    本轮指令，不重复广播，ADR 0124）。用户消息一落群就 broadcast，空闲成员
+    不必等回复。"""
+    busy = {t["session_id"] for t in db.team_active_tasks(group_id)}
+    skip_agents = set(skip_agents or ())
+    for member in db.team_members(group_id, deleted=False):
+        if (member["id"] == skip_session or member["id"] in busy
+                or member["agent"] in skip_agents):
+            continue
+        db.append_team_broadcast(member["id"],
+                                 db.team_broadcast(group_id, member["team_seen"] or 0,
+                                                   skip_speaker=member["agent"] or ""))
+
+
+def _task_team_group(db, task: dict | None) -> str:
+    """一条任务属于哪个群：成员会话的 team_id，或委派时带下来的 team_group_id。"""
+    if task is None:
+        return ""
+    session = db.get_session(task["session_id"])
+    group = (session or {}).get("team_id") or ""
+    if group:
+        return group
+    raw = task.get("meta")
+    try:
+        return str(json.loads(raw or "{}").get("team_group_id") or "")
+    except (TypeError, ValueError):
+        return ""
+
+
+def team_timeline_listener(db, state=None):
+    """群时间线回流与成员广播（ADR 0121 + 0122）：挂在 tasks.listeners 上。
+
+    成员会话的聊天轮到终态时把结果写回群；委派出去的子任务（带 team_group_id
+    的 meta）到终态时把结论也写回群，开始时就先写一条带回执的提示行——这样
+    长轮次在群里不是黑洞。新行写完立即广播给空闲成员会话的历史（在跑的成员
+    留给下一轮派发前追同步，避免和 Agent.run 的历史写回撞车）。"""
+
+    def publish(group_id: str, mid: int) -> None:
+        if state is None:
+            return
+        row = db.team_message(group_id, mid)
+        if row is not None:
+            state.publish_team_message(group_id, row)
+        # 票 09：活跃内容过阈值时排一次群聊摘要（每群同时最多一次）。
+        try:
+            state.schedule_team_summary(group_id)
+        except Exception:
+            log.exception("could not schedule a team summary for %s", group_id)
+
+    def on_trace(receipt: str, type_: str, data: dict) -> None:
+        task = db.get_task(receipt)
+        if task is None:
+            return
+
+        # 委派开始：群里先亮一条带子任务回执的提示，别人不必等最终结论才知道
+        # 有活正在进行（ADR 0122）。不带群归属的普通子任务不受影响。
+        if type_ == "subtask_spawned":
+            group = _task_team_group(db, task)
+            if not group:
+                return
+            child = str(data.get("child") or "")
+            desc = str(data.get("description") or "").strip()[:120]
+            speaker = (db.get_session(task["session_id"]) or {}).get("agent") or ""
+            mid = db.add_team_message(group, "notice", speaker, child,
+                                      f"已启动子任务【{desc}】({child})；结论稍后回流群聊")
+            publish(group, mid)
+            broadcast_team_rows(db, group)
+            return
+
+        if type_ != "status" or data.get("status") not in FINAL_STATUSES:
+            return
+        # _finish 先落库后 emit，这里读到的就是终态。
+        result = (task.get("result") or "").strip()
+        error = (task.get("error") or "").strip()
+        if task["status"] in ("succeeded", "over_limit") and result:
+            kind, text = "reply", result
+        else:
+            kind, text = "notice", error or _TEAM_NOTICE_TEXT.get(task["status"], task["status"])
+
+        session = db.get_session(task["session_id"])
+        if (task["mode"] == "chat" and session and not session["deleted_at"]
+                and session["source"] == "chat" and session["team_id"]):
+            # 成员轮的最终回复（ADR 0121，票 03）。compaction 等非聊天轮不进群。
+            group_id = session["team_id"]
+            speaker = session["agent"] or ""
+            hop = _task_hop(task)
+            members = db.team_members(group_id, deleted=False)
+            # ADR 0124：最终回复里的 @ 点名（排除自己）触发成员间接力；
+            # 超过 hop 上限只落时间线，不再自动派发。
+            route_mentions: list[str] = []
+            if kind == "reply":
+                route_mentions = [m for m in parse_mentions(text, members) if m != speaker]
+            will_route = bool(route_mentions) and hop < TEAM_MENTION_MAX_HOPS
+            mid = db.add_team_message(group_id, kind, speaker, receipt, text)
+            publish(group_id, mid)
+            # 首位被点名成员不先收广播：本轮指令就是这条回复（与用户消息 @ 规则一致）。
+            broadcast_team_rows(db, group_id, skip_session=session["id"],
+                                skip_agents=route_mentions[:1] if will_route else ())
+            # 广播已推进各成员的 team_seen，派发前重新读取成员游标，避免重复广播。
+            members = db.team_members(group_id, deleted=False)
+            # 接力（票 04）：写时间线在前，下一位的广播一定含这条回复/错误行。
+            if state is not None:
+                job = db.team_job_for_receipt(group_id, receipt)
+                if job is not None:
+                    advanced = db.advance_team_job(job["id"], receipt)
+                    if advanced is not None and advanced["next_position"] is not None:
+                        following = next((m for m in members
+                                          if m["agent"] == advanced["next_agent"]), None)
+                        if following is not None:
+                            message = db.one("SELECT text FROM team_messages WHERE id = ?",
+                                             (advanced["message_id"],))
+                            if message is not None:
+                                try:
+                                    next_receipt = team_dispatch(
+                                        state, group_id, message["text"], following,
+                                        caller="panel", before=advanced["message_id"], hop=hop)
+                                    db.set_team_job_receipt(advanced["id"], advanced["next_position"],
+                                                            next_receipt)
+                                except LookupError:
+                                    log.exception("could not dispatch the next team member of job %s",
+                                                  advanced["id"])
+                # ADR 0124：本条回复点名的新接力链（回复行本身作为触发消息，不新增 user 行）。
+                if will_route:
+                    first = next((m for m in members if m["agent"] == route_mentions[0]), None)
+                    if first is not None:
+                        new_job = (db.add_team_job(group_id, mid, route_mentions)
+                                   if len(route_mentions) > 1 else None)
+                        try:
+                            next_receipt = team_dispatch(state, group_id, text, first,
+                                                         caller="panel", before=mid, hop=hop + 1)
+                        except LookupError:
+                            log.exception("could not route a member reply mention to %s", first["agent"])
+                            if new_job is not None:
+                                db.delete_team_jobs(group_id, mid)
+                        else:
+                            if new_job is not None:
+                                db.set_team_job_receipt(new_job, 0, next_receipt)
+            return
+
+        # 委派的子任务（ADR 0122）：把结论/错误回流到发起它的群。父轮自己的回复
+        # 照旧回流，两者都留在群里——成员的历史因此看得到原始验收证据，
+        # 不只是通用成员转述过的那一句。
+        if task["mode"] == "task":
+            group = _task_team_group(db, task)
+            if not group:
+                return
+            speaker = f"子任务 {task['agent'] or '通用'}"
+            mid = db.add_team_message(group, kind, speaker, receipt, text[:TEAM_CHILD_TEXT_LIMIT])
+            publish(group, mid)
+            broadcast_team_rows(db, group)
+
+    return on_trace
+
 
 # Bounds of a generated conclusion (ADR 0101, 0103). The captured text is only
 # a tail: a model call cancelled mid-stream never produces a complete message.
@@ -119,6 +362,7 @@ class TaskManager:
         self._cancelling: set[str] = set()  # running tasks already asked to stop
         self._generating: dict[str, asyncio.Event] = {}  # one conclusion generation per receipt
         self._conclusion_errors: dict[str, str] = {}  # transient failure shown to callers, never stored
+        self._team_summary_tasks: dict[str, asyncio.Task] = {}  # one in-flight team summary per group
         self._stopping = False
         # Called with (receipt, type, data) for every stored trace event, after
         # it is stored and published; the integrations (ADR 0057) listen here.
@@ -327,6 +571,14 @@ class TaskManager:
         session = self.db.get_session(session_id)
         if session is None:
             raise LookupError("session not found")
+        
+        # 票 08：如果是团队容器（source=='team'），走团队投递路径
+        # 核心规则：无有效点名（含无效 @）时，落群时间线 + 投通用成员；
+        # 有效点名时，投对应成员会话但仍写入群时间线 user 行（@ 原样保留）。
+        if session["source"] == "team":
+            return self._send_to_team_session(session_id, text, caller, interrupt,
+                                              attachments, on_created, meta)
+        
         if not session["title"]:
             # Only fill the title if it is still empty: a rename that landed
             # between the read above and here must not be overwritten.
@@ -340,6 +592,72 @@ class TaskManager:
             except TurnNotInterruptible:
                 pass  # behind a compaction: it stays in line
         return receipt
+    
+    def _send_to_team_session(self, session_id: str, text: str, caller: str,
+                              interrupt: bool, attachments: list[str] | None,
+                              on_created=None, meta: dict | None = None) -> str:
+        """向团队容器发送消息：根据点名情况分流。
+        
+        规则：
+        - 无有效点名（含无效 @）：落群时间线 user 行 + 投通用成员会话
+        - 有效点名：投对应成员会话 + 仍写入群时间线 user 行（@ 原样保留）
+        """
+        from .api import parse_mentions, team_dispatch
+        
+        db = self.db
+        members = db.team_members(session_id, deleted=False)
+        general = next((m for m in members if not m["agent"]), None)
+        
+        if general is None:
+            from fastapi import HTTPException
+            raise HTTPException(409, "this team has no general member session")
+        
+        # 解析点名
+        mentions = parse_mentions(text, members)
+        first = (next((m for m in members if m["agent"] == mentions[0]), None) or general
+                 if mentions else general)
+        
+        # 落群时间线 user 行（无论是否有有效点名，都写入）
+        mid = db.add_team_message(session_id, "user", "", "", text)
+        # 票 05：用户行也走实时流，群视图不再靠轮询看到自己刚发的那条。
+        row = db.team_message(session_id, mid)
+        if row is not None:
+            self.publish_team_message(session_id, row)
+        # ADR 0122：用户消息一落群就广播给空闲成员；被点名的成员由 team_dispatch
+        # 追同步（它拿到的本轮指令就是这条消息，不重复写一份）。
+        broadcast_team_rows(db, session_id, skip_session=first["id"])
+
+        # 添加团队 job（如果有多个点名）
+        job_id = db.add_team_job(session_id, mid, mentions) if len(mentions) > 1 else None
+        
+        # 清除标记
+        db.clear_flag(session_id)
+        
+        if mentions:
+            # 有效点名：投第一个被点名的成员（其余按 job 接力）
+            # 通过 team_dispatch 投递到成员会话（群增量在派发前落进它的历史）
+            try:
+                task_id = team_dispatch(self, session_id, text, first,
+                                        caller=caller.strip() or "panel",
+                                        attachments=attachments, before=mid)
+                if job_id is not None:
+                    db.set_team_job_receipt(job_id, 0, task_id)
+            except LookupError as e:
+                from fastapi import HTTPException
+                raise HTTPException(404, str(e)) from e
+        else:
+            # 无有效点名：投通用成员会话
+            try:
+                task_id = team_dispatch(self, session_id, text, general,
+                                        caller=caller.strip() or "panel",
+                                        attachments=attachments, before=mid)
+                if job_id is not None:
+                    db.set_team_job_receipt(job_id, 0, task_id)
+            except LookupError as e:
+                from fastapi import HTTPException
+                raise HTTPException(404, str(e)) from e
+        
+        return task_id
 
     def hold(self, session_id: str, instruction: str, caller: str = "panel",
              timeout_s: float | None = None, meta: dict | None = None) -> str:
@@ -478,6 +796,213 @@ class TaskManager:
                        "data": {"status": "queued", "interrupt": True}})
         return self.db.get_task(receipt)
 
+    # -- agent 团队：停止、撤回与插话（票 06）-------------------------------
+    def team_stop(self, group_id: str) -> dict:
+        """停掉整个群：先删接力 job（这样终态监听器不会再派下一位），再撤回
+        全部排队轮，最后把在跑的轮按「停止」收尾。监听器照常给每个已取消的轮
+        写一条群时间线 notice。普通会话的 cancel/withdraw 路径不变。"""
+        jobs = self.db.delete_team_jobs(group_id)
+        unfinished = self.db.team_unfinished_tasks(group_id)
+        running = [t for t in unfinished if t["status"] == "running"]
+        queued = [t for t in unfinished if t["status"] != "running"]
+        for task in queued:
+            self.withdraw(task["id"])
+        for task in running:
+            self.cancel(task["id"])
+        return {"ok": True, "cancelled": len(running), "withdrawn": len(queued),
+                "jobs_removed": jobs}
+
+    def team_withdraw_message(self, group_id: str, message_id: int) -> dict | None:
+        """撤回一条群消息：它派出的在跑/排队轮都停掉，接力 job 删除（后面
+        的点名不再派），时间线行只标 withdrawn=1 保留。返回 None 表示消息
+        不存在或不是 user 行。"""
+        row = self.db.team_message(group_id, message_id)
+        if row is None or row["kind"] != "user":
+            return None
+        if row["withdrawn"]:
+            return {"ok": True, "already": True, "cancelled": 0, "withdrawn": 0,
+                    "jobs_removed": 0}
+        unfinished = self.db.team_tasks_for_message(group_id, message_id)
+        running = [t for t in unfinished if t["status"] == "running"]
+        queued = [t for t in unfinished if t["status"] != "running"]
+        # 先断路再收尾：本轮终态时监听器反查不到 job，就不会接力派下一成员。
+        jobs = self.db.delete_team_jobs(group_id, message_id)
+        if not self.db.withdraw_team_message(group_id, message_id):
+            return None  # 并发撤回：另一个请求已经改过了
+        # ADR 0122：成员历史里那条广播也撤掉，下次开轮不再看见已撤回的内容。
+        self.db.drop_team_broadcast(group_id, message_id)
+        for task in queued:
+            self.withdraw(task["id"])
+        for task in running:
+            self.cancel(task["id"])
+        fresh = self.db.team_message(group_id, message_id)
+        if fresh is not None:
+            self.publish_team_message(group_id, fresh)
+        return {"ok": True, "already": False, "cancelled": len(running),
+                "withdrawn": len(queued), "jobs_removed": jobs}
+
+    def team_interject_message(self, group_id: str, message_id: int) -> dict | None:
+        """让一条待处理群消息立即开跑（ADR 0036 语义）：它排在某个成员轮
+        后面时，interrupt 那个排队轮，停掉该成员的当前轮并把它挪到队首；
+        接力已到某位成员在跑时，停掉这一轮让监听器的下一位接力立刻接上。
+        压缩在进行中照旧拒绝（TurnNotInterruptible）。已开跑/已结束返回 None。"""
+        row = self.db.team_message(group_id, message_id)
+        if row is None or row["kind"] != "user" or row["withdrawn"]:
+            return None
+        # 压缩进行中不能插话（ADR 0036）：群里任何成员正在压缩都挡住，和界面上的禁用一致。
+        compacting = self.db.one(
+            "SELECT t.id FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND t.mode = 'compact' AND t.status = 'running' LIMIT 1", (group_id,))
+        if compacting:
+            raise TurnNotInterruptible("a compaction in progress cannot be interrupted")
+        queued = next((t for t in self.db.team_tasks_for_message(group_id, message_id)
+                       if t["status"] == "queued"), None)
+        if queued is not None:
+            task = self.interrupt(queued["id"])
+            return {"ok": True, "receipt": queued["id"], "status": task["status"] if task else ""}
+        job = next(iter(self.db.team_jobs_for_message(group_id, message_id)), None)
+        if job is None or job["position"] >= len(job["receipts"]):
+            return None
+        receipt = job["receipts"][job["position"]]
+        task = self.db.get_task(receipt)
+        if task is None or task["status"] != "running":
+            return None
+        head = self.db.one(
+            "SELECT mode FROM tasks WHERE session_id = ? AND status IN ('queued', 'running') "
+            "ORDER BY rowid LIMIT 1", (task["session_id"],))
+        if head and head["mode"] == "compact":
+            raise TurnNotInterruptible("a compaction in progress cannot be interrupted")
+        self.cancel(receipt)
+        return {"ok": True, "receipt": receipt, "status": "cancelling"}
+
+    # -- agent 团队：群聊摘要（票 09）---------------------------------------
+    def _should_summarize_team(self, group_id: str) -> bool:
+        """活跃内容（未撤回的 user/reply 字符数）过阈值才排摘要。首次摘要前
+        比全量；已有摘要时比上次游标之后的新内容，免得越过阈值后每条都重压。
+        内存里的在飞标记挡同一时刻的重复，库里的游标挡同一段历史的重复。"""
+        summary = self.db.get_team_summary(group_id)
+        cursor = int(summary["through_id"]) if summary else 0
+        stats = self.db.team_timeline_stats(group_id)
+        if not stats["count"] or stats["last_id"] <= cursor:
+            return False
+        threshold = max(1, int(self.db.get_setting("team_summary_threshold_chars")))
+        if stats["chars"] <= threshold:
+            return False
+        if summary:
+            fresh = self.db.team_timeline_stats(group_id, after=cursor)
+            if fresh["chars"] < threshold:
+                return False
+        return True
+
+    def schedule_team_summary(self, group_id: str) -> None:
+        """从群时间线写入后调用；在事件循环里排一次摘要生成。非循环线程也能调
+        （群消息接口跑在线程池里），转给 TaskManager 自己的循环。"""
+        if group_id in self._team_summary_tasks:
+            return
+
+        def start() -> None:
+            if group_id in self._team_summary_tasks or not self._should_summarize_team(group_id):
+                return
+            try:
+                task = asyncio.create_task(self._generate_team_summary(group_id),
+                                           name=f"team-summary:{group_id}")
+            except RuntimeError:
+                return  # loop is gone: a restart can pick it up from the stored timeline
+            self._team_summary_tasks[group_id] = task
+
+            def done(fut: asyncio.Task) -> None:
+                if self._team_summary_tasks.get(group_id) is fut:
+                    self._team_summary_tasks.pop(group_id, None)
+
+            task.add_done_callback(done)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(start)
+            return
+        start()
+
+    async def _generate_team_summary(self, group_id: str) -> dict | None:
+        """一次无工具调用：通用成员按自己的模型/设置把游标前的活跃时间线压成
+        一份群聊摘要，连同游标写在群上。失败不落库，下一条消息还能重试。"""
+        summary = self.db.get_team_summary(group_id)
+        cursor = int(summary["through_id"]) if summary else 0
+        source, through, count = self.db.team_summary_source(group_id, cursor)
+        if not through or not source.strip():
+            return None
+        general = next((m for m in self.db.team_members(group_id, deleted=False) if not m["agent"]), None)
+        if general is None:
+            return None
+        general_session = self.db.get_session(general["id"])
+        anchor = self.db.one(
+            "SELECT * FROM tasks WHERE session_id = ? ORDER BY rowid DESC LIMIT 1", (general["id"],))
+        pieces = []
+        if summary and str(summary["text"] or "").strip():
+            pieces.append("<previous_summary>\n" + str(summary["text"]).strip() + "\n</previous_summary>")
+        pieces.append(f'<new_messages from_id="{cursor + 1}" through_id="{through}">\n'
+                      + source + "\n</new_messages>")
+        prompt = TEAM_SUMMARY_PROMPT.format(count=count, transcript="\n".join(pieces))
+        start_label = ""
+        if anchor is not None:
+            start_label = self._last_model_label(anchor, self.db.list_events(anchor["id"]))
+        if general_session is not None:
+            for field in ("model_id", "last_model_id"):
+                model_id = int(general_session.get(field) or 0)
+                pinned = self.db.get_model(model_id) if model_id else None
+                if pinned is not None:
+                    start_label = model_label(pinned)
+                    break
+        task = anchor or {"id": "", "session_id": general["id"]}
+        limit = resolve_call_limit_s(load_settings(self.db))
+        try:
+            text = await self.agent.one_shot(
+                task, lambda _type, _data: None, prompt, system=TEAM_SUMMARY_SYSTEM,
+                start_label=start_label, deadline_s=limit, max_tokens=TEAM_SUMMARY_MAX_TOKENS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("team summary generation failed for %s: %s: %s", group_id, type(e).__name__, e)
+            return None
+        text = (text or "").strip()
+        if not text:
+            log.warning("team summary generation returned no text for %s", group_id)
+            return None
+        try:
+            if not self.db.save_team_summary(group_id, text, through, count):
+                return None  # a newer generation already moved the cursor
+        except Exception as e:
+            # The group may have been hard-deleted while the model was answering.
+            log.warning("could not save the team summary for %s: %s: %s", group_id, type(e).__name__, e)
+            return None
+        info = self.db.team_summary_info(group_id)
+        if info:
+            self.publish_team_summary(group_id, info)
+        return self.db.get_team_summary(group_id)
+
+    def _push_group_event(self, event: dict) -> None:
+        """Push one event to the '*' stream (the group SSE), from any thread."""
+        def push() -> None:
+            for q in self._subs.get("*", ()):
+                try:
+                    q.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass  # a stalled panel connection must not block the group
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(push)
+            return
+        push()
+
+    def publish_team_summary(self, group_id: str, info: dict) -> None:
+        """摘要落库后推给群视图：时间线没有新行，但提示条要立刻出现。"""
+        self._push_group_event({"id": None, "task_id": None, "session_id": group_id,
+                                "ts": time.time(), "type": "team_summary", "data": info})
+
     def _settle_next_turn(self, session_id: str | None) -> None:
         """Let the session's oldest waiting turn go ahead, if nothing is in its way any more."""
         if not session_id:
@@ -499,6 +1024,12 @@ class TaskManager:
         continue if the selected agent has `subagents: true` (ADR 0116)."""
         receipts = ["rcpt_" + secrets.token_hex(8) for _ in specs]
         source = "subtask" if parent else "mcp"
+        # ADR 0122：群成员委派出去的子任务带上群归属，结束时结论回流群时间线。
+        # 嵌套委派沿用父任务 meta 里的同一个群 id。
+        team_group = ""
+        if parent:
+            team_group = _task_team_group(self.db, self.db.get_task(parent["id"]))
+        child_meta = {"team_group_id": team_group} if team_group else None
         # Every AgentTask works under the task settings (ADR 0035): the switches
         # of the conversation that started it are not handed down.
         for i, (receipt, spec) in enumerate(zip(receipts, specs)):
@@ -507,7 +1038,7 @@ class TaskManager:
             depends_on = [{"index": d, "id": receipts[d]} for d in spec["depends_on"]]
             agent = spec.get("agent", "")  # empty string = main agent (not inherited from parent)
             self.db.insert_task(receipt, spec["prompt"], cwd, caller, session_id, "task",
-                                None, depends_on, agent=agent)
+                                None, depends_on, meta=child_meta, agent=agent)
             self._session_of[receipt] = session_id
             self._publish(self.db.add_event(receipt, "status", {"status": "queued"}))
             if parent:
@@ -1004,6 +1535,30 @@ class TaskManager:
                     q.put_nowait(event)
                 except asyncio.QueueFull:
                     pass
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(push)
+            return
+        push()
+
+    def publish_team_message(self, group_id: str, row: dict) -> None:
+        """A row just written to a group's timeline (ADR 0121, ticket 05): pushed
+        to the group event stream, which subscribes to '*'. The event carries the
+        row's id, so a replay and the live copy of the same row deduplicate on
+        the client. Callable from any thread like `activity_changed` (the send
+        handler runs in a thread pool)."""
+        event = {"id": row["id"], "task_id": row.get("task_id") or None, "session_id": group_id,
+                 "ts": time.time(), "type": "team_message", "data": row}
+
+        def push() -> None:
+            for q in self._subs.get("*", ()):
+                try:
+                    q.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass  # a stalled panel connection must not block the group
 
         try:
             asyncio.get_running_loop()

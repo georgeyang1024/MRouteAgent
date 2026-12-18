@@ -466,7 +466,7 @@ def test_submit_tasks_description_lists_the_agents(state, layout, settings):
     assert text.startswith(plain)
     assert "code-reviewer" in text and "只读评审" in text
     assert "releaser" in text and "管发版" in text
-    assert "main agent" in text
+    assert "General agent" in text
     # without a cwd only the system agents are known
     assert "releaser" in advertised_descriptions(state.db)["submit_tasks"]
     assert "code-reviewer" not in advertised_descriptions(state.db)["submit_tasks"]

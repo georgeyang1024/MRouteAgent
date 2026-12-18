@@ -14,11 +14,11 @@ from mrouteagent_tui.view import SessionView, agent_model_text, agent_overview
 def test_status_bar_shows_the_agent_left_of_the_model():
     v = SessionView()
     v.model = "p/m"
-    assert v.status_text(True).startswith("Agent 主 agent · 模型 p/m")
+    assert v.status_text(True).startswith("Agent 通用 agent · 模型 p/m")
     v.session = {"agent": "reviewer"}
     assert v.status_text(True).startswith("Agent reviewer · 模型 p/m")
     v.agent = ""  # the main agent is stored as an empty name
-    assert "Agent 主 agent" in v.status_text(True)
+    assert "Agent 通用 agent" in v.status_text(True)
 
 
 def test_agent_overview_marks_the_current_one_and_shows_the_model():
@@ -32,11 +32,11 @@ def test_agent_overview_marks_the_current_one_and_shows_the_model():
     assert agent_model_text({"auto": "random"}) == "模型 随机"
     assert agent_model_text({"pin": "p/m"}) == "模型 p/m"
     text = agent_overview(items, "reviewer")
-    assert "* 主 agent" not in text
+    assert "* 通用 agent" not in text
     assert "* reviewer · 模型 自动：high" in text
     assert "  writer · 模型 p/m、项目 agent" in text
     assert "  gone · 文件已删除" in text
-    assert "* 主 agent" in agent_overview(items, "")
+    assert "* 通用 agent" in agent_overview(items, "")
 
 
 textual = pytest.importorskip("textual")
@@ -92,11 +92,11 @@ async def test_agent_command_lists_switches_and_goes_back(tmp_path):
         editor = app.query_one("#editor", Editor)
         status = lambda: str(app.query_one("#statusbar").content)  # noqa: E731
         lines = lambda: [b["text"] for b in app.view.blocks if b["kind"] == "system"]  # noqa: E731
-        assert "Agent 主 agent" in status()
+        assert "Agent 通用 agent" in status()
 
         editor.load_text("/agent")
         await pilot.press("enter")
-        assert "* 主 agent" in lines()[-1] and "* reviewer" not in lines()[-1]
+        assert "* 通用 agent" in lines()[-1] and "* reviewer" not in lines()[-1]
 
         editor.load_text("/agent reviewer")
         await pilot.press("enter")
@@ -110,7 +110,7 @@ async def test_agent_command_lists_switches_and_goes_back(tmp_path):
         editor.load_text("/agent main")
         await pilot.press("enter")
         assert svc.calls == ["reviewer", ""] and app.view.agent == ""
-        assert "Agent 主 agent" in status()
+        assert "Agent 通用 agent" in status()
 
         editor.load_text("/agent a b")
         await pilot.press("enter")
