@@ -1,6 +1,10 @@
 <script setup>
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 
+// Two root nodes (trigger + Teleport): without this the parent's class/style
+// would be dropped instead of landing on the trigger button.
+defineOptions({ inheritAttrs: false })
+
 const props = defineProps({
   modelValue: { type: [String, Number, Boolean], default: '' },
   options: { type: Array, default: () => [] },
@@ -125,6 +129,7 @@ onUnmounted(() => {
 <template>
   <button
     ref="triggerEl"
+    v-bind="$attrs"
     type="button"
     class="ui-select-trigger"
     :class="{ open, placeholder: !selected && placeholder }"
