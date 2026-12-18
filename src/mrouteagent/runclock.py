@@ -45,7 +45,7 @@ now: Callable[[], float] = _pick()
 
 
 class LimitClock:
-    """One turn's limit clock on the run clock (ADR 0103, 0123). `reset` starts
+    """One turn's limit clock on the run clock (ADR 0103, 0126). `reset` starts
     the limit over from now — when the task reads an appended caller message —
     and wakes whoever watches the hard backstop through `event`."""
 

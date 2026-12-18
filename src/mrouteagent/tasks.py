@@ -294,7 +294,7 @@ CONCLUDABLE_STATUSES = ("cancelled", "failed", "over_limit")
 # limit plus the longest a command may run.
 WRAP_UP_GRACE_S = 120.0
 # How long after its last end a final AgentTask can still be reopened by an
-# appended message (ADR 0123).
+# appended message (ADR 0126).
 REOPEN_MAX_AGE_S = 24 * 3600
 
 # Modes whose tasks are turns of a conversation: one at a time per session, in
@@ -363,7 +363,7 @@ class TaskManager:
         self._parent_of: dict[str, str] = {}  # child receipt -> parent receipt
         self._dependents: dict[str, set[str]] = {}  # receipt -> held tasks that wait for it
         self._cancelling: set[str] = set()  # running tasks already asked to stop
-        # Tasks reopened from a final state (ADR 0123): they start directly
+        # Tasks reopened from a final state (ADR 0126): they start directly
         # without waiting for a concurrency slot, and the turn that reopened
         # one takes it down when that turn ends while it is still unfinished.
         self._reopen_pending: dict[str, dict] = {}  # receipt -> info while the old runner exits
@@ -388,7 +388,7 @@ class TaskManager:
         self._loop = asyncio.get_running_loop()
         for row in self.db.all("SELECT id FROM tasks WHERE status = 'running'"):
             # Unread appended messages stay queued: a later send reopens the
-            # task and reads them along with the new message (ADR 0123).
+            # task and reads them along with the new message (ADR 0126).
             self._finish(row["id"], "failed", error=RESTART_REASON, reopen_unread=False)
         for row in self.db.all("SELECT id FROM tasks WHERE status = 'queued' ORDER BY created_at"):
             self._settle(row["id"])  # queues it, unless it still waits for other tasks
@@ -1139,7 +1139,7 @@ class TaskManager:
 
     async def wait(self, receipt: str, timeout: float) -> dict | None:
         """Wait until the task is final, or for `timeout` seconds. A task that
-        is reopened while being waited on (ADR 0123) is still waited for, not
+        is reopened while being waited on (ADR 0126) is still waited for, not
         returned in its renewed running state."""
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
@@ -1154,7 +1154,7 @@ class TaskManager:
 
     def send_message(self, receipt: str, message: str, sender: str = "",
                      parent: dict | None = None) -> tuple[dict, str]:
-        """Send an additional caller message to an AgentTask (ADR 0123).
+        """Send an additional caller message to an AgentTask (ADR 0126).
 
         A queued task reads it when it starts; a running task after its current
         step; a task that already ended is reopened with its full context. The
@@ -1187,7 +1187,7 @@ class TaskManager:
 
     def _set_owner(self, receipt: str, parent_id: str | None) -> None:
         """The turn that reopened a task owns it; an MCP caller (no parent)
-        detaches it from any earlier owner (ADR 0123)."""
+        detaches it from any earlier owner (ADR 0126)."""
         old = self._parent_of.pop(receipt, None)
         if old is not None:
             children = self._children.get(old)
@@ -1203,7 +1203,7 @@ class TaskManager:
 
     def _reopen(self, task: dict, parent_id: str | None = None) -> None:
         """Bring a final AgentTask back to running under its old receipt and
-        start a new run from its stored context (ADR 0123)."""
+        start a new run from its stored context (ADR 0126)."""
         receipt = task["id"]
         pending_old = receipt in self.running
         self.db.update_task(receipt, status="running", result=None, error=None, finished_at=None,
@@ -1222,7 +1222,7 @@ class TaskManager:
 
     def _start_direct(self, receipt: str) -> None:
         """Start a reopened task's run directly, bypassing the queue and the
-        concurrency count (per-model limits still apply, ADR 0123)."""
+        concurrency count (per-model limits still apply, ADR 0126)."""
         if self._stopping:
             return
         task = self.db.get_task(receipt)
@@ -1413,7 +1413,7 @@ class TaskManager:
         limit = max(1, int(self.db.get_setting("max_concurrency")))
         # A turn blocked in `wait` holds a runner but is idle: not counting it
         # keeps a slot free for the tasks it waits for. A reopened task runs
-        # directly and does not count against the limit either (ADR 0123).
+        # directly and does not count against the limit either (ADR 0126).
         idle = (self._waiting.keys() | self._unmetered) & self.running.keys()
         active = len(self.running) - len(idle)
         while self.queue and active < limit:
@@ -1475,14 +1475,14 @@ class TaskManager:
             self._cancel_children(receipt)
         if task is not None and (task.get("mode") or "task") in TURN_MODES:
             # A conversation turn manages what it reopened: unfinished ones go
-            # down with the turn when it ends, however it ends (ADR 0123).
+            # down with the turn when it ends, however it ends (ADR 0126).
             self._cancel_reopened_children(receipt)
         if not skip_pump:
             self._pump()
 
     def _cancel_reopened_children(self, parent: str) -> None:
         """Cancel the tasks this turn reopened that are still unfinished when
-        the turn ends (ADR 0123)."""
+        the turn ends (ADR 0126)."""
         children = self._reopened_children.pop(parent, None)
         if not children:
             return
@@ -1497,7 +1497,7 @@ class TaskManager:
 
     async def _wait_with_limit(self, coro, clock: runclock.LimitClock, timeout: float):
         """Run `coro` under the hard backstop on the run clock, watching the
-        clock for resets when appended messages restart the limit (ADR 0123)."""
+        clock for resets when appended messages restart the limit (ADR 0126)."""
         runner = asyncio.ensure_future(coro)
         reset = clock.event
         while True:
@@ -1532,7 +1532,7 @@ class TaskManager:
             return
         if reopened:
             # Its background shells died with the previous end; a reopened
-            # task starts with none (ADR 0123).
+            # task starts with none (ADR 0126).
             await bgshell.kill_session(task["session_id"])
         limit = self._time_limit(task)
         # The time limit is soft (ADR 0103): once it has passed, the agent lets
@@ -1615,7 +1615,7 @@ class TaskManager:
         if task is None:
             return
         if status == "cancelled":
-            # Cancelling still ends at once: unread messages are dropped (ADR 0123).
+            # Cancelling still ends at once: unread messages are dropped (ADR 0126).
             self.db.discard_queued_messages(receipt)
         # 结束时一并打上沟通标记（ADR 0063）：这时本轮用过的模型已全部记进 `models`。
         self.db.update_task(receipt, status=status, result=result, error=error, finished_at=time.time(),
@@ -1639,7 +1639,7 @@ class TaskManager:
             self._settle(dependent)  # starts it, or skips it when this task did not succeed
         self._settle_next_turn(task["session_id"])  # a message that waited behind this turn
         # A message that was sent while the task was still running but missed
-        # its last check reopens it right away, still owned by its turn (ADR 0123).
+        # its last check reopens it right away, still owned by its turn (ADR 0126).
         if reopen_unread and status != "cancelled" and self.db.count_queued_messages(receipt):
             current = self.db.get_task(receipt)
             if current is not None:

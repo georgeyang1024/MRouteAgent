@@ -383,7 +383,7 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
     section = db.get_setting(f"mode_prompt_{mode}") or DEFAULT_MODE_PROMPTS.get(mode, "")
     # The rules for appended caller messages are attached by code right after
     # the task mode paragraph, so mode text saved in the panel earlier carries
-    # them too (ADR 0123).
+    # them too (ADR 0126).
     if mode == "task":
         section = section.rstrip() + "\n\n" + CALLER_MESSAGE_RULES
     if "{mode}" not in template:
@@ -1084,7 +1084,7 @@ class Agent:
         OverLimit (ADR 0103). A compaction has no steps and ignores it.
         `resume` continues an AgentTask reopened from a final state: its
         history is already stored and the queued messages are the new input
-        (ADR 0123). `clock` is the run-clock time limit shared with the task
+        (ADR 0126). `clock` is the run-clock time limit shared with the task
         manager, so reading appended messages restarts it."""
         # The turn's clock starts here, the moment the task manager starts it
         # running (`started_at`): connecting its MCP servers and building its
@@ -1160,7 +1160,7 @@ class Agent:
         carried = [i for i in json.loads(task.get("attachments") or "[]") if isinstance(i, str)] if mode == "chat" else []
         if carried:
             user["_images"] = carried
-        # Task messages appended by the caller (ADR 0123): at the start a task
+        # Task messages appended by the caller (ADR 0126): at the start a task
         # reads whatever was queued while it waited, after its own instruction
         # (or, when it was reopened, after its stored history).
         appended: list[dict] = []
@@ -1308,7 +1308,7 @@ class Agent:
         failure reason once the turn is over its steps or its time, so a
         failed wrap-up still ends over the limit (ADR 0103). `clock` is the
         shared run-clock limit state: reading appended caller messages resets
-        it, together with the step budget (ADR 0123)."""
+        it, together with the step budget (ADR 0126)."""
         messages: list[dict] = box[0]
         if over is None:
             over = {}
@@ -1352,7 +1352,7 @@ class Agent:
         retry = {"used": 0}
         # A reopened task keeps its stats and prefers the last model it used,
         # so the prompt cache stays warm; when that model is unavailable the
-        # normal selection takes over (ADR 0123).
+        # normal selection takes over (ADR 0126).
         resume_last = ""
         if resume:
             labels = json.loads(task.get("models") or "[]")
@@ -1428,7 +1428,7 @@ class Agent:
         # A session limit of 0 lifts the cap; otherwise None or 0 falls back to
         # the system default for the mode.
         limit_steps = int(session_limit) if isinstance(session_limit, int) and session_limit > 0 or session_limit == 0 else int(settings["max_steps_chat" if mode == "chat" else "max_steps_task"] or 0)
-        steps_mark = stats["rounds"]  # the step budget starts over when messages are read (ADR 0123)
+        steps_mark = stats["rounds"]  # the step budget starts over when messages are read (ADR 0126)
         concluding = False
         wrap_up_asks = 0  # wrap-up calls answered with tool calls only (ADR 0103)
         wrap_up_prompt = ""  # the message that told the model to stop, once over the limit
@@ -1448,7 +1448,7 @@ class Agent:
         def drain_messages() -> bool:
             """Take every queued caller message at this step boundary: each becomes
             its own user message after the fixed marker, the step and time budgets
-            start afresh, and an over-limit wrap-up is cancelled (ADR 0123)."""
+            start afresh, and an over-limit wrap-up is cancelled (ADR 0126)."""
             nonlocal steps_mark, concluding, wrap_up_asks, wrap_up_prompt, wrap_up_text
             if mode != "task":
                 return False

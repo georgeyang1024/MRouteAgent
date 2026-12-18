@@ -134,7 +134,7 @@ class BadArguments(Exception):
 
 
 class TaskMessageError(Exception):
-    """An appended message cannot be sent to this task (ADR 0123); the message
+    """An appended message cannot be sent to this task (ADR 0126); the message
     goes back as the tool error."""
 
 

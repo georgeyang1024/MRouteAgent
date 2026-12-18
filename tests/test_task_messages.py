@@ -1,4 +1,4 @@
-"""Appended messages for AgentTasks and reopening ended ones (ADR 0123).
+"""Appended messages for AgentTasks and reopening ended ones (ADR 0126).
 
 `send_message(id, message)` queues a message for a queued or running task and
 reopens a final one; the message is delivered between steps as its own user
@@ -137,7 +137,7 @@ async def test_a_message_arriving_while_the_final_answer_is_written_keeps_the_ta
 
 async def test_messages_reset_the_step_budget(db, tmp_path):
     """A task that reached its step limit reads an appended message instead of
-    ending over its limit, and the step budget starts afresh (ADR 0123)."""
+    ending over its limit, and the step budget starts afresh (ADR 0126)."""
     add_model(db, "m")
     db.set_setting("max_steps_task", 1)
     fake = FakeLLM({"m": [
@@ -165,7 +165,7 @@ async def test_messages_reset_the_step_budget(db, tmp_path):
 
 async def test_messages_reset_the_time_limit(db, tmp_path):
     """The time limit starts over when the task reads a message, both the soft
-    limit of the loop and the hard backstop (ADR 0123)."""
+    limit of the loop and the hard backstop (ADR 0126)."""
     add_model(db, "m")
     db.set_setting("task_timeout_s", 0.25)
     holder = {}

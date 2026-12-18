@@ -444,7 +444,7 @@ TOOL_PARAM_DESCRIPTIONS = {
 }
 
 # The fixed marker every appended message carries in the task's context, and
-# the rule for handling it (ADR 0121, 0123). The rule is attached by code right
+# the rule for handling it (ADR 0121, 0126). The rule is attached by code right
 # after the task mode paragraph, not stored in the editable mode text, so mode
 # text saved in the panel before this feature still carries it.
 CALLER_MESSAGE_MARKER = "[Message from the caller]"

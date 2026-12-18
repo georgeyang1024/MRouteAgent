@@ -1812,7 +1812,7 @@ class Database:
         if "status" in fields:
             self._turn_moved(None, task_id)
 
-    # -- appended messages for an AgentTask (ADR 0123) -----------------------
+    # -- appended messages for an AgentTask (ADR 0126) -----------------------
     # One row per message the caller sends to a task: sender, content, time
     # and state (queued, read, discarded). Kept in the database so a restart
     # does not lose unread messages.
