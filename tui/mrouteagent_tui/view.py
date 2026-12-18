@@ -257,7 +257,7 @@ class SessionView:
         bits: list[str] = []
         # The agent comes before the model: the model may silently follow the
         # agent, so it is the agent that explains what the model is doing.
-        bits.append(f"Agent {self.agent or '主 agent'}")
+        bits.append(f"Agent {self.agent or '通用 agent'}")
         if self.model:
             bits.append(f"模型 {self.model}")
         if self.context_window:
@@ -421,8 +421,8 @@ def agent_model_text(model) -> str:
 def agent_overview(items: list[dict], current: str = "") -> str:
     """/agent's list: one line per available agent, '*' marking the current
     one (an empty `current` is the main agent)."""
-    lines = ["Agent（* 为当前会话，下一轮生效；/agent <名字> 切换，/agent main 切回主 agent）：",
-             f"{'*' if not current else ' '} 主 agent"]
+    lines = ["Agent（* 为当前会话，下一轮生效；/agent <名字> 切换，/agent main 切回通用 agent）：",
+             f"{'*' if not current else ' '} 通用 agent"]
     for item in items or []:
         name = str(item.get("name") or "")
         if not name or name == "main":  # 'main' is reserved for the main agent

@@ -102,6 +102,21 @@ def build_endpoint_url(base_url: str, protocol: str) -> str:
     return base + suffix
 
 
+def make_http_client() -> httpx.AsyncClient:
+    """The client a model call goes out on: keepalive connections are not
+    pooled, so every call opens its tunnel through the proxy exit that is
+    current now (the panel host's proxy switches exits from time to time, and
+    a pooled tunnel is a corpse waiting to be reused). A proxy environment
+    variable httpx cannot parse (`ALL_PROXY=socks://…`, which the proxy tool
+    exports but httpx only accepts as socks5://) would otherwise make every
+    client — and with it the whole service — fail to start: go out without
+    the environment's proxies instead."""
+    try:
+        return httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=0))
+    except ValueError:
+        return httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=0), trust_env=False)
+
+
 class LLMError(Exception):
     """One failed model call.
 
@@ -112,12 +127,18 @@ class LLMError(Exception):
     `status` is the HTTP status the provider answered with, when there was one:
     a 4xx/5xx is the provider's verdict on this call and is not retried on the
     same model (ADR 0102 revision). A timeout, a network error, an empty reply
-    or an error inside the stream carries no status and stays retryable."""
+    or an error inside the stream carries no status and stays retryable.
 
-    def __init__(self, message: str, *, timeout: bool = False, status: int | None = None):
+    `pool` marks a connection-pool exhaustion (httpx.PoolTimeout): the client
+    never granted a connection at all. The caller asks the client's owner to
+    rebuild it, because a wedged pool never clears by itself."""
+
+    def __init__(self, message: str, *, timeout: bool = False, status: int | None = None,
+                 pool: bool = False):
         super().__init__(message)
         self.timeout = timeout
         self.status = status
+        self.pool = pool
 
 
 def resolve_api_key(model: dict) -> str:
@@ -706,7 +727,7 @@ async def chat(
 
     own_client = client is None
     if own_client:
-        client = httpx.AsyncClient()
+        client = make_http_client()
     try:
         async with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
             if resp.status_code != 200:
@@ -737,6 +758,11 @@ async def chat(
                     continue
                 codec.feed(st, chunk, current_event)
     except httpx.TimeoutException as e:
+        if isinstance(e, httpx.PoolTimeout):
+            # No connection was ever granted: the pool itself is wedged (this
+            # is not a slow provider). Retryable, and the caller rebuilds the
+            # client so the next attempt starts on a fresh pool.
+            raise LLMError("connection pool exhausted (httpx.PoolTimeout)", timeout=True, pool=True) from e
         raise LLMError(f"no response within {first_timeout:g}s ({type(e).__name__})", timeout=True) from e
     except httpx.HTTPError as e:
         raise LLMError(f"network error: {type(e).__name__}: {e}") from e

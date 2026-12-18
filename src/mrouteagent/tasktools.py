@@ -63,7 +63,7 @@ def agents_note(cwd: str | None) -> str:
     if not lines:
         return ""
     return ("\n\nOptional agents for a task's `agent` parameter; leave `agent` out to run the task "
-            "with the main agent:\n" + "\n".join(lines))
+            "with the General agent:\n" + "\n".join(lines))
 
 
 def advertised_descriptions(db: Database, cwd: str | None = None) -> dict[str, str]:

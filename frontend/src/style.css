@@ -786,6 +786,12 @@ main.wide { max-width: none; padding: 0; }
 .conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px 20px; }
 .placeholder { margin: auto; text-align: center; max-width: 420px; }
 .conv-head { display: flex; gap: 10px; align-items: center; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+/* 详情头主块 + 成员返回按钮（ADR 0123）：返回在标题左侧，标题与工作目录共用同一条左对齐线 */
+.conv-head-main { min-width: 0; flex: 1; display: flex; align-items: center; gap: 4px; }
+.conv-head-text { min-width: 0; flex: 1; }
+/* 手机式圆形返回箭头 */
+.team-back { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 0 0 0 -4px; border-radius: 50%; color: var(--muted); text-decoration: none; }
+.team-back:hover { background: var(--secondary); color: var(--text); }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* No top padding here: in Chromium a sticky child of a scroll container with
    padding-top can never rise above the content-box top, so the pinned card
@@ -927,6 +933,9 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .composer .waiting { display: flex; flex-direction: column; gap: 4px; max-height: 120px; overflow: auto; padding: 6px 10px; border: 1px dashed var(--border); border-radius: 6px; }
 .composer .waiting-item { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .composer .waiting-item .ellipsis { flex: 1; min-width: 0; }
+/* 群待处理列表（票 06）：@ 标记挤在文本前面，窄窗口让文本省略 */
+.composer .team-queue .team-mentions { display: inline-flex; flex: none; gap: 4px; }
+.composer .team-queue .team-mention { color: var(--accent); font-size: 12px; }
 .composer-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .plus { position: relative; flex: none; }
 .plus-btn { width: 32px; height: 32px; padding: 0; border-radius: 50%; font-size: 16px; line-height: 1; }
@@ -1420,3 +1429,46 @@ button.thumb:hover { filter: brightness(0.94); }
 .agent-limits { border: 1px solid var(--border); border-radius: 8px; margin: 6px 0; }
 .agent-limits .hint { padding: 6px 12px 0; }
 .agent-limits .kv-row.limit-hit .kv-val { color: var(--warn); }
+
+/* agent 团队群时间线（票 02）：用户消息右对齐，成员回复左对齐带发言人；不画工具调用 */
+.team-timeline { max-width: 900px; margin: 0 auto; }
+.team-row { margin: 0 0 18px; }
+.team-row.team-user { display: flex; justify-content: flex-end; }
+.team-row.team-user .bubble.user { margin-left: 0; max-width: 85%; }
+.team-withdrawn { opacity: 0.6; border-style: dashed; }
+/* 群聊摘要（票 09）：时间线边界提示条，不替代旧消息气泡 */
+.team-summary { margin: 0 0 18px; padding: 8px 12px; border: 1px dashed var(--accent); border-radius: 8px; text-align: center; color: var(--muted); font-size: 0.9em; }
+.team-row.team-reply .bubble.assistant { max-width: 85%; }
+.team-speaker { margin-bottom: 4px; }
+.team-notice { text-align: left; margin: 8px 0; }
+/* 提示行统一卡片（ADR 0125）：左对齐署名 + 状态徽标；失败带错误色，进度为中性信息 */
+.team-row.team-cancelled { text-align: left; }
+.team-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 4px; align-items: baseline; }
+.team-row.team-notice { max-width: 85%; }
+.bubble.team-notice-bubble { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px;
+  background: var(--secondary); border: 1px solid var(--border); color: var(--muted); padding: 8px 12px; }
+.bubble.team-notice-bubble.cancelled { display: inline-flex; align-items: center; color: var(--text); padding: 6px 10px; }
+.bubble.team-notice-bubble.failed { background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 35%, transparent); color: var(--err); }
+.bubble.team-notice-bubble.progress { color: var(--muted); }
+.team-notice-text { min-width: 0; flex: 1 1 auto; }
+.team-notice-text .md, .team-notice-text p { margin: 0; }
+
+/* 成员栏（票 07 改版）：常驻详情头下、时间线外，点胶囊直接进成员会话；
+   在跑的成员转圈点、排队的成员灰点，不再有「打开对话」文字 */
+.team-head-members { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; max-width: 900px; width: 100%; margin: 0 auto; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.team-member, .team-member-link { text-decoration: none; }
+.team-member { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.team-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--border); }
+.team-dot.run { width: 10px; height: 10px; border: 2px solid var(--accent); border-top-color: transparent; background: transparent; animation: ui-spin 0.8s linear infinite; }
+.team-meta .spacer { flex: 1 1 auto; }
+
+/* 进行中的成员（票 05 改版）：时间线底部左侧一条像还没落定的回复，
+   成员署名＋三点动画，气泡里是尾巴/思考中打字机；不再是带框的运行卡 */
+.team-run-row .bubble.assistant { max-width: 85%; opacity: 0.92; }
+.team-run-row .team-speaker { display: flex; align-items: center; gap: 8px; }
+.team-run-row .badge.working { color: var(--muted); height: 16px; padding: 0; background: none; border: none; }
+.team-run-tail { color: var(--text); font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.team-run-tail .cursor { display: inline-block; margin-left: 1px; animation: blink 1s steps(2) infinite; }
+.modal.team-trace-modal { max-width: 1000px; width: calc(100vw - 32px); max-height: calc(100vh - 120px); overflow: auto; }
+.team-trace-result { max-width: 85%; margin-bottom: 12px; }
+.team-trace-loading { display: flex; align-items: center; gap: 6px; }

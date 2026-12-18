@@ -30,6 +30,43 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+-- Team messages (spec 0121): user messages and member replies in group chats.
+-- Each row is one message in a group conversation; user messages have kind='user',
+-- member replies have kind='reply' or kind='notice'. Speaker is the agent name.
+CREATE TABLE IF NOT EXISTS team_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'user',  -- 'user' | 'reply' | 'notice'
+  speaker TEXT NOT NULL DEFAULT '',   -- agent name (empty for user messages)
+  task_id TEXT NOT NULL DEFAULT '',   -- task id if from a member turn, else ''
+  text TEXT NOT NULL DEFAULT '',
+  withdrawn INTEGER NOT NULL DEFAULT 0,  -- 撤回后行保留，只把标记置 1（票 06）
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at);
+-- 接力队列（ADR 0121，票 04）：一条带有效点名的群消息一个 job，按 mentions 顺序
+-- 逐个派给成员。position 是下一个要派的下标；receipts 按 position 记已派发轮次，
+-- 监听用 task_id 反查它属于哪个 job（存库，可重启）。job 做完即删行。
+CREATE TABLE IF NOT EXISTS team_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL,  -- 群时间线 user 行的 id
+  mentions TEXT NOT NULL DEFAULT '[]',  -- JSON 列表，成员 agent 名（'' = 通用成员）
+  position INTEGER NOT NULL DEFAULT 0,
+  receipts TEXT NOT NULL DEFAULT '[]',  -- JSON 列表，与 mentions 同长的回执（未派为 ''）
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_jobs_group ON team_jobs(group_id, id);
+-- 群聊摘要（ADR 0121，票 09）：一群一行。through_id 是已摘要到的时间线 id，
+-- text 是注入成员用的摘要，count 是它覆盖的活跃行数（群视图据此提示）。
+-- 摘要文本留在群上，不写回 team_messages。
+CREATE TABLE IF NOT EXISTS team_summaries (
+  group_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  through_id INTEGER NOT NULL DEFAULT 0,
+  count INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS providers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -121,6 +158,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   flag TEXT NOT NULL DEFAULT '',
   ext_source TEXT NOT NULL DEFAULT '',
   ext_conversation TEXT NOT NULL DEFAULT '',
+  -- agent 团队（ADR 0121）：成员会话存群容器的 id；群容器自身为 ''。
+  team_id TEXT NOT NULL DEFAULT '',
+  team_seen INTEGER NOT NULL DEFAULT 0,
   options TEXT NOT NULL DEFAULT '{}',
   messages TEXT NOT NULL DEFAULT '[]',
   created_at REAL NOT NULL,
@@ -444,6 +484,13 @@ def run_schema(conn: sqlite3.Connection, script: str) -> None:
         raise
 
 
+# 一条群时间线行连同它那一轮的概要（票 03 起就在用，票 05 的单行读取复用同一份）。
+TEAM_MESSAGE_SELECT = (
+    "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, tm.withdrawn, "
+    "t.started_at, t.finished_at, t.status AS task_status, t.models, t.tool_calls "
+    "FROM team_messages tm LEFT JOIN tasks t ON t.id = tm.task_id")
+
+
 class Database:
     def __init__(self, path: str | Path):
         self.path = str(path)
@@ -533,6 +580,12 @@ class Database:
         # The mark status the user set by hand (ADR 0056): '', in_progress, follow_up, done, cancelled or cleared.
         if session_cols and "flag" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN flag TEXT NOT NULL DEFAULT ''")
+        # agent 团队（ADR 0121）：成员会话指向群容器的 id。
+        if session_cols and "team_id" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN team_id TEXT NOT NULL DEFAULT ''")
+        # 成员会话的群时间线已见游标（票 04）：只注入 id 大于它的 user/reply 行。
+        if session_cols and "team_seen" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN team_seen INTEGER NOT NULL DEFAULT 0")
         # The outside conversation an integration session belongs to (ADR 0057); '' for every other session.
         if session_cols and "ext_source" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN ext_source TEXT NOT NULL DEFAULT ''")
@@ -592,6 +645,35 @@ class Database:
         # The completion id each call was answered with, to match Magpie's request log (ADR 0105).
         if usage_cols and "response_id" not in usage_cols:
             self._conn.execute("ALTER TABLE model_usage ADD COLUMN response_id TEXT NOT NULL DEFAULT ''")
+
+        # Team messages table (spec 0121): add if missing for existing databases.
+        tm_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_messages)")]
+        if "id" not in tm_cols:
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS team_messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL DEFAULT 'user',
+              speaker TEXT NOT NULL DEFAULT '',
+              task_id TEXT NOT NULL DEFAULT '',
+              text TEXT NOT NULL DEFAULT '',
+              withdrawn INTEGER NOT NULL DEFAULT 0,
+              created_at REAL NOT NULL
+            )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at)")
+        if tm_cols and "withdrawn" not in tm_cols:
+            self._conn.execute("ALTER TABLE team_messages ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0")
+        tjob_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_jobs)")]
+        if "id" not in tjob_cols:
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS team_jobs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              group_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+              message_id INTEGER NOT NULL,
+              mentions TEXT NOT NULL DEFAULT '[]',
+              position INTEGER NOT NULL DEFAULT 0,
+              receipts TEXT NOT NULL DEFAULT '[]',
+              created_at REAL NOT NULL
+            )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS team_jobs_group ON team_jobs(group_id, id)")
         # A delivered turn's wall-clock time, which the "delivery" order ranks
         # by (ADR 0052); rows written before it carry 0 and stay out.
         delivery_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(model_delivery)")]
@@ -967,6 +1049,370 @@ class Database:
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.execute(f"UPDATE sessions SET {cols} WHERE id = ?", (*fields.values(), session_id))
 
+    # -- agent 团队群聊（ADR 0121） -----------------------------------------
+    # 群容器是一条 source='team' 的会话行；每个成员一条真实会话（ext_source='member'，
+    # team_id 指向群容器）。群时间线只存用户消息与成员最终回复。
+    def add_team_message(self, group_id: str, kind: str, speaker: str, task_id: str, text: str) -> int:
+        """群里的一条消息：用户消息 kind='user'（speaker 空）、成员回复 kind='reply'、
+        系统提示 kind='notice'。返回自增 id，供前端增量拉取。"""
+        row = self.one(
+            "INSERT INTO team_messages (group_id, kind, speaker, task_id, text, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            (group_id, kind, speaker, task_id, text, time.time()))
+        return int(row["id"])
+
+    def _team_item(self, row: dict) -> dict:
+        item = {k: row[k] for k in ("id", "kind", "speaker", "task_id", "text", "created_at")}
+        item["withdrawn"] = int(row["withdrawn"] or 0)
+        # status 供群视图把已取消的成员轮画成「已取消」标识（ADR 0123）；
+        # 轮次行被清理时 task 仍为 None，前端按兜底文案识别旧取消行。
+        item["task"] = ({"started_at": row["started_at"], "finished_at": row["finished_at"],
+                         "status": row["task_status"] or "",
+                         "models": row["models"], "tool_calls": row["tool_calls"]}
+                        if row["task_id"] else None)
+        return item
+
+    def list_team_messages(self, group_id: str, after: int = 0, limit: int = 0) -> list[dict]:
+        """群时间线；带 task_id 的行附上那一轮的 started_at/finished_at/models/tool_calls，
+        供群视图画回复气泡下的一行信息（耗时/模型/工具数）。轮次已被清理时为 None。
+        limit>0 时只取前 limit 行：群事件流的 backlog 按页拉（票 05）。"""
+        sql = (TEAM_MESSAGE_SELECT +
+               " WHERE tm.group_id = ? AND tm.id > ? ORDER BY tm.id")
+        params: list = [group_id, max(0, int(after))]
+        if limit:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [self._team_item(row) for row in self.all(sql, params)]
+
+    def team_message(self, group_id: str, message_id: int) -> dict | None:
+        """一条群时间线行（带同一份一轮信息）：写完行就地取它推给实时流（票 05）。"""
+        row = self.one(TEAM_MESSAGE_SELECT + " WHERE tm.group_id = ? AND tm.id = ?",
+                       (group_id, message_id))
+        return self._team_item(row) if row else None
+
+    def team_active_tasks(self, group_id: str) -> list[dict]:
+        """成员会话当前 queued/running 的轮：一个成员一条（有在跑的取在跑的，
+        都在排队时取最早那条 = 下一个开跑的）。队列位由调用方按内存队列补。"""
+        rows = self.all(
+            "SELECT t.id, t.session_id, t.status, t.mode, t.started_at, t.created_at "
+            "FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND s.deleted_at IS NULL "
+            "AND t.status IN ('queued', 'running') ORDER BY t.created_at, t.rowid",
+            (group_id,))
+        best: dict[str, dict] = {}
+        for row in rows:
+            current = best.get(row["session_id"])
+            if current is None or (current["status"] != "running" and row["status"] == "running"):
+                best[row["session_id"]] = row
+        return list(best.values())
+
+    def team_members(self, group_id: str, deleted: bool | None = None) -> list[dict]:
+        """群里的成员会话（建群顺序即通用 agent 在前）；deleted=None 全部（级联删除用），
+        False 只看在世的。"""
+        sql = "SELECT id, agent, deleted_at, team_id, team_seen FROM sessions WHERE team_id = ?"
+        if deleted is False:
+            sql += " AND deleted_at IS NULL"
+        return self.all(sql + " ORDER BY created_at, id", (group_id,))
+
+    def purge_team_messages(self, group_id: str) -> None:
+        self.execute("DELETE FROM team_messages WHERE group_id = ?", (group_id,))
+
+    def add_team_job(self, group_id: str, message_id: int, mentions: list[str]) -> int:
+        """一条带有效点名的群消息建一个接力 job；position 从 0 开始，回执同步占位。"""
+        receipts = [""] * len(mentions)
+        row = self.one(
+            "INSERT INTO team_jobs (group_id, message_id, mentions, receipts, created_at) "
+            "VALUES (?, ?, ?, ?, ?) RETURNING id",
+            (group_id, message_id, json.dumps(mentions, ensure_ascii=False), json.dumps(receipts), time.time()))
+        return int(row["id"])
+
+    def _team_job_items(self, rows: list[dict]) -> list[dict]:
+        for row in rows:
+            row["mentions"] = json.loads(row["mentions"] or "[]")
+            row["receipts"] = json.loads(row["receipts"] or "[]")
+        return rows
+
+    def team_jobs_for_group(self, group_id: str) -> list[dict]:
+        """群上所有未完成 job（按创建顺序）；JSON 列解开成列表，调用方只读不改。"""
+        return self._team_job_items(
+            self.all("SELECT * FROM team_jobs WHERE group_id = ? ORDER BY id", (group_id,)))
+
+    def team_jobs_for_message(self, group_id: str, message_id: int) -> list[dict]:
+        """某条群消息还没跑完的接力 job（撤回时按消息删除、插话时找当前回执）。"""
+        return self._team_job_items(self.all(
+            "SELECT * FROM team_jobs WHERE group_id = ? AND message_id = ? ORDER BY id",
+            (group_id, message_id)))
+
+    def delete_team_jobs(self, group_id: str, message_id: int | None = None) -> int:
+        """删掉群（或其中一条消息）的全部未完成 job：终态监听器反查不到 job，
+        就不会再往下一位派发。返回删掉的行数。"""
+        sql = "DELETE FROM team_jobs WHERE group_id = ?"
+        params: list = [group_id]
+        if message_id is not None:
+            sql += " AND message_id = ?"
+            params.append(message_id)
+        with self._lock:
+            return self._conn.execute(sql, params).rowcount
+
+    def team_unfinished_tasks(self, group_id: str) -> list[dict]:
+        """群里所有成员会话未完成的轮（running 与 queued），按入队顺序。"""
+        return self.all(
+            "SELECT t.id, t.session_id, t.mode, t.status, t.created_at "
+            "FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND t.status IN ('queued', 'running') ORDER BY t.rowid",
+            (group_id,))
+
+    def team_tasks_for_message(self, group_id: str, message_id: int) -> list[dict]:
+        """一条群消息派出的未完成轮：回执写在任务 meta 的 team_message_id 上，
+        单点名没有 job 也查得到（票 04 派发时一直在写这个字段）。"""
+        return self.all(
+            "SELECT t.id, t.session_id, t.mode, t.status, t.created_at "
+            "FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND t.status IN ('queued', 'running') "
+            "AND json_valid(t.meta) AND CAST(json_extract(t.meta, '$.team_message_id') AS INTEGER) = ? "
+            "ORDER BY t.rowid", (group_id, message_id))
+
+    def team_pending_messages(self, group_id: str) -> list[dict]:
+        """待处理消息：未撤回的群 user 行，且还有在跑/排队轮或未完成 job。"""
+        return self.all(
+            "SELECT tm.id, tm.text, tm.created_at FROM team_messages tm "
+            "WHERE tm.group_id = ? AND tm.kind = 'user' AND tm.withdrawn = 0 "
+            "AND (EXISTS (SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "  WHERE s.team_id = tm.group_id AND t.status IN ('queued', 'running') "
+            "  AND json_valid(t.meta) AND CAST(json_extract(t.meta, '$.team_message_id') AS INTEGER) = tm.id) "
+            "  OR EXISTS (SELECT 1 FROM team_jobs j WHERE j.group_id = tm.group_id "
+            "  AND j.message_id = tm.id)) ORDER BY tm.id", (group_id,))
+
+    def withdraw_team_message(self, group_id: str, message_id: int) -> bool:
+        """在群时间线上标记撤回；行保留，返回是否真的改了这一行。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE team_messages SET withdrawn = 1 WHERE group_id = ? AND id = ? "
+                "AND kind = 'user' AND withdrawn = 0", (group_id, message_id))
+            return cur.rowcount > 0
+
+    def set_team_job_receipt(self, job_id: int, position: int, receipt: str) -> None:
+        """派发成功时立刻记下该位置的回执（终态监听靠它反查 job；票 04）。"""
+        with self._lock:
+            row = self.one("SELECT receipts FROM team_jobs WHERE id = ?", (job_id,))
+            if row is None:
+                return
+            receipts = json.loads(row["receipts"] or "[]")
+            if 0 <= position < len(receipts):
+                receipts[position] = receipt
+                self._conn.execute("UPDATE team_jobs SET receipts = ? WHERE id = ?",
+                                   (json.dumps(receipts), job_id))
+
+    def team_job_for_receipt(self, group_id: str, receipt: str) -> dict | None:
+        """按成员轮的回执反查它属于哪个 job；不靠内存字典，重启后表也在。
+        回执在派发时（而非终态时）就写进了 receipts，所以这里查得到。"""
+        for job in self.team_jobs_for_group(group_id):
+            if receipt in job["receipts"]:
+                return job
+        return None
+
+    def advance_team_job(self, job_id: int, receipt: str) -> dict | None:
+        """成员轮终态时把 job 的 position 前移（回执已在派发时写入）；下一成员由
+        调用方派发。race（同一回执的两个终态事件）由 position 条件挡住：回执的
+        下标不等于当前 position 说明已推进过，返回 None。"""
+        with self._lock:
+            row = self.one("SELECT * FROM team_jobs WHERE id = ?", (job_id,))
+            if row is None:
+                return None
+            mentions = json.loads(row["mentions"] or "[]")
+            receipts = json.loads(row["receipts"] or "[]")
+            position = int(row["position"])
+            if position >= len(mentions) or position >= len(receipts) or receipts[position] != receipt:
+                return None
+            if position + 1 >= len(mentions):
+                self._conn.execute("DELETE FROM team_jobs WHERE id = ?", (job_id,))
+                next_position = None
+            else:
+                self._conn.execute(
+                    "UPDATE team_jobs SET position = ? WHERE id = ?", (position + 1, job_id))
+                next_position = position + 1
+            return {"id": job_id, "group_id": row["group_id"], "message_id": row["message_id"],
+                    "mentions": mentions, "next_position": next_position,
+                    "next_agent": mentions[next_position] if next_position is not None else None}
+
+    # -- 成员会话广播（ADR 0122） ----------------------------------------
+    # 群上下文不再在每轮派发时临时拼一段注入文本，而是作为一条带 _team_broadcast
+    # 标记的 user 消息真正落进成员会话的历史。这样成员被直接打开时上下文也在，
+    # 且旧内容只存一次；team_seen 是"这条历史读到哪"的持久游标。
+    def team_context(self, group_id: str, after: int) -> tuple[str, int]:
+        """兼容取数口：群增量的 (文本, 已见最大 id)，供测试与只读诊断用。
+        新的落史路径走 team_broadcast + append_team_broadcast（ADR 0122）。"""
+        payload = self.team_broadcast(group_id, after)
+        return payload["text"], payload["seen"]
+
+    def team_broadcast(self, group_id: str, after: int, before: int | None = None,
+                       skip_speaker: str | None = None) -> dict:
+        """成员还没见过的群增量，用于写进它的会话历史。
+
+        `before` 是当前正在派发的群消息 id：那条消息本身就是本轮指令，不能
+        再广播一遍；但接力时晚于它的上一位回复要照常带上。`skip_speaker`
+        跳过成员自己已写在自己历史里的回复/错误行，游标照样推进。
+        票 09 的摘要仍覆盖旧区间；返回值带 ids 供撤回级联，seen 供推进游标。"""
+        from .tasks import TEAM_BROADCAST_LIMIT  # 常量只在此处定义（避免循环导入）
+        lower = max(0, int(after))
+        summary = self.get_team_summary(group_id)
+        through = int(summary["through_id"]) if summary else 0
+        prefix = ""
+        if summary and lower < through and str(summary["text"] or "").strip():
+            prefix = (f"[群聊摘要：覆盖前 {int(summary['count'])} 条消息]\n"
+                      f"{str(summary['text']).strip()}\n")
+        sql = ("SELECT id, kind, speaker, text FROM team_messages "
+               "WHERE group_id = ? AND id > ? AND withdrawn = 0 ORDER BY id")
+        rows = self.all(sql, (group_id, max(lower, through)))
+        if before is not None:
+            rows = [r for r in rows if r["id"] != int(before)]
+        if skip_speaker is not None:
+            rows = [r for r in rows if not (
+                r["kind"] in ("reply", "notice") and r["speaker"] == skip_speaker)]
+        rendered = [(r["id"], self._team_context_line(r)) for r in rows]
+        ids = [row_id for row_id, _ in rendered]
+        total = sum(len(line) for _, line in rendered)
+        omitted = 0
+        while len(rendered) > 1 and total > TEAM_BROADCAST_LIMIT:
+            _, line = rendered.pop(0)
+            total -= len(line)
+            ids.pop(0)
+            omitted += 1
+        # 每一段都记着来源行 id：撤回其中一行时只删这一段，别的行仍留在历史里。
+        parts = [{"id": 0, "text": prefix}] if prefix else []
+        if omitted:
+            note = f"（更早的群聊消息已省略 {omitted} 条"
+            note += ("；更早部分见群聊摘要" if prefix else "") + "）\n"
+            parts.append({"id": -1, "text": note})
+        parts += [{"id": row_id, "text": line} for row_id, line in rendered]
+        text = "".join(p["text"] for p in parts)
+        seen = max(lower, through, *(ids or [0]))
+        if before is not None:
+            seen = max(seen, int(before))
+        return {"text": text.strip(), "seen": seen, "ids": ids,
+                "summary_through": through if prefix else 0, "parts": parts}
+
+    def append_team_broadcast(self, session_id: str, payload: dict) -> bool:
+        """把一份群增量落进成员会话历史（role=user 的转发行，不进系统提示词）。
+        返回是否真的写了文本；只推进游标也算一次成功调用。"""
+        with self._lock:
+            row = self.one("SELECT messages, team_id, team_seen, deleted_at FROM sessions WHERE id = ?",
+                           (session_id,))
+            if not row or not row["team_id"] or row["deleted_at"]:
+                return False
+            seen = max(int(payload.get("seen") or 0), int(row["team_seen"] or 0))
+            text = str(payload.get("text") or "")
+            fields = {"team_seen": seen}
+            if text:
+                messages = json.loads(row["messages"] or "[]")
+                messages.append({"role": "user", "content": "【群聊上下文·广播】\n" + text,
+                                 "_team_broadcast": payload.get("ids") or [],
+                                 "_team_broadcast_parts": payload.get("parts") or [],
+                                 "_team_summary_through": payload.get("summary_through") or 0})
+                fields["messages"] = json.dumps(messages, ensure_ascii=False)
+            self.update_session(session_id, **fields)
+            return bool(text)
+
+    def drop_team_broadcast(self, group_id: str, message_id: int) -> int:
+        """撤回群消息时，从成员历史的广播消息里只删这一行对应的段落；
+        同条广播里的其它行继续留着。没有分段信息的旧广播整条删除。
+        模型在已开始的那一轮里读过的文本无法收回（ADR 0122 的限制）。
+        返回改动的消息条数。"""
+        with self._lock:
+            changed = 0
+            for member in self.team_members(group_id, deleted=None):
+                row = self.get_session(member["id"])
+                if row is None:
+                    continue
+                messages = json.loads(row["messages"] or "[]")
+                out: list[dict] = []
+                touched = False
+                for msg in messages:
+                    if message_id not in (msg.get("_team_broadcast") or []):
+                        out.append(msg)
+                        continue
+                    touched = True
+                    parts = [p for p in (msg.get("_team_broadcast_parts") or [])
+                             if p.get("id") != message_id]
+                    if not parts:
+                        continue
+                    kept = dict(msg)
+                    kept["_team_broadcast"] = [p["id"] for p in parts if int(p.get("id") or 0) > 0]
+                    kept["_team_broadcast_parts"] = parts
+                    kept["content"] = ("【群聊上下文·广播】\n" +
+                                        "".join(str(p.get("text") or "") for p in parts).strip())
+                    out.append(kept)
+                if touched:
+                    self.update_session(member["id"],
+                                        messages=json.dumps(out, ensure_ascii=False))
+                    changed += 1
+            return changed
+
+    @staticmethod
+    def _team_context_line(row: dict) -> str:
+        speaker = row["speaker"] or "通用 agent"
+        if row["kind"] == "user":
+            label = "用户"
+        elif row["kind"] == "notice":
+            # notice 也可能是「已启动子任务」这样的进度提示，不一律说成出错。
+            label = f"成员 {speaker} 的提示"
+        else:
+            label = f"成员 {speaker}"
+        return f"[{label}] {row['text']}\n"
+
+    def _active_team_rows(self, group_id: str, after: int = 0) -> list[dict]:
+        """时间线上还算活跃内容的行：未撤回的 user/reply，按 id 排。"""
+        return self.all(
+            "SELECT id, kind, speaker, text FROM team_messages "
+            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') AND withdrawn = 0 ORDER BY id",
+            (group_id, max(0, int(after))))
+
+    def team_timeline_stats(self, group_id: str, after: int = 0) -> dict:
+        """活跃内容的字符数、行数与最大 id（票 09 的触发判定）；after 之后
+        只算那一段，用来判断摘要之后又攒了多少新内容。"""
+        row = self.one(
+            "SELECT COALESCE(SUM(LENGTH(text)), 0) AS chars, COUNT(*) AS count, "
+            "COALESCE(MAX(id), 0) AS last_id FROM team_messages "
+            "WHERE group_id = ? AND id > ? AND kind IN ('user', 'reply') AND withdrawn = 0",
+            (group_id, max(0, int(after))))
+        return {"chars": int(row["chars"]), "count": int(row["count"]),
+                "last_id": int(row["last_id"])}
+
+    def team_summary_source(self, group_id: str, after: int = 0) -> tuple[str, int, int]:
+        """给摘要生成器的原文：(带发言人的文本, 末行 id, 行数)。"""
+        rows = self._active_team_rows(group_id, after)
+        return ("".join(self._team_context_line(r) for r in rows),
+                max((r["id"] for r in rows), default=0), len(rows))
+
+    def get_team_summary(self, group_id: str) -> dict | None:
+        """群上那一份摘要（含文本）。没有摘要时 None；建群后随群删除一起消失。"""
+        return self.one("SELECT group_id, through_id, count, text, created_at "
+                        "FROM team_summaries WHERE group_id = ?", (group_id,))
+
+    def team_summary_info(self, group_id: str) -> dict | None:
+        """给群视图的摘要提示信息：不把摘要正文发给前端，只给边界与覆盖条数。"""
+        row = self.get_team_summary(group_id)
+        if row is None:
+            return None
+        return {"through_id": int(row["through_id"]), "count": int(row["count"]),
+                "created_at": row["created_at"]}
+
+    def save_team_summary(self, group_id: str, text: str, through_id: int, count: int) -> bool:
+        """保存/更新群摘要。游标只会前进：晚到的一次旧生成不能覆盖更新的摘要。
+        返回是否真的写入。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT through_id FROM team_summaries WHERE group_id = ?", (group_id,)).fetchone()
+            if row is not None and int(row["through_id"]) > int(through_id):
+                return False
+            self._conn.execute(
+                "INSERT INTO team_summaries(group_id, through_id, count, text, created_at) "
+                "VALUES(?, ?, ?, ?, ?) ON CONFLICT(group_id) DO UPDATE SET "
+                "through_id = excluded.through_id, count = excluded.count, text = excluded.text, "
+                "created_at = team_summaries.created_at",
+                (group_id, int(through_id), int(count), text, time.time()))
+            return True
+
     # -- system prompt versions and snapshots (ADR 0110) --------------------
     # The prompt a session's turns use is a stored version of the composed
     # prompt, refreshed when the cache is gone anyway: a session without a
@@ -1115,12 +1561,14 @@ class Database:
             "s.ext_source, s.ext_conversation, COALESCE(c.source_name, '') AS ext_source_name "
             "FROM sessions s LEFT JOIN integration_conversations c "
             "ON c.source = s.ext_source AND c.conversation = s.ext_conversation "
-            "WHERE s.deleted_at IS NOT NULL ORDER BY s.deleted_at DESC LIMIT ? OFFSET ?",
+            "WHERE s.deleted_at IS NOT NULL AND s.team_id = '' "
+            "ORDER BY s.deleted_at DESC LIMIT ? OFFSET ?",
             (limit, offset),
         )
 
     def count_trash(self) -> int:
-        return self.one("SELECT COUNT(*) AS n FROM sessions WHERE deleted_at IS NOT NULL")["n"]
+        # 成员会话不单独进回收站：随群容器一起级联（ADR 0121）。
+        return self.one("SELECT COUNT(*) AS n FROM sessions WHERE deleted_at IS NOT NULL AND team_id = ''")["n"]
 
     def list_session_events(self, session_id: str, after: int = 0, limit: int = 500) -> list[dict]:
         # Cap a single fetch so a long session cannot pull the whole trace at once;

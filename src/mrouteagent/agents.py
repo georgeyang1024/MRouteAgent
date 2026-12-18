@@ -13,7 +13,7 @@
 与 skills._levels 一致，home 不算），系统 agent 在 ``<数据目录>/agents/``；
 项目同名优先。一个位置最多 50 个，与 Skill 上限一致。
 
-这是唯一的新接缝：四个位置的装配都改调 :func:`resolve`；主 agent 不选 agent
+这是唯一的新接缝：四个位置的装配都改调 :func:`resolve`；通用 agent 不选 agent
 时走 agent.py 原路径，不经这里。状态全部从参数传入（settings 快照、系统 MCP
 名单等），本模块不做 IO 之外的决定。
 """
@@ -72,7 +72,7 @@ SYSTEM_AGENTS_ROOT: str | None = None
 
 class AgentError(Exception):
     """agent 配置不能用于一轮：文件缺失、YAML 有误或内容越界。消息写明是
-    哪个 agent、错在哪；该轮失败、不退回主 agent（悄悄放宽权限）。"""
+    哪个 agent、错在哪；该轮失败、不退回通用 agent（悄悄放宽权限）。"""
 
 
 def system_agents_dir() -> str:
@@ -89,7 +89,7 @@ def name_problem(name: str) -> str:
     """文件名不合命名规则的原因（小写字母数字-_、字母数字开头、≤64、main 保留）；
     合规返回空串。"""
     if name in RESERVED_NAMES:
-        return "名字 main 保留给主 agent"
+        return "名字 main 保留给通用 agent"
     if not NAME_RE.match(name):
         return "名字只能用小写字母、数字、-、_，以字母或数字开头，最长 64 个字符"
     return ""
@@ -241,7 +241,7 @@ def available(cwd: str, system_dir: str | None = None) -> list[dict]:
 
 
 def check_selection(name, cwd: str) -> str:
-    """设置页选中项的校验：空＝主 agent；否则名字合规、文件存在且内容有效。
+    """设置页选中项的校验：空＝通用 agent；否则名字合规、文件存在且内容有效。
     有问题抛 AgentError，调用方（面板接口）翻成 400；这里不替人改选别的 agent。"""
     name = str(name or "").strip()
     if not name:
@@ -296,7 +296,7 @@ _CHAT_SWITCHES = {
     "system": "default_session_system",
     "schedules": "default_session_schedules",
     "tasks": "default_session_tasks",
-    "subagents": "default_session_tasks",  # 主 agent 的委派开关就是任务工具开关
+    "subagents": "default_session_tasks",  # 通用 agent 的委派开关就是任务工具开关
     "bash_bg": "default_session_bash_bg",
     "modify_exec": "default_session_modify_exec",
     "project_instructions": "default_session_project_instructions",
@@ -571,7 +571,7 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
     out["switches"] = switches
 
     # 系统上限收口：没配地址的生成服务，任何 agent 都拿不到；agent 自己定义
-    # 了的才有「有提示」（系统配置本来就开着的，和主 agent 一样只是不装工具）。
+    # 了的才有「有提示」（系统配置本来就开着的，和通用 agent 一样只是不装工具）。
     for key, ready, label in (("image_gen", image_gen_ready, "图片"), ("video_gen", video_gen_ready, "视频")):
         if switches.get(key) and not ready:
             switches[key] = False

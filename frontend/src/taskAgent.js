@@ -19,7 +19,7 @@ export function taskFilterQuery({ status = '', q = '', agent = '', limit, offset
  * 选项文本带图标与来源，缺失或有误的 agent 用 ⚠ 标出，不能当成正常 agent 选。 */
 export function agentOptions(items, labels = {}) {
   const all = labels.all || 'All agents'
-  const main = labels.main || '🤖 Main agent'
+  const main = labels.main || '🤖 General agent'
   const project = labels.project || 'Project'
   const system = labels.system || 'System'
   const broken = labels.broken || '⚠'
@@ -48,7 +48,7 @@ export function agentOptions(items, labels = {}) {
 export function taskAgentView(task, labels = {}) {
   const name = String(task?.agent || '')
   if (!name) {
-    return { text: labels.main || '🤖 Main agent', cls: 'muted', title: labels.mainHint || '' }
+    return { text: labels.main || '🤖 General agent', cls: 'muted', title: labels.mainHint || '' }
   }
   const brief = task?.agent_brief || {}
   if (['missing', 'error'].includes(brief.status)) {

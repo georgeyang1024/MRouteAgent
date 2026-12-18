@@ -24,10 +24,10 @@ test('agentOptions: all + main first, then agents with icon and source', () => {
   const opts = agentOptions([
     { name: 'reviewer', icon: '🔍', source: 'system', status: 'ok', description: 'read-only' },
     { name: 'tester', icon: '🧪', source: 'project', status: 'ok', description: 'smoke tests' },
-  ], { all: 'All agents', main: '🤖 Main agent', project: 'Project', system: 'System' })
+  ], { all: 'All agents', main: '🤖 General agent', project: 'Project', system: 'System' })
   assert.deepEqual(opts.slice(0, 2).map((o) => o.value), ['', 'main'])
   assert.equal(opts[0].label, 'All agents')
-  assert.equal(opts[1].label, '🤖 Main agent')
+  assert.equal(opts[1].label, '🤖 General agent')
   assert.equal(opts[2].label, '🔍 reviewer')
   assert.match(opts[2].title, /read-only.*System/)
   assert.equal(opts[3].label, '🧪 tester')
@@ -45,8 +45,8 @@ test('agentOptions: missing or invalid agents are marked, not shown as normal', 
 })
 
 test('taskAgentView: main agent is explicit and muted, never mixed with broken', () => {
-  const main = taskAgentView({ agent: '' }, { main: '🤖 Main agent', mainHint: 'no agent' })
-  assert.deepEqual(main, { text: '🤖 Main agent', cls: 'muted', title: 'no agent' })
+  const main = taskAgentView({ agent: '' }, { main: '🤖 General agent', mainHint: 'no agent' })
+  assert.deepEqual(main, { text: '🤖 General agent', cls: 'muted', title: 'no agent' })
   const ok = taskAgentView({ agent: 'reviewer', agent_brief: { status: 'ok', icon: '🔍', description: 'read-only' } })
   assert.deepEqual(ok, { text: '🔍 reviewer', cls: '', title: 'read-only' })
 })

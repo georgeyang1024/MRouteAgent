@@ -728,7 +728,7 @@ class ChatApp(App):
         /agent main goes back to the main agent (spec 0116 §9). The service
         applies the agent's model silently, so the session is re-read."""
         if len(args) > 1:
-            self._render(self.view.note("用法：/agent 列出；/agent <名字> 切换；/agent main 切回主 agent"))
+            self._render(self.view.note("用法：/agent 列出；/agent <名字> 切换；/agent main 切回通用 agent"))
             return
         if not args:
             try:
@@ -758,7 +758,7 @@ class ChatApp(App):
             pass  # the local switch stands; a later stream event re-reads it
         self._refresh_status()
         self._render(self.view.note(
-            f"已切回主 agent，下一轮生效。" if not name else f"已切换到 {name}，下一轮生效。"))
+            f"已切回通用 agent，下一轮生效。" if not name else f"已切换到 {name}，下一轮生效。"))
 
     async def action_cancel_turn(self) -> None:
         """Escape: stop the running turn."""
