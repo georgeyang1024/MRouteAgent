@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
   teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunByMessage,
-  teamStreamApply, teamSummaryView, teamTaskMessageId, teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
+  teamRunningMembers, teamStreamApply, teamSummaryView, teamTaskMessageId, teamTracePaths, teamTraceResult,
+  teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'General agent', icon: '🤖' },
@@ -266,6 +267,47 @@ test('teamRunByMessage maps running messages to their runner and queued members'
   const bare = teamRunByMessage(state, members, { general: '通用 agent' }).get(7)
   assert.equal(bare.runner, null)
   assert.deepEqual(teamRunByMessage(null), new Map())
+})
+
+test('teamRunningMembers shows running members not covered by a pending message row', () => {
+  const members = [
+    { session_id: 'g0', agent: '', icon: '🤖' },
+    { session_id: 's1', agent: 'writer', name: '📝 writer', icon: '📝' },
+    { session_id: 's2', agent: 'reviewer', name: '🔍 reviewer', icon: '🔍' },
+  ]
+  const state = {
+    queue: [{ id: 7, status: 'running', task_ids: ['rcpt_1'] }],
+    members: [
+      { session_id: 's1', agent: 'writer', task: { id: 'rcpt_1', status: 'running' } }, // 已在消息行里
+      { session_id: 's2', agent: 'reviewer', task: { id: 'rcpt_2', status: 'running' } }, // 成员 @ 接力触发
+      { session_id: 'g0', agent: '', task: { id: 'rcpt_3', status: 'queued' } },
+      { session_id: 's3', agent: 'idle', task: null },
+    ],
+    tails: { s2: { content: 'working', reasoning: '' } },
+  }
+  const runs = teamRunningMembers(state, members, { general: '通用 agent' })
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].session_id, 's2')
+  assert.equal(runs[0].name, '🔍 reviewer')
+  assert.equal(runs[0].icon, '🔍')
+  assert.deepEqual(runs[0].tail, { content: 'working', reasoning: '' })
+  assert.deepEqual(teamRunningMembers(null), [])
+  assert.deepEqual(teamRunningMembers({ members: [{ session_id: 's1', agent: 'writer',
+    task: { id: 'r', status: 'running' } }] }, []).map((x) => x.name), ['writer'])
+})
+
+test('member display_name is shown in rows, entries and queue mentions', () => {
+  const members = [
+    { session_id: 'g0', agent: '', icon: '🤖' },
+    { session_id: 's1', agent: 'analyst', name: 'analyst', display_name: '数据分析师', icon: '📊' },
+  ]
+  const rows = teamRows([{ id: 1, kind: 'reply', speaker: 'analyst', text: '好了' }], members, { general: '通用' })
+  assert.equal(rows[0].name, '数据分析师')
+  assert.equal(rows[0].icon, '📊')
+  assert.equal(teamMemberEntries(members, { general: '通用' })[1].name, '数据分析师')
+  const queue = teamQueueView({ queue: [{ id: 3, text: '@analyst 来', mentions: ['analyst'], status: 'queued' }] },
+    members, { general: '通用' })
+  assert.deepEqual(queue[0].mentions, ['数据分析师'])
 })
 
 // -- 票 06：停止与队列控制 ---------------------------------------------------

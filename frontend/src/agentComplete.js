@@ -63,6 +63,20 @@ export function applyMention(draft, name) {
   return `${text.slice(0, at)}@${name || ''} `
 }
 
+// The name shown for an agent: the YAML `name` key when set, else its key.
+export function displayName(info) {
+  return (info && (info.display_name || info.name)) || ''
+}
+
+// What a team mention inserts after "@": the display name when it is one
+// mention token (no whitespace, not the reserved main), else the agent key.
+export function mentionTarget(member) {
+  const agent = (member && member.agent) || ''
+  const who = (member && (member.display_name || member.name)) || agent
+  if (who && who !== MAIN_AGENT_NAME && !/\s/.test(who)) return who
+  return agent
+}
+
 // 群聊的补全列表（票 04）：数据来自 GET /sessions/{id}/team-members。通用成员
 // （agent=''）只出一次，点名名用 main——服务端把 @main 解析到通用成员；显示名由
 // labels.general 传入。坏成员（status 非 ok）按 agentOptions 的约定记为 error，
@@ -74,14 +88,14 @@ export function mentionList(members, labels = {}) {
     source: 'main', status: 'ok', error: '', disabled: false,
   }
   const rest = (members || []).filter((m) => m && m.agent).map((m) => {
-    const who = m.name || m.agent
+    const who = m.display_name || m.name || m.agent
     const broken = m.status !== 'ok'
     const reason = broken
       ? (labels.broken || '{name} 不可用：{error}').replace('{name}', who)
         .replace('{error}', m.error || labels.invalid || '')
       : (m.description || '')
     return {
-      name: m.agent, label: broken ? `${who} ⚠` : who,
+      name: m.agent, mention: mentionTarget(m), label: broken ? `${who} ⚠` : who,
       icon: m.icon || '🤖', description: reason, source: m.source || '',
       status: broken ? 'error' : 'ok', error: broken ? reason : '', disabled: broken,
     }
@@ -102,9 +116,10 @@ export function chipName(name, max = 24) {
 // conversation list and the title show nothing for it). `broken` marks a name
 // whose file is gone or invalid: the chip turns red and says why.
 export function chipText(info, mainLabel) {
-  if (!info || !info.name) return mainLabel ? `🤖 ${mainLabel}` : ''
+  const shown = displayName(info)
+  if (!shown) return mainLabel ? `🤖 ${mainLabel}` : ''
   const icon = info.icon || '🤖'
-  return `${icon} ${chipName(info.name)}`
+  return `${icon} ${chipName(shown)}`
 }
 
 // The model shown beside an agent in the "@" and chip lists. GET /agents
@@ -127,9 +142,10 @@ export function agentModelText(model, labels = {}) {
 // reason (the file is gone or invalid, ADR 0116 §6/§7). `labels` carries the
 // translated state names (missing / error), so the text stays in the UI language.
 export function chipTitle(info, mainLabel, labels = {}) {
-  if (!info || !info.name) return mainLabel || ''
+  const shown = displayName(info)
+  if (!shown) return mainLabel || ''
   const state = info.status === 'missing' ? (labels.missing || 'missing')
     : info.status === 'error' ? (labels.error || 'error') : ''
-  if (!state) return info.name
-  return `${info.name} · ${state}${info.error ? ': ' + info.error : ''}`
+  if (!state) return shown
+  return `${shown} · ${state}${info.error ? ': ' + info.error : ''}`
 }

@@ -30,8 +30,8 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMe
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mergeSessions, mergeTeamMessages,
-  teamCreateBody, teamMemberEntries, teamOptions, teamQueueView, teamRows, teamRunByMessage, teamStreamApply,
-  teamSummaryView, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
+  teamCreateBody, teamMemberEntries, teamOptions, teamQueueView, teamRows, teamRunByMessage, teamRunningMembers,
+  teamStreamApply, teamSummaryView, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -469,6 +469,18 @@ const teamRunMap = computed(() => teamRunByMessage(teamLive.value, teamMembers.v
 // 同一份运行数据画成时间线底部的一条「进行中」条目（按消息 id 排序）：成员署名＋状态气泡。
 const teamRunList = computed(() => [...teamRunMap.value.entries()]
   .map(([id, run]) => ({ id, ...run })).sort((a, b) => a.id - b.id))
+// 未被待处理消息条目覆盖的在跑成员轮（成员间 @ 接力等）：同样画成进行中行。
+const teamExtraRuns = computed(() => teamRunningMembers(teamLive.value, teamMembers.value,
+  { general: t('chat.teamGeneral') }))
+// 消息列表底部的全部进行中行：消息条目 + 额外在跑成员。
+const teamRunRows = computed(() => [
+  ...teamRunList.value.map((run) => ({ key: 'msg-' + run.id, runner: run.runner })),
+  ...teamExtraRuns.value.map((run, i) => ({ key: 'member-' + run.session_id + '-' + i, runner: run })),
+])
+// 新的进行中行出现时跟到列表底部，否则它会在视口下方、看不到加载动画。
+watch(() => teamRunRows.value.length, (n, prev) => {
+  if (n > (prev || 0)) nextTick(() => stickToBottom(true))
+})
 // 排队列表（票 06）：待处理消息由服务端判定，前端只画 @ 标记与操作按钮。
 const teamQueue = computed(() => teamQueueView(teamLive.value, teamMembers.value))
 const teamSummary = computed(() => teamSummaryView(teamLive.value.summary))
@@ -796,7 +808,7 @@ const agentOptions = computed(() => [
   { name: MAIN_AGENT_NAME, label: t('chat.agentMain'), icon: '🤖', description: t('chat.agentMainHint'),
     source: 'main', status: 'ok', error: '' },
   ...agentCandidates.value.map((a) => ({
-    name: a.name, label: a.name, icon: a.icon || '🤖', description: a.description || '',
+    name: a.name, label: a.display_name || a.name, icon: a.icon || '🤖', description: a.description || '',
     model: a.model, source: a.source, status: a.ok ? 'ok' : 'error',
     error: (a.errors || []).join('; '), notes: a.notes || [],
   })),
@@ -854,7 +866,7 @@ const headerTitle = computed(() => {
   if (!session.value) return ''
   if (isMember.value) {
     return session.value.agent
-      ? (agentInfo.value?.name || session.value.agent)
+      ? (agentInfo.value?.display_name || agentInfo.value?.name || session.value.agent)
       : t('chat.teamGeneral')
   }
   return session.value.title || t('chat.untitled')
@@ -900,13 +912,13 @@ async function switchAgent(name) {
 // One pick from either list: through "@" the typed mention goes (the rest of
 // the message stays); through the chip nothing in the editor changes.
 // 群聊里点名不切 agent，@名字 留在草稿里交给服务端路由（票 04）。
-async function pickAgent(name) {
+async function pickAgent(name, mention) {
   const typing = agentCompletion.value !== null
   agentMenu.value = false
   if (isTeam.value) {
     if (!typing) return
     if (agentCompletion.value.items.some((a) => a.name === name && a.disabled)) return
-    draft.value = applyMention(draft.value, name)
+    draft.value = applyMention(draft.value, mention || name)
     agentDismissed.value = null
     const text = draft.value
     nextTick(() => {
@@ -943,7 +955,7 @@ function takeAgentKey(e) {
     agentActive.value = moveActive(agentCompletion.value.items.length, agentActive.value, action === 'up' ? -1 : 1)
   } else if (action === 'confirm') {
     const item = agentCompletion.value.items[agentActive.value]
-    if (item && !item.disabled) pickAgent(item.name)
+    if (item && !item.disabled) pickAgent(item.name, item.mention)
   } else if (action === 'close') {
     agentDismissed.value = agentCompletion.value.query
   }
@@ -2988,8 +3000,8 @@ async function confirmPurge() {
                 <!-- 群容器占一条普通会话，位置同 agent 胶囊；成员会话由服务端从列表隐藏 -->
                 <span v-if="isTeamSession(s)" class="agent-chip team-badge" :title="t('chat.teamName')">{{ t('chat.teamName') }}</span>
                 <!-- 本对话的 agent（ADR 0116）：列表行同款胶囊，主 agent 不显示，坏了转红 -->
-                <span v-else-if="s.agent" class="agent-chip" :class="{ err: s.agent_info && s.agent_info.status !== 'ok' }" :title="s.agent_info?.name || s.agent">
-                  <span class="nm">{{ (s.agent_info?.icon || '🤖') + ' ' + chipName(s.agent_info?.name || s.agent) + (s.agent_info && s.agent_info.status !== 'ok' ? ' ⚠' : '') }}</span>
+                <span v-else-if="s.agent" class="agent-chip" :class="{ err: s.agent_info && s.agent_info.status !== 'ok' }" :title="s.agent_info?.display_name || s.agent_info?.name || s.agent">
+                  <span class="nm">{{ (s.agent_info?.icon || '🤖') + ' ' + chipName(s.agent_info?.display_name || s.agent_info?.name || s.agent) + (s.agent_info && s.agent_info.status !== 'ok' ? ' ⚠' : '') }}</span>
                 </span>
                 <span class="tok-pct"><UiIcon name="message" :size="12" /> {{ t('chat.turnsCount', { n: s.turns }) }}</span>
                 <span v-if="s.context_window" class="tok-pct" :class="{ hot: s.context_tokens / s.context_window >= (s.compaction_threshold ?? 0.85) }">
@@ -3047,9 +3059,11 @@ async function confirmPurge() {
         <div v-if="isTeam && teamMemberPills.length" class="team-head-members">
           <a v-for="m in teamMemberPills" :key="m.session_id" class="team-member" :class="m.state"
              :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">
-            <span class="agent-chip"><span class="nm">{{ m.icon }} {{ m.name }}</span></span>
-            <span v-if="m.state === 'running'" class="team-dot run" :title="t('chat.teamProcessing')"></span>
-            <span v-else-if="m.state === 'queued'" class="team-dot idle" :title="t('chat.teamPendingQueued')"></span>
+            <span class="agent-chip">
+              <span class="nm">{{ m.icon }} {{ m.name }}</span>
+              <span v-if="m.state === 'running'" class="team-dot run" :title="t('chat.teamProcessing')"></span>
+              <span v-else-if="m.state === 'queued'" class="team-dot idle" :title="t('chat.teamPendingQueued')"></span>
+            </span>
           </a>
         </div>
 
@@ -3105,7 +3119,7 @@ async function confirmPurge() {
               </div>
               <!-- 进行中的成员（票 05 改版）：像一条还没落定的回复，左侧署名在跑的成员＋状态；
                    气泡里尾巴有字显示最后一段（带光标）、没字退回思考中打字机；回复气泡一出现就随数据消失 -->
-              <div v-for="run in teamRunList" :key="'run' + run.id" class="team-row team-run-row">
+              <div v-for="run in teamRunRows" :key="'run' + run.key" class="team-row team-run-row">
                 <div class="team-speaker">
                   <a v-if="run.runner && run.runner.session_id" class="agent-chip team-member-link" :href="'#/chat/' + run.runner.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ run.runner.icon }} {{ run.runner.name }}</span></a>
                   <span v-else class="agent-chip"><span class="nm">…</span></span>
@@ -3229,7 +3243,7 @@ async function confirmPurge() {
                 <button v-for="(a, i) in agentCompletion.items" :key="a.name" type="button" role="option" class="plus-item"
                         :class="{ active: i === agentActive }" :disabled="!!a.disabled"
                         :title="a.status === 'error' ? a.error : a.description"
-                        @mousedown.prevent="pickAgent(a.name)">
+                        @mousedown.prevent="pickAgent(a.name, a.mention)">
                   <span class="plus-icon">{{ a.icon }}</span>
                   <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span v-if="!isTeam" class="small muted"> · {{ agentListModel(a) }}</span></span></span>
                 </button>

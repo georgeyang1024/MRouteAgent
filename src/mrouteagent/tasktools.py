@@ -59,7 +59,13 @@ def agents_note(cwd: str | None) -> str:
         return ""
     if cwd is None:
         found = [a for a in found if a["system"]]
-    lines = [f"- {a['name']}: {a['description']}" if a.get("description") else f"- {a['name']}" for a in found]
+    lines = []
+    for a in found:
+        label = a["name"]
+        display = a.get("display_name") or ""
+        if display and display != label:
+            label = f"{label}（{display}）"
+        lines.append(f"- {label}: {a['description']}" if a.get("description") else f"- {label}")
     if not lines:
         return ""
     return ("\n\nOptional agents for a task's `agent` parameter; leave `agent` out to run the task "

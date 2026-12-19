@@ -210,8 +210,18 @@ def team_member_prompt_section(db: Database, session: dict) -> str:
     members = db.team_members(team_id, deleted=False)
     if not members:
         return ""
-    names = ["@" + MAIN_AGENT_NAME if not m["agent"] else "@" + m["agent"] for m in members]
-    me = "@" + (session.get("agent") or MAIN_AGENT_NAME)
+    cwd = team.get("cwd") or session.get("cwd") or "."
+
+    def token(agent: str) -> str:
+        if not agent:
+            return "@" + MAIN_AGENT_NAME
+        who = agents.display_name(cwd, agent)
+        if who and who != MAIN_AGENT_NAME and not any(ch.isspace() for ch in who):
+            return "@" + who
+        return "@" + agent
+
+    names = [token(m["agent"] or "") for m in members]
+    me = token(session.get("agent") or "")
     return (
         "<agent_team>\n"
         f"You are {me}, a member of the agent team \"{team.get('title') or 'agent team'}\" in a group chat. "
@@ -1242,10 +1252,8 @@ class Agent:
             model = self._pinned_model(pinned_id)
             if model is None:
                 raise TaskFailed("The model this session pinned no longer exists; pick another in the model picker.")
-            if not self.scheduler.usable(model) or self.scheduler.full(model):
-                if self.scheduler.full(model):
-                    reason, until = "busy", 0
-                elif model["cooldown_until"] > time.time():
+            if not self.scheduler.usable(model):
+                if model["cooldown_until"] > time.time():
                     reason, until = "cooldown", model["cooldown_until"]
                 else:
                     reason, until = "disabled", 0
@@ -1367,10 +1375,8 @@ class Agent:
             elif vision and not model.get("vision"):
                 raise TaskFailed(f"This message carries images, but the pinned model {model_label(model)} does not "
                                  "take images. Pin a model ticked to take images, or send the message without them.")
-            elif not self.scheduler.usable(model) or self.scheduler.full(model):
-                if self.scheduler.full(model):
-                    reason, until = "busy", 0
-                elif model["cooldown_until"] > time.time():
+            elif not self.scheduler.usable(model):
+                if model["cooldown_until"] > time.time():
                     reason, until = "cooldown", model["cooldown_until"]
                 else:
                     reason, until = "disabled", 0

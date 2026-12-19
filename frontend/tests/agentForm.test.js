@@ -50,6 +50,18 @@ test('keyRows: checked rows use the definition, unchecked rows show the system v
   assert.equal(rows.length, AGENT_KEYS.length)
 })
 
+test('name: the edit form has a name row and search also matches display_name', () => {
+  const rows = keyRows({ name: '数据分析师' }, { description: '', model: {} }, '对话设置')
+  const nameRow = rows.find((r) => r.key === 'name')
+  assert.equal(nameRow.defined, true)
+  assert.equal(nameRow.value, '数据分析师')
+  const out = rowsToYaml([{ key: 'name', defined: true, value: '数据分析师' },
+    { key: 'description', defined: true, value: '分析' }])
+  assert.equal(out.name, '数据分析师')
+  const listed = [{ name: 'analyst', display_name: '数据分析师', description: '分析', status: 'ok' }]
+  assert.deepEqual(filterAgentRows(listed, '数据').map((r) => r.name), ['analyst'])
+})
+
 test('rowsToYaml: only checked rows are written; empty lists stay, empty strings do not', () => {
   const rows = keyRows({ description: 'x' }, { description: '', model: {}, max_steps: 9 }, '对话设置')
   const model = rows.find((r) => r.key === 'model')

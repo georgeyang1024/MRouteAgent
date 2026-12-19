@@ -27,6 +27,8 @@ const NUM_KEYS = ['max_steps', 'timeout_s']
 
 const name = computed(() => props.agent?.name || '')
 const path = computed(() => props.agent?.path || detail.value?.path || '')
+const display = computed(() =>
+  props.agent?.display_name || detail.value?.brief?.display_name || detail.value?.display_name || name.value)
 
 const tab = ref('form')
 const rows = ref([])
@@ -222,7 +224,7 @@ async function save() {
   <div class="modal-mask fit agent-editor-mask" @click.self="emit('close')">
     <form class="modal agent-editor" @submit.prevent="save">
       <div class="modal-head">
-        <h3 style="margin: 0; min-width: 0">{{ (agent?.icon || '🤖') + ' ' }}{{ t('agentSettings.detailTitle', { name }) }}
+        <h3 style="margin: 0; min-width: 0">{{ (agent?.icon || '🤖') + ' ' }}{{ t('agentSettings.detailTitle', { name: display }) }}
           <span class="mono muted small" style="overflow-wrap: anywhere">{{ path }}</span></h3>
         <span class="spacer"></span>
         <button type="button" class="ghost" @click="emit('close')">{{ t('common.cancel') }}</button>
@@ -296,10 +298,11 @@ async function save() {
                 <!-- 数字：步数 / 时限 -->
                 <input v-else-if="NUM_KEYS.includes(row.key)" v-model="row.value" type="number" min="0" step="1"
                        :disabled="!row.defined" :placeholder="t('agentSettings.followSystem')" />
-                <!-- 其余文本：description / icon -->
+                <!-- 其余文本：name / description / icon -->
                 <input v-else v-model="row.value" :disabled="!row.defined"
-                       :placeholder="row.key === 'icon' ? '🤖' : t('agentSettings.required')"
-                       :class="{ mono: row.key !== 'description' }" />
+                       :placeholder="row.key === 'name' ? name : (row.key === 'icon' ? '🤖' : t('agentSettings.required'))"
+                       :title="row.key === 'name' ? t('agentSettings.nameHint', { name }) : ''"
+                       :class="{ mono: row.key !== 'description' && row.key !== 'name' }" />
               </div>
             </div>
           </div>

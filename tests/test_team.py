@@ -86,6 +86,74 @@ def test_create_team_makes_group_and_member_sessions(client, work):
     assert client.get(f"/api/sessions/{gid}").json()["tasks"] == []
 
 
+def test_create_team_applies_the_general_members_settings_and_agent_models(client, work):
+    """ADR 0121 §6: the General member runs with the chat settings chosen when
+    the team was created (model, switches, limits). Member agents carry their
+    own YAML `model` key (ADR 0116 §6) — applied at creation, so a member round
+    really talks with the model its agent defines."""
+    db = client.state.db
+    pid = db.one("SELECT provider_id FROM models LIMIT 1")["provider_id"]
+    pinned = db.execute(
+        "INSERT INTO models(provider_id, model, label, tier, context_window, enabled) "
+        "VALUES(?, ?, '', 5, 50000, 1)", (pid, "member-pin")).lastrowid
+    (work / ".agents" / "agents" / "a1.yaml").write_text(
+        f"description: 钉模型\nmodel: {{pin: 'fake/member-pin'}}\n", encoding="utf-8")
+    (work / ".agents" / "agents" / "b2.yaml").write_text(
+        "description: 自动排序\nmodel: {auto: high}\n", encoding="utf-8")
+    general_model = db.one("SELECT id FROM models ORDER BY id LIMIT 1")["id"]
+    gid = client.post("/api/sessions", json={
+        "cwd": str(work), "team": True, "title": "团队", "model_id": general_model,
+        "max_steps": 7, "memory": False, "timeout_s": 120,
+    }).json()["id"]
+    members = {m["agent"]: m for m in client.get(f"/api/sessions/{gid}/team-members").json()["items"]}
+    # 通用成员：建群时选的模型/限额/开关都写进它自己的会话
+    general = client.get(f"/api/sessions/{members['']['session_id']}").json()
+    assert general["model_id"] == general_model and general["agent"] == ""
+    assert general["options"]["max_steps"] == 7 and general["options"]["memory"] is False
+    assert general["title"] != "团队"  # 群标题不带给成员
+    # 成员 agent：YAML 的 model key 在建群时就应用到成员会话
+    a1 = client.get(f"/api/sessions/{members['a1']['session_id']}").json()
+    assert a1["model_id"] == pinned and a1["auto_order"] is None
+    b2 = client.get(f"/api/sessions/{members['b2']['session_id']}").json()
+    assert b2["model_id"] is None and b2["auto_order"] == "high"
+    # 没有定义 model 的通用成员仍是建群时选的模型
+    assert general["model_id"] == general_model
+
+
+def test_member_round_uses_the_model_its_agent_pinned(client, work):
+    """A member round chooses the model its YAML pin names, not the system default."""
+    db = client.state.db
+    pid = db.one("SELECT provider_id FROM models LIMIT 1")["provider_id"]
+    pinned = db.execute(
+        "INSERT INTO models(provider_id, model, label, tier, context_window, enabled) "
+        "VALUES(?, ?, '', 5, 50000, 1)", (pid, "member-pin")).lastrowid
+    (work / ".agents" / "agents" / "a1.yaml").write_text(
+        f"description: 钉模型\nmodel: {{pin: 'fake/member-pin'}}\n", encoding="utf-8")
+    client.fake.scripts["member-pin"] = [sse("来自钉死模型")]
+    gid, members = team(client, work)
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 说句话"}).json()
+    task = wait_task(client, sent["task_id"])
+    assert task["status"] == "succeeded" and task["result"] == "来自钉死模型"
+    assert [r["model"] for r in client.fake.requests] == ["member-pin"]
+    assert json.loads(client.state.db.get_task(sent["task_id"])["models"]) == ["fake/member-pin"]
+
+
+def test_team_session_list_shows_member_working_status(client, work):
+    """成员轮在跑时，群这条会话在列表里的 status 是 running，前端才会显示工作中动画。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse(tool_calls=[{"name": "bash", "arguments": {"command": "sleep 1"}}]),
+                                sse("a1 收尾")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 慢慢做"}).json()["task_id"]
+    wait_for(lambda: client.get(f"/api/tasks/{sent}").json()["status"] == "running")
+
+    def row_in_list():
+        return next(x for x in client.get("/api/sessions").json()["items"] if x["id"] == gid)
+
+    assert row_in_list()["status"] == "running"
+    wait_task(client, sent)
+    assert row_in_list()["status"] != "running"
+
+
 def test_team_message_runs_in_the_general_member_and_the_reply_flows_back(client, work):
     """票 03 的主链路：无有效点名（含无效 @）的消息投给通用成员会话跑一轮，
     轮次终态的最终回复写回群时间线；@ 原样保留不剔除。
@@ -275,6 +343,14 @@ def test_parse_mentions_start_whitespace_dedup_and_invalid(tmp_path):
     assert parse_mentions("@nobody @bad x@a1 @a1!", members) == []
     assert parse_mentions("hello", members) == []
     assert parse_mentions(None, members) == []
+
+    # agent YAML 的 name（显示名）单段可点名；原 agent 名仍可点名；带空格的不算
+    named = [{"agent": ""}, {"agent": "a1", "display_name": "数据分析师"},
+             {"agent": "b2", "display_name": "b 2"}]
+    assert parse_mentions("@数据分析师 看 @b2", named) == ["a1", "b2"]
+    assert parse_mentions("@a1 看", named) == ["a1"]
+    assert parse_mentions("@main 看", named) == [""]
+    assert parse_mentions("@b2 @b 2", named) == ["b2"]
 
 
 def test_one_valid_mention_routes_only_to_that_member(client, work):
@@ -1210,6 +1286,25 @@ def test_member_mode_has_no_subagent_tools_and_prompts_team_mentions(client, wor
     assert "mcp__mrouteagent__submit_tasks" not in names
     assert "<agent_team>" in req["messages"][0]["content"]
     assert "<parallel_tasks>" not in req["messages"][0]["content"]
+
+
+def test_team_members_use_the_yaml_display_name_for_lists_and_mentions(client, work):
+    """agent YAML 的 name 是显示名：成员清单带 display_name，@显示名 能路由到该成员，
+    成员提示词也按显示名列出成员；内部 speaker 与任务仍记 agent 名。"""
+    (work / ".agents" / "agents" / "a1.yaml").write_text(
+        "name: 数据分析师\ndescription: 测试 agent\n", encoding="utf-8")
+    client.fake.scripts["m"] = [sse("收到")]
+    gid, members = team(client, work)
+    assert members["a1"]["name"] == "a1" and members["a1"]["display_name"] == "数据分析师"
+    # 成员提示词按显示名列成员（带空格的显示名退回 agent 名）
+    info = client.get(f"/api/sessions/{members['a1']['session_id']}/info").json()
+    assert "@数据分析师" in info["system_prompt"] and "@b2" in info["system_prompt"]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@数据分析师 请开始"}).json()
+    task = wait_task(client, sent["task_id"])
+    assert task["session_id"] == members["a1"]["session_id"] and task["status"] == "succeeded"
+    # 群时间线的 speaker 存 agent 名，显示名由成员表映射
+    row = next(i for i in timeline(client, gid) if i["kind"] == "user")
+    assert "@数据分析师" in row["text"]
 
 
 def test_agent_reply_mention_routes_to_another_member(client, work):

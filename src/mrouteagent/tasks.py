@@ -19,6 +19,7 @@ from .agent import (Agent, OverLimit, TaskFailed, is_team_member_session, load_s
 from .assistant import ASSISTANT_CALLER
 from .defaults import CONCLUSION_PROMPT, MAIN_AGENT_NAME, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
 from . import files, skills, project_mcp, scratch
+from . import agents
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
 from . import activity, runclock
@@ -59,11 +60,38 @@ TEAM_CONTEXT_META_KEY = "team_context"
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([^\s@]+)")
 
 
+def team_member_names(db, group_id: str, members: Iterable[dict]) -> list[dict]:
+    """给群成员行补上各自的显示名（YAML 的 ``name``，没定义就是 agent 名）：
+    @ 点名和成员名单都用它，内部仍按 agent 名（文件名）记。"""
+    group = db.get_session(group_id) if group_id else None
+    cwd = (group or {}).get("cwd") or "."
+    cache: dict[str, str] = {}
+    out = []
+    for member in members:
+        row = dict(member)
+        agent = row.get("agent") or ""
+        if agent and "display_name" not in row:
+            if agent not in cache:
+                cache[agent] = agents.display_name(cwd, agent)
+            row["display_name"] = cache[agent]
+        out.append(row)
+    return out
+
+
 def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
     """服务端点名解析（票 04，ADR 0124 放宽前界）：@ 前只要不是 ASCII 标识符字符
-    （即开头、空白、中文或标点后的 @ 都算，邮箱 x@a1 不算）；名字精确匹配成员
-    agent 名，@main 映射到通用成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
-    known = {m["agent"]: m["agent"] for m in members}
+    （即开头、空白、中文或标点后的 @ 都算，邮箱 x@a1 不算）；名字匹配成员
+    agent 名或其 YAML ``name`` 显示名（单段、不能叫 main），@main 映射到通用
+    成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
+    members = list(members)
+    ids = {m.get("agent") or "" for m in members} - {""}
+    known = {agent: agent for agent in ids}
+    for m in members:
+        agent = m.get("agent") or ""
+        display = str(m.get("display_name") or "").strip()
+        if agent and display and display != MAIN_AGENT_NAME and display not in ids \
+                and not any(ch.isspace() for ch in display):
+            known.setdefault(display, agent)
     mentions: list[str] = []
     for name in _MENTION_RE.findall(text or ""):
         # 正则按捕获组返回名字，@ 前面那个空白不计入；同名的多种写法不会漏掉。
@@ -205,7 +233,7 @@ def team_timeline_listener(db, state=None):
             group_id = session["team_id"]
             speaker = session["agent"] or ""
             hop = _task_hop(task)
-            members = db.team_members(group_id, deleted=False)
+            members = team_member_names(db, group_id, db.team_members(group_id, deleted=False))
             # ADR 0124：最终回复里的 @ 点名（排除自己）触发成员间接力；
             # 超过 hop 上限只落时间线，不再自动派发。
             route_mentions: list[str] = []
@@ -265,7 +293,11 @@ def team_timeline_listener(db, state=None):
             group = _task_team_group(db, task)
             if not group:
                 return
-            speaker = f"子任务 {task['agent'] or '通用'}"
+            agent_name = task.get("agent") or ""
+            task_session = db.get_session(task["session_id"]) or {}
+            who = (agents.display_name(task.get("cwd") or task_session.get("cwd") or ".", agent_name)
+                   if agent_name else "通用")
+            speaker = f"子任务 {who}"
             mid = db.add_team_message(group, kind, speaker, receipt, text[:TEAM_CHILD_TEXT_LIMIT])
             publish(group, mid)
             broadcast_team_rows(db, group)
@@ -616,7 +648,7 @@ class TaskManager:
         from .api import parse_mentions, team_dispatch
         
         db = self.db
-        members = db.team_members(session_id, deleted=False)
+        members = team_member_names(db, session_id, db.team_members(session_id, deleted=False))
         general = next((m for m in members if not m["agent"]), None)
         
         if general is None:

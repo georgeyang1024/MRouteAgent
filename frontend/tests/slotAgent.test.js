@@ -7,7 +7,7 @@ import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
 import { coveredName, isCovered, modelChoice, slotAgentOptions } from '../src/slotAgent.js'
 
 const items = [
-  { name: 'int-writer', icon: '📝', source: 'project', ok: true, description: '项目写手' },
+  { name: 'int-writer', display_name: '项目写手', icon: '📝', source: 'project', ok: true, description: '项目写手' },
   { name: 'sys-reviewer', icon: '🔍', source: 'system', ok: true },
 ]
 
@@ -17,6 +17,7 @@ test('the dropdown starts with the main agent and keeps the two sources', () => 
   assert.deepEqual(options[0], { name: '', label: 'General agent', source: 'main', icon: '🤖', ok: true })
   assert.equal(options[0].name, '')
   assert.equal(options[1].name, MAIN_AGENT_NAME === 'main' ? 'int-writer' : options[1].name)
+  assert.equal(options[1].label, '项目写手')
   assert.equal(options[1].sourceLabel, 'Project')
   assert.equal(options[2].sourceLabel, 'System')
 })
@@ -36,6 +37,7 @@ test('only defined and active keys are covered', () => {
 
 test('the tooltip names the agent but inserts no text into the item', () => {
   assert.equal(coveredName({ name: 'int-writer', icon: '📝' }, 'General agent'), '📝 int-writer')
+  assert.equal(coveredName({ name: 'int-writer', display_name: '项目写手', icon: '📝' }, 'General agent'), '📝 项目写手')
   assert.equal(coveredName(null, '通用 agent'), '通用 agent')
   assert.equal(coveredName(undefined, '通用 agent', ''), '通用 agent')
 })

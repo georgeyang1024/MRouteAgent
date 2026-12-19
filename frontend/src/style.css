@@ -497,10 +497,10 @@ th.sortable:hover { color: var(--text); }
 :root[data-theme="dark"] .add-btn { border-color: #6ec494; color: #6ec494; }
 .diff-item + .diff-item { margin-top: 12px; }
 .diff-meta { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
-.diff-lines { margin: 0; max-height: none; font-size: 12.5px; line-height: 1.5; background: none; }
-/* 一行 diff 就是一行：长行不软换行（换行会让行号栏与红绿底色错位），横向滚动；
-   行宽跟着内容走，底色铺满整个可横向滚动的宽度。 */
-.diff-lines .ln { display: block; width: max-content; min-width: 100%; padding: 0 6px; border-radius: 3px; white-space: pre; }
+.diff-lines { margin: 0; max-height: none; overflow: visible; font-size: 12.5px; line-height: 1.5; background: none; }
+/* 一行 diff 就是一行：长行不软换行（换行会让行号栏与红绿底色错位），横向滚动交给 .diff-body；
+   .diff-body 的网格列宽取最长那一行的宽度，.ln 铺满整列，短行与长行的底色都对齐到同一右边界。 */
+.diff-lines .ln { display: block; width: auto; padding: 0 6px; border-radius: 3px; white-space: pre; }
 .diff-lines .ln.del { background: var(--err-bg); color: var(--err); }
 .diff-lines .ln.add { background: var(--ok-bg); color: var(--ok); }
 /* The old-file and new-file line numbers at the head of every diff row; an
@@ -513,7 +513,7 @@ th.sortable:hover { color: var(--text); }
    classes so the rule outranks .modal's width cap, which is defined later.
    The head stays fixed; only the diff detail scrolls. */
 .modal.diff-modal { max-width: none; width: calc(100vw - 32px); height: calc(100vh - 140px); overflow: hidden; display: flex; flex-direction: column; }
-.diff-body { overflow: auto; min-height: 0; }
+.diff-body { overflow: auto; min-height: 0; display: grid; grid-template-columns: minmax(100%, max-content); align-content: start; }
 /* 头部不换行、标题吃掉剩余宽度，关闭按钮始终固定在右上角。 */
 .diff-head { border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 10px; flex-wrap: nowrap; }
 .diff-head h3 { display: flex; align-items: baseline; flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; }
@@ -1055,6 +1055,8 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .eff-table td:last-child { width: 1%; }
 .eff-table tr:last-child td { border-bottom: none; }
 .eff-table tr.off td:nth-child(2) { color: var(--muted); text-decoration: line-through; }
+/* 详情里的系统提示词：表格单元格里保留换行，长文本可滚动，不再挤成一行 */
+.agent-prompt-val { margin: 0; padding: 8px 10px; background: var(--code-bg); border-radius: 6px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
 .src-tag { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11px; line-height: 18px; white-space: nowrap; background: var(--idle-bg); color: var(--idle); }
 .src-tag.agent { background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
 .src-tag.sys { background: var(--idle-bg); color: var(--idle); }

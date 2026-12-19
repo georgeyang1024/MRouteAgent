@@ -402,6 +402,7 @@ const messages = {
       scenarioNotApplicable: 'Defined by the agent but not applicable in this scenario',
       scenarioTitle: 'Scenario limits',
       scenarioRow: 'Not applicable in {scenarios}: {reason}',
+      nameHint: 'Shown across the panel; leave empty to use the agent name ({name}).',
       newNameHint: 'Lowercase letters, digits, - and _', importModeLabel: 'Import from',
       yamlHint: 'The YAML is validated before it is saved; an invalid definition is shown in red and nothing is written.',
       new: 'New', newName: 'Agent name', newDescription: 'New agent', import: 'Import',
@@ -442,7 +443,7 @@ const messages = {
       project_instructions: 'Project instructions', system_instructions: 'System instructions',
       skills: 'Skills', mcp: 'MCP servers', tools_allow: 'Tool allowlist', tools_deny: 'Tool deny list',
       compaction_threshold: 'Compaction threshold', max_steps: 'Step limit', timeout_s: 'Time limit (seconds)',
-      description: 'Description', icon: 'Icon',
+      name: 'Display name', description: 'Description', icon: 'Icon',
     },
     tasks: {
       all: 'All', search: 'Search instruction, result, directory, receipt or caller', receipt: 'Receipt', caller: 'Caller',
@@ -1129,6 +1130,7 @@ const messages = {
       scenarioNotApplicable: 'agent 定义了，但在这个场景不适用',
       scenarioTitle: '场景约束',
       scenarioRow: '在{scenarios}场景不适用：{reason}',
+      nameHint: '显示在面板各处；不填时用 agent 名字（{name}）。',
       newNameHint: '小写字母、数字、- 和 _', importModeLabel: '导入方式',
       yamlHint: '保存时校验 YAML；有误时红字提示，不落盘。',
       new: '新建', newName: 'agent 名字', newDescription: '新 agent', import: '导入',
@@ -1169,7 +1171,7 @@ const messages = {
       project_instructions: '项目说明文件', system_instructions: '系统说明文件',
       skills: 'Skills', mcp: 'MCP 服务器', tools_allow: '工具白名单', tools_deny: '工具黑名单',
       compaction_threshold: '压缩阈值', max_steps: '步数上限', timeout_s: '时限（秒）',
-      description: '说明', icon: '图标',
+      name: '显示名', description: '说明', icon: '图标',
     },
     tasks: {
       all: '全部', search: '搜索指令、结果、目录、回执或调用方', receipt: '回执', caller: '调用方',

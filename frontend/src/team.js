@@ -132,7 +132,7 @@ export function teamRunByMessage(state, members, labels) {
   const tails = s.tails || {}
   const nameOf = (m) => {
     const info = bySid.get(m.session_id)
-    return { name: info ? (info.agent ? (info.name || info.agent) : general) : (m.agent || general),
+    return { name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.display_name || m.agent || general),
       icon: info?.icon || '🤖' }
   }
   const out = new Map()
@@ -156,6 +156,34 @@ export function teamRunByMessage(state, members, labels) {
   return out
 }
 
+// 正在进行但没有落在待处理 user 行上的成员轮（例如成员回复里 @ 另一位成员触发的接力）：
+// 这些轮不属于 s.queue 里的任何消息条目，单独给群时间线画一条进行中行，
+// 让成员工作时消息列表里始终有加载动画。已被运行中消息条目覆盖的轮不重复画。
+export function teamRunningMembers(state, members, labels) {
+  const s = state || {}
+  const general = labels?.general || MAIN_AGENT_NAME
+  const bySid = new Map((members || []).filter((m) => m && m.session_id).map((m) => [m.session_id, m]))
+  const tails = s.tails || {}
+  const covered = new Set()
+  for (const item of s.queue || []) {
+    if (!item || item.status !== 'running') continue
+    for (const id of item.task_ids || []) covered.add(String(id))
+  }
+  const out = []
+  for (const m of s.members || []) {
+    const task = m && m.task
+    if (!task || task.status !== 'running' || covered.has(String(task.id))) continue
+    const info = bySid.get(m.session_id)
+    out.push({
+      session_id: m.session_id,
+      name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.agent ? (m.display_name || m.name || m.agent) : general),
+      icon: info?.icon || m.icon || '🤖',
+      tail: tails[m.session_id] || { content: '', reasoning: '' },
+    })
+  }
+  return out
+}
+
 // 群成员入口（票 07）：team-members 的每项都带一个真实成员会话 id，通用成员
 // （agent=''）也一样。列表按服务端给的建群顺序返回，这里保持原序；没拉到的
 // 会话 id 不画入口，避免出现点了却跳不到对话的链接。
@@ -163,7 +191,7 @@ export function teamMemberEntries(members, labels) {
   const general = labels?.general || MAIN_AGENT_NAME
   return (members || []).filter((m) => m && m.session_id).map((m) => ({
     agent: m.agent || '', session_id: m.session_id,
-    name: m.agent ? (m.name || m.agent) : general,
+    name: m.agent ? (m.display_name || m.name || m.agent) : general,
     icon: m.icon || '🤖',
   }))
 }
@@ -222,7 +250,7 @@ export function teamRows(items, members, labels) {
     // 回复和错误气泡都署名（错误气泡落在出错成员的位置）；用户消息不署名。
     const named = m.kind === 'reply' || m.kind === 'notice'
     const name = !named && !speaker ? ''
-      : member ? (member.agent ? (member.name || member.agent) : general) : (speaker || general)
+      : member ? (member.agent ? (member.display_name || member.name || member.agent) : general) : (speaker || general)
     // 提示行统一（ADR 0123/0125）：区分系统进度提示与终态结果；终态带状态徽标。
     const progress = m.kind === 'notice' && String(m.text || '').startsWith('已启动子任务【')
     const taskStatus = m.task?.status || ''
@@ -290,7 +318,7 @@ export function teamQueueView(state, members, labels) {
     const mentions = (item.mentions || []).map((agent) => {
       if (!agent) return MAIN_AGENT_NAME
       const info = byAgent.get(agent)
-      return (info && (info.name || info.agent)) || agent
+      return (info && (info.display_name || info.name || info.agent)) || agent
     })
     return {
       id: item.id, text: item.text || '', created_at: item.created_at || 0,
