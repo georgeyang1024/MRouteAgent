@@ -238,6 +238,7 @@ const messages = {
       teamStopHint: 'Stop every running member turn, remove queued turns and clear relays in this team',
       teamQueueTitle: 'Pending in this team ({n})',
       teamPendingQueued: 'Pending',
+      teamWithdrawn: 'Withdrawn',
       // 群聊摘要（票 09）：时间线旧行仍在，成员收到的是摘要
       teamSummaryNotice: 'The first {n} team messages were summarized for members.',
       teamSummaryHint: 'Earlier messages stay in this timeline; members receive the summary instead of the original text.',
@@ -969,6 +970,7 @@ const messages = {
       teamStopHint: '停掉本群全部在跑的成员轮，撤回排队轮并清空接力',
       teamQueueTitle: '本群待处理消息（{n} 条）',
       teamPendingQueued: '待处理',
+      teamWithdrawn: '已撤回',
       // 群聊摘要（票 09）：时间线旧行仍在，成员收到的是摘要
       teamSummaryNotice: '本群前 {n} 条消息已摘要，成员收到的是摘要而非原文。',
       teamSummaryHint: '旧消息仍留在群时间线；成员轮注入的是摘要文本。',

@@ -1361,8 +1361,10 @@ class Agent:
             model = self._pinned_model(pinned_id)
             if model is None:
                 raise TaskFailed("The model this session pinned no longer exists; pick another in the model picker.")
-            if not self.scheduler.usable(model):
-                if model["cooldown_until"] > time.time():
+            if not self.scheduler.usable(model) or self.scheduler.full(model):
+                if self.scheduler.full(model):
+                    reason, until = "busy", 0
+                elif model["cooldown_until"] > time.time():
                     reason, until = "cooldown", model["cooldown_until"]
                 else:
                     reason, until = "disabled", 0
@@ -1486,8 +1488,10 @@ class Agent:
             elif vision and not model.get("vision"):
                 raise TaskFailed(f"This message carries images, but the pinned model {model_label(model)} does not "
                                  "take images. Pin a model ticked to take images, or send the message without them.")
-            elif not self.scheduler.usable(model):
-                if model["cooldown_until"] > time.time():
+            elif not self.scheduler.usable(model) or self.scheduler.full(model):
+                if self.scheduler.full(model):
+                    reason, until = "busy", 0
+                elif model["cooldown_until"] > time.time():
                     reason, until = "cooldown", model["cooldown_until"]
                 else:
                     reason, until = "disabled", 0
