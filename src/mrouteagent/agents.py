@@ -61,7 +61,7 @@ ASSISTANT_MAX_STEPS = 90  # 值守常驻会话的步数（assistant.ensure_sessi
 BOOL_KEYS = ("modify_exec", "bash_bg", "schedules", "subagents", "vision", "image_gen", "video_gen",
              "memory", "project_instructions", "system_instructions")
 LIST_KEYS = ("skills", "mcp", "tools_allow", "tools_deny")
-ALL_KEYS = ("description", "icon", "prompt", "model", *BOOL_KEYS, *LIST_KEYS,
+ALL_KEYS = ("name", "description", "icon", "prompt", "model", *BOOL_KEYS, *LIST_KEYS,
             "compaction_threshold", "max_steps", "timeout_s")
 
 NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,63})\Z")
@@ -134,6 +134,14 @@ def parse(text: str, name: str, path: str = "") -> dict:
     if len(desc) > MAX_DESCRIPTION_CHARS:
         raise AgentError(f"agent <{name}> 的 description 超过 {MAX_DESCRIPTION_CHARS} 字{where}")
     keys["description"] = desc
+    display = data.get("name")
+    if display is not None:
+        if not isinstance(display, str) or not display.strip() or "\n" in display or "\r" in display:
+            raise AgentError(f"agent <{name}> 的 name 必须是非空的单行字符串（最多 {MAX_NAME_CHARS} 字）{where}")
+        display = display.strip()
+        if len(display) > MAX_NAME_CHARS:
+            raise AgentError(f"agent <{name}> 的 name 超过 {MAX_NAME_CHARS} 字{where}")
+        keys["name"] = display
     icon = data.get("icon")
     if icon is not None and (not isinstance(icon, str) or not icon.strip()):
         raise AgentError(f"agent <{name}> 的 icon 必须是非空字符串{where}")
@@ -195,6 +203,20 @@ def load(path: str, name: str | None = None) -> dict:
     return parse(text, name, path)
 
 
+def display_name(cwd: str, name: str, system_dir: str | None = None) -> str:
+    """agent 对外显示的名字：YAML 的 ``name``，没定义就是 agent 名本身。
+    找不到文件或文件有误时退回 agent 名，不抛错——显示名不该让一轮失败。"""
+    if not name:
+        return ""
+    path = find(cwd, name, system_dir)
+    if path is None:
+        return name
+    try:
+        return load(path, name)["keys"].get("name") or name
+    except AgentError:
+        return name
+
+
 def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[dict]:
     """一个位置的 agent 清单（最多 MAX_AGENTS 个）：项目各层在前、系统在后，
     按文件名排序；同名项目优先（被盖住的标 shadowed）。名字不合规或内容有误
@@ -213,7 +235,8 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
             if not entry.endswith(SUFFIXES) or not os.path.isfile(file):
                 continue
             name = os.path.splitext(entry)[0]
-            item = {"name": name, "path": file, "source": source, "system": source == "system",
+            item = {"name": name, "display_name": name, "path": file, "source": source,
+                    "system": source == "system",
                     "ok": False, "errors": [], "notes": [], "description": "", "icon": "🤖",
                     "model": None, "subagents": None, "shadowed": any(f["name"] == name for f in found)}
             problem = name_problem(name)
@@ -222,7 +245,8 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
             else:
                 try:
                     definition = load(file, name)
-                    item.update(ok=True, description=definition["keys"]["description"],
+                    item.update(ok=True, display_name=definition["keys"].get("name") or name,
+                                description=definition["keys"]["description"],
                                 icon=definition["keys"].get("icon", "🤖"),
                                 model=definition["keys"].get("model"),
                                 subagents=definition["keys"].get("subagents"), notes=definition["notes"])
@@ -506,7 +530,9 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
     keys = definition["keys"]
     syscfg = system_config(slot, settings)
     warnings: list[str] = []
-    out: dict = {"name": definition["name"], "path": definition["path"], "slot": slot,
+    out: dict = {"name": definition["name"],
+                 "display_name": definition["keys"].get("name") or definition["name"],
+                 "path": definition["path"], "slot": slot,
                  "page": syscfg["page"], "keys": {}, "switches": {}, "model": None,
                  "max_steps": 0, "timeout_s": 0, "compaction_threshold": 0.0,
                  "prompt": "", "prompt_head": "", "prompt_swapped": False,

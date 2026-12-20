@@ -2,16 +2,17 @@
 // 不依赖浏览器，node --test 直接测；Vue 视图只负责把结果画出来。
 
 export const AGENT_KEYS = [
-  'description', 'icon', 'prompt', 'model',
+  'name', 'description', 'icon', 'prompt', 'model',
   'modify_exec', 'bash_bg', 'schedules', 'subagents', 'vision',
   'image_gen', 'video_gen', 'memory', 'project_instructions', 'system_instructions',
   'skills', 'mcp', 'tools_allow', 'tools_deny',
   'compaction_threshold', 'max_steps', 'timeout_s',
 ]
 
-// 编辑表单的分区：每组一段，标题走 i18n。
+// 编辑表单的分区：每组一段，标题走 i18n。name 与 icon 在编辑弹窗里并成首行
+// 两个格子（图标占 1/3），不在这里单列。
 export const EDIT_GROUPS = [
-  { title: 'agentSettings.group.head', keys: ['description', 'icon', 'prompt', 'model'] },
+  { title: 'agentSettings.group.head', keys: ['description', 'prompt', 'model'] },
   { title: 'agentSettings.group.tools', keys: ['modify_exec', 'bash_bg', 'schedules', 'subagents', 'vision', 'image_gen', 'video_gen', 'tools_allow', 'tools_deny'] },
   { title: 'agentSettings.group.skills', keys: ['skills', 'mcp'] },
   { title: 'agentSettings.group.instructions', keys: ['project_instructions', 'system_instructions', 'memory'] },
@@ -240,6 +241,7 @@ export function filterAgentRows(rows, query, status) {
     if (status && status !== 'all' && agentStatus(row) !== status) return false
     if (!q) return true
     return String(row?.name || '').toLowerCase().includes(q) ||
+      String(row?.display_name || '').toLowerCase().includes(q) ||
       String(row?.description || '').toLowerCase().includes(q)
   })
 }

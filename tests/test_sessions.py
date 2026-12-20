@@ -204,6 +204,28 @@ async def test_streamed_text_reaches_subscribers_but_is_not_stored(db, tmp_path)
     await tm.stop()
 
 
+async def test_live_stream_snapshot_tracks_partial_text_and_clears(db, tmp_path):
+    """流式思考/回复的内存副本：累加到本轮调用结束，reset / llm_call / 终态清掉。"""
+    add_model(db, "m")
+    tm = manager(db, FakeLLM({"m": [sse("x")]}))
+    await tm.start()
+    sid = tm.create_session(str(tmp_path))
+    rid = tm.hold(sid, "think", caller="panel")
+    tm.emit(rid, "delta", {"kind": "reasoning", "text": "先想"})
+    tm.emit(rid, "delta", {"kind": "reasoning", "text": "一下"})
+    tm.emit(rid, "delta", {"kind": "content", "text": "答"})
+    assert tm.live_stream(rid) == {"content": "答", "reasoning": "先想一下"}
+    tm.emit(rid, "delta", {"kind": "reset", "text": ""})
+    assert tm.live_stream(rid) is None
+    tm.emit(rid, "delta", {"kind": "reasoning", "text": "重来"})
+    tm.emit(rid, "llm_call", {"model": "m"})
+    assert tm.live_stream(rid) is None
+    tm.emit(rid, "delta", {"kind": "content", "text": "半截"})
+    tm.emit(rid, "status", {"status": "cancelled"})
+    assert tm.live_stream(rid) is None
+    await tm.stop()
+
+
 async def test_delete_session_cancels_and_removes_everything(db, tmp_path):
     add_model(db, "m")
     slow = sse(tool_calls=[{"name": "bash", "arguments": {"command": "sleep 30"}}])

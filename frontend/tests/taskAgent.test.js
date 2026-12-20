@@ -59,6 +59,20 @@ test('taskAgentView: missing or invalid agent shows red ⚠ name', () => {
   assert.equal(invalid.cls, 'error-text')
 })
 
+test('agentOptions / taskAgentView use the YAML display_name while the value stays the agent key', () => {
+  const opts = agentOptions([
+    { name: 'analyst', display_name: '数据分析师', icon: '📊', source: 'system', status: 'ok', description: '分析' },
+    { name: 'broken', display_name: '坏掉的', source: 'system', status: 'error', errors: ['bad'] },
+  ], { broken: '⚠' })
+  assert.equal(opts[2].value, 'analyst')
+  assert.equal(opts[2].label, '📊 数据分析师')
+  assert.equal(opts[3].value, 'broken')
+  assert.equal(opts[3].label, '⚠ 坏掉的')
+  const view = taskAgentView({ agent: 'analyst',
+    agent_brief: { status: 'ok', display_name: '数据分析师', icon: '📊', description: '分析' } })
+  assert.deepEqual(view, { text: '📊 数据分析师', cls: '', title: '分析' })
+})
+
 test('taskCreateBody: follow (default) sends none of the four one-off fields (spec 0118)', () => {
   // 跟随默认勾上：模型、步数、压缩阈值、时限全跟系统任务设置，一个字段都不发
   assert.deepEqual(

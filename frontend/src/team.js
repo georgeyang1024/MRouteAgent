@@ -72,6 +72,12 @@ export function teamStreamApply(state, ev) {
   if (ev.type === 'team_message') {
     const row = ev.data
     if (!row || row.id == null) return s
+    // 撤回的消息直接消失（2026-12-19）：时间线与排队列表都不留占位；
+    // 旧快照里带 withdrawn 的残留行同样按删除处理（ADR 0129）。
+    if (row.deleted || row.withdrawn) {
+      return { ...s, rows: (s.rows || []).filter((x) => x && x.id !== row.id),
+        queue: (s.queue || []).filter((x) => x && x.id !== row.id) }
+    }
     let tails = s.tails
     // 成员的回复/错误落到群里后，这一轮的流式尾巴就该收起来，别带到下一轮。
     if (row.kind === 'reply' || row.kind === 'notice') {
@@ -79,10 +85,7 @@ export function teamStreamApply(state, ev) {
         && (m.agent || '') === (row.speaker || ''))?.session_id
       if (sid && tails[sid]) { tails = { ...tails }; delete tails[sid] }
     }
-    // 撤回标记会同步推来同一行的新版本；待处理列表里这一条要立刻消失。
-    const queue = row.withdrawn && (s.queue || []).length
-      ? s.queue.filter((x) => x && x.id !== row.id) : s.queue
-    return { ...s, rows: mergeTeamMessages(s.rows, [row]), tails, queue }
+    return { ...s, rows: mergeTeamMessages(s.rows, [row]), tails, queue: s.queue }
   }
   if (ev.type === 'team_summary') {
     return { ...s, summary: ev.data || s.summary }
@@ -132,7 +135,7 @@ export function teamRunByMessage(state, members, labels) {
   const tails = s.tails || {}
   const nameOf = (m) => {
     const info = bySid.get(m.session_id)
-    return { name: info ? (info.agent ? (info.name || info.agent) : general) : (m.agent || general),
+    return { name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.display_name || m.agent || general),
       icon: info?.icon || '🤖' }
   }
   const out = new Map()
@@ -156,6 +159,51 @@ export function teamRunByMessage(state, members, labels) {
   return out
 }
 
+// 处理中的成员轮气泡（2026-12-19）：有已流出的回复文字就显示末尾约 400 字
+// （带光标）；只在思考、还没有回复文字时显示它最后一行思考（与单聊 LiveTail
+// 同口径：最新一个非空行，太长保留末尾 160 字，完整文本悬停看）；两样都
+// 没有时调用方画「思考中」打字机。
+export const TEAM_TAIL_CHARS = 400
+export const TEAM_THINKING_CHARS = 160
+export function teamRunTailText(tail) {
+  const c = String(tail?.content || '').trim()
+  if (!c) return ''
+  return c.length > TEAM_TAIL_CHARS ? '…' + c.slice(-TEAM_TAIL_CHARS) : c
+}
+export function teamRunThinkingText(tail) {
+  const raw = String(tail?.reasoning || '')
+  const line = raw.split('\n').map((x) => x.trim()).filter(Boolean).pop() || ''
+  return line.length > TEAM_THINKING_CHARS ? '…' + line.slice(-TEAM_THINKING_CHARS) : line
+}
+
+// 正在进行的成员轮（例如成员回复里 @ 另一位成员触发的接力）：
+// 这些轮不属于 s.queue 里的任何消息条目，单独给群时间线画一条进行中行，
+// 让成员工作时消息列表里始终有加载动画。已被运行中消息条目覆盖的轮不重复画。
+export function teamRunningMembers(state, members, labels) {
+  const s = state || {}
+  const general = labels?.general || MAIN_AGENT_NAME
+  const bySid = new Map((members || []).filter((m) => m && m.session_id).map((m) => [m.session_id, m]))
+  const tails = s.tails || {}
+  const covered = new Set()
+  for (const item of s.queue || []) {
+    if (!item || item.status !== 'running') continue
+    for (const id of item.task_ids || []) covered.add(String(id))
+  }
+  const out = []
+  for (const m of s.members || []) {
+    const task = m && m.task
+    if (!task || task.status !== 'running' || covered.has(String(task.id))) continue
+    const info = bySid.get(m.session_id)
+    out.push({
+      session_id: m.session_id,
+      name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.agent ? (m.display_name || m.name || m.agent) : general),
+      icon: info?.icon || m.icon || '🤖',
+      tail: tails[m.session_id] || { content: '', reasoning: '' },
+    })
+  }
+  return out
+}
+
 // 群成员入口（票 07）：team-members 的每项都带一个真实成员会话 id，通用成员
 // （agent=''）也一样。列表按服务端给的建群顺序返回，这里保持原序；没拉到的
 // 会话 id 不画入口，避免出现点了却跳不到对话的链接。
@@ -163,7 +211,7 @@ export function teamMemberEntries(members, labels) {
   const general = labels?.general || MAIN_AGENT_NAME
   return (members || []).filter((m) => m && m.session_id).map((m) => ({
     agent: m.agent || '', session_id: m.session_id,
-    name: m.agent ? (m.name || m.agent) : general,
+    name: m.agent ? (m.display_name || m.name || m.agent) : general,
     icon: m.icon || '🤖',
   }))
 }
@@ -214,7 +262,8 @@ function teamTaskMeta(raw) {
 export function teamRows(items, members, labels) {
   const byAgent = new Map((members || []).map((m) => [m.agent || '', m]))
   const general = labels?.general || MAIN_AGENT_NAME
-  return mergeTeamMessages(items).map((m) => {
+  // 残留的旧撤回行（withdrawn）与删除标记行不再渲染：删除行后它们只可能是旧快照/迟到事件留下的。
+  return mergeTeamMessages(items).filter((m) => m && !m.withdrawn && !m.deleted).map((m) => {
     const speaker = m.speaker || ''
     const member = byAgent.get(speaker)
     // 子任务结论不是团队成员说的：用单独的图标，避免被误认成某位成员的回复。
@@ -222,7 +271,7 @@ export function teamRows(items, members, labels) {
     // 回复和错误气泡都署名（错误气泡落在出错成员的位置）；用户消息不署名。
     const named = m.kind === 'reply' || m.kind === 'notice'
     const name = !named && !speaker ? ''
-      : member ? (member.agent ? (member.name || member.agent) : general) : (speaker || general)
+      : member ? (member.agent ? (member.display_name || member.name || member.agent) : general) : (speaker || general)
     // 提示行统一（ADR 0123/0125）：区分系统进度提示与终态结果；终态带状态徽标。
     const progress = m.kind === 'notice' && String(m.text || '').startsWith('已启动子任务【')
     const taskStatus = m.task?.status || ''
@@ -234,9 +283,8 @@ export function teamRows(items, members, labels) {
         (cancelled ? 'cancelled' : (m.text === 'The turn failed.' ? 'failed' : ''))
     }
     return {
-      id: m.id, kind: m.kind, withdrawn: !!m.withdrawn, cancelled, progress, noticeStatus,
-      // 撤回只留时间线行占位，不再显示原文
-      text: m.withdrawn ? '' : (m.text || ''), task_id: m.task_id || '',
+      id: m.id, kind: m.kind, cancelled, progress, noticeStatus,
+      text: m.text || '', task_id: m.task_id || '',
       // 用户消息没有发言人，也不给它挂成员会话入口
       speaker, name, session_id: named ? teamMemberSession(members, speaker) : '',
       meta: m.kind === 'reply' ? teamTaskMeta(m.task) : null,
@@ -290,7 +338,7 @@ export function teamQueueView(state, members, labels) {
     const mentions = (item.mentions || []).map((agent) => {
       if (!agent) return MAIN_AGENT_NAME
       const info = byAgent.get(agent)
-      return (info && (info.name || info.agent)) || agent
+      return (info && (info.display_name || info.name || info.agent)) || agent
     })
     return {
       id: item.id, text: item.text || '', created_at: item.created_at || 0,

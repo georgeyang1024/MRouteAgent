@@ -83,6 +83,18 @@ test('a stored event already seen is dropped, whoever sends it again', () => {
   assert.deepEqual(h.got.events.map((e) => e.id), [5, 6])
 })
 
+test('a deletion marker with no transport id reaches onEvent after the same row id was consumed', () => {
+  const h = harness()
+  h.sources[0].emit({ id: 4, task_id: 't1', type: 'team_message', data: { id: 4, kind: 'user' } })
+  h.sources[0].emit(CAUGHT)
+  // 服务端删除标记的传输层 id 为 null（ADR 0129）：data.id 是已见过的行 id，
+  // 若事件本身也带 id=4 会被 after 游标去重丢掉，导致撤回的行留在时间线上。
+  h.sources[0].emit({ id: null, type: 'team_message', data: { id: 4, deleted: true } })
+  assert.deepEqual(h.got.events.map((e) => [e.id, e.data?.id, e.data?.deleted]),
+    [[4, 4, undefined], [null, 4, true]])
+  assert.equal(h.sub.after, 4)
+})
+
 test('the backoff grows to 10 seconds while the service stays away, and resets after a catch-up', () => {
   const h = harness()
   const waits = []

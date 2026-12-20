@@ -31,9 +31,10 @@ export function agentOptions(items, labels = {}) {
     if (!a || !a.name) continue
     const bad = a.ok === false || ['missing', 'error'].includes(a.status)
     const src = a.source === 'project' ? project : system
+    const shown = a.display_name || a.name
     out.push({
       value: a.name,
-      label: bad ? `${broken} ${a.name}` : `${a.icon || '🤖'} ${a.name}`,
+      label: bad ? `${broken} ${shown}` : `${a.icon || '🤖'} ${shown}`,
       title: bad ? (a.errors?.[0] || '') : [a.description, src].filter(Boolean).join(' · '),
       source: a.source || 'system',
       status: a.status || 'ok',
@@ -59,7 +60,7 @@ export function taskAgentView(task, labels = {}) {
     }
   }
   return {
-    text: `${brief.icon || '🤖'} ${name}`,
+    text: `${brief.icon || '🤖'} ${brief.display_name || brief.name || name}`,
     cls: '',
     title: brief.description || '',
   }

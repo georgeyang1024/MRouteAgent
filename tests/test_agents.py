@@ -98,6 +98,26 @@ def test_yml_suffix_is_recognized(layout, settings):
 
 # -- YAML 解析与校验 ---------------------------------------------------------------
 
+def test_name_key_sets_display_name_and_falls_back_to_agent_key(layout, settings):
+    make_agent(layout, "analyst", "name: 数据分析师\ndescription: 分析\n")
+    make_agent(layout, "plain", "description: 无显示名\n")
+    listed = {a["name"]: a for a in agents.list_agents(str(layout["proj"]))}
+    assert listed["analyst"]["display_name"] == "数据分析师"
+    assert listed["plain"]["display_name"] == "plain"
+    out = agents.resolve("chat", "analyst", str(layout["proj"]), settings)
+    assert out["name"] == "analyst" and out["display_name"] == "数据分析师"
+    assert agents.display_name(str(layout["proj"]), "analyst") == "数据分析师"
+    assert agents.display_name(str(layout["proj"]), "plain") == "plain"
+    assert agents.display_name(str(layout["proj"]), "ghost") == "ghost"
+
+
+@pytest.mark.parametrize("value", ["123", "''", "'" + "长" * 65 + "'", '"甲\\n乙"'])
+def test_name_key_must_be_a_bounded_single_line_string(layout, value):
+    make_agent(layout, "badname", f"description: x\nname: {value}\n")
+    listed = agents.list_agents(str(layout["proj"]))
+    assert not listed[0]["ok"] and "name" in listed[0]["errors"][0]
+
+
 def test_description_required_and_bounded(layout):
     make_agent(layout, "nodesc", "modify_exec: false\n")
     make_agent(layout, "longdesc", "description: " + "长" * 201 + "\n")

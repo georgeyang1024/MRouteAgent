@@ -101,6 +101,25 @@ def test_list_note_only_agent_is_warn_and_missing_file_is_reported(client):
     assert any(a["name"] == "noted" and a["status"] == "missing" for a in out["items"])
 
 
+def test_agent_name_key_is_a_display_name_and_editable_through_the_api(client):
+    sys_file(client, "analyst", "name: 数据分析师\ndescription: 分析\n")
+    out = client.get("/api/agents").json()
+    row = next(a for a in out["items"] if a["name"] == "analyst")
+    assert row["name"] == "analyst" and row["display_name"] == "数据分析师"
+    detail = client.get("/api/agents/analyst").json()
+    assert detail["name"] == "analyst" and detail["display_name"] == "数据分析师"
+    assert detail["brief"]["display_name"] == "数据分析师"
+    raw = client.get("/api/agents/analyst/raw").json()
+    assert raw["display_name"] == "数据分析师" and raw["keys"]["name"] == "数据分析师"
+    rendered = client.post("/api/agents/render", json={"rows": [
+        {"key": "name", "defined": True, "value": "首席分析师"},
+        {"key": "description", "defined": True, "value": "分析"},
+    ]}).json()
+    assert "name: 首席分析师" in rendered["yaml"]
+    assert client.put("/api/agents/system/analyst", json={"yaml": rendered["yaml"]}).status_code == 200
+    assert client.get("/api/agents/analyst").json()["brief"]["display_name"] == "首席分析师"
+
+
 def test_detail_returns_every_key_with_source_and_inactive_marks(client):
     sys_file(client, "reviewer", "description: 只读评审者\nschedules: true\nmcp: []\n")
     out = client.get("/api/agents/reviewer", params={"slot": "task"}).json()

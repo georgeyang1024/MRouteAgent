@@ -52,11 +52,6 @@ function modelCell(row) {
   return modelText(row.model, { random: t('chat.agentModelRandom'), autoOrder: (mode) => t('chat.autoOrder_' + mode) })
     || t('agentSettings.followSystem')
 }
-function delegateCell(row) {
-  if (row.subagents === true) return t('agentSettings.delegateYes')
-  if (row.subagents === false) return t('agentSettings.delegateNo')
-  return t('agentSettings.followSystem')
-}
 function usedLabel(part) {
   if (part.key === 'integration') return t('agentSettings.usedIntegration')
   if (part.key === 'assistant') return t('agentSettings.usedAssistant')
@@ -125,6 +120,9 @@ const detailIssues = computed(() => {
 })
 // 文件不在了（找不到）时既不能编辑也不能删：写接口按名字找文件，找不到就 404。
 const detailEditable = computed(() => !!detail.value?.system && !!detail.value?.path)
+// 对外显示的名字：YAML 的 name（未定义时就是 agent 名）；路由与保存仍用 agent 名。
+const detailDisplay = computed(() =>
+  detail.value?.brief?.display_name || detail.value?.display_name || detail.value?.name || '')
 
 // 场景约束（ADR 0116 第 2 节的钳制表）：哪些 key 在哪些场景不适用；
 // agent 自己定义了的那几项带 ⚠，没定义的照常走各场景的系统配置。
@@ -159,7 +157,8 @@ async function doCreate() {
   busy.value = true
   error.value = ''
   try {
-    await api.post('/agents/system', { name, yaml: `description: ${t('agentSettings.newDescription')}\n` })
+    // 新建的 agent 默认关掉子智能体（委派）；需要时在编辑弹窗里勾选子智能体打开。
+    await api.post('/agents/system', { name, yaml: `description: ${t('agentSettings.newDescription')}\nsubagents: false\n` })
     newName.value = ''
     creating.value = false
     await load()
@@ -243,7 +242,8 @@ function copyProject(row) {
     </div>
 
     <div class="agent-detail-head">
-      <h3>{{ detail.brief?.icon || detail.icon || '🤖' }} <span class="mono">{{ detail.name }}</span></h3>
+      <h3>{{ detail.brief?.icon || detail.icon || '🤖' }} <span class="mono">{{ detailDisplay }}</span></h3>
+      <span v-if="detail.name && detail.name !== detailDisplay" class="mono muted small">{{ detail.name }}</span>
       <span class="src-tag" :class="{ agent: rowSource(detail) === 'project' }"
             :title="rowSource(detail) === 'shadowed' ? t('agentSettings.shadowedHint') : ''">{{ sourceLabel(detail) }}</span>
       <span class="tag" :class="agentStatus(detail)">{{ statusLabel(detail) }}</span>
@@ -259,8 +259,6 @@ function copyProject(row) {
         </span></div>
       <div class="kv-row"><span class="kv-key">{{ t('agentSettings.modelCol') }}</span>
         <span class="kv-val">{{ modelCell(detail) }}</span></div>
-      <div class="kv-row"><span class="kv-key">{{ t('agentSettings.delegateCol') }}</span>
-        <span class="kv-val">{{ delegateCell(detail) }}</span></div>
     </div>
 
     <template v-if="detailIssues.length">
@@ -283,7 +281,12 @@ function copyProject(row) {
     <table v-if="detailFold.rows.length" class="eff-table"><tbody>
       <tr v-for="row in detailFold.rows" :key="row.key" :class="{ off: !row.active }">
         <td>{{ row.label }}</td>
-        <td>{{ row.value }} <span v-if="row.note" class="muted small">（{{ row.note }}）</span></td>
+        <td>
+          <pre v-if="row.key === 'prompt' && row.value" class="agent-prompt-val">{{ row.value }}</pre>
+          <span v-else-if="row.key === 'prompt'" class="muted">—</span>
+          <template v-else>{{ row.value }}</template>
+          <span v-if="row.note" class="muted small">（{{ row.note }}）</span>
+        </td>
         <td><span class="src-tag agent">{{ t('chat.agentSourceAgent') }}</span></td>
       </tr>
     </tbody></table>
@@ -293,7 +296,12 @@ function copyProject(row) {
         <table class="eff-table"><tbody>
           <tr v-for="row in detailFold.rest.rows" :key="row.key" :class="{ off: !row.active }">
             <td>{{ row.label }}</td>
-            <td>{{ row.value }} <span v-if="row.note" class="muted small">（{{ row.note }}）</span></td>
+            <td>
+              <pre v-if="row.key === 'prompt' && row.value" class="agent-prompt-val">{{ row.value }}</pre>
+              <span v-else-if="row.key === 'prompt'" class="muted">—</span>
+              <template v-else>{{ row.value }}</template>
+              <span v-if="row.note" class="muted small">（{{ row.note }}）</span>
+            </td>
             <td><span class="src-tag sys">{{ t('chat.agentSourceSys') }}</span></td>
           </tr>
         </tbody></table>
@@ -353,18 +361,18 @@ function copyProject(row) {
         <thead>
           <tr><th>{{ t('common.name') }}</th><th>{{ t('agentSettings.source') }}</th>
             <th>{{ t('agentSettings.description') }}</th><th>{{ t('agentSettings.modelCol') }}</th>
-            <th>{{ t('agentSettings.delegateCol') }}</th><th>{{ t('agentSettings.statusTitle') }}</th>
+            <th>{{ t('agentSettings.statusTitle') }}</th>
             <th>{{ t('agentSettings.usedBy') }}</th><th></th></tr>
         </thead>
         <tbody>
           <tr v-for="row in shown" :key="row.source + row.name" :class="{ dim: rowSource(row) === 'shadowed' }">
             <td class="nowrap">{{ row.icon || '🤖' }}
-              <button class="link mono" @click="openDetail(row)">{{ row.name }}</button></td>
+              <button class="link mono" :title="row.name" @click="openDetail(row)">{{ row.display_name || row.name }}</button>
+              <span v-if="row.display_name && row.display_name !== row.name" class="mono muted small" style="margin-left: 4px">{{ row.name }}</span></td>
             <td class="nowrap"><span class="src-tag" :class="{ agent: rowSource(row) === 'project' }"
               :title="rowSource(row) === 'shadowed' ? t('agentSettings.shadowedHint') : ''">{{ sourceLabel(row) }}</span></td>
             <td>{{ row.description || (row.errors || []).join('；') || '—' }}</td>
             <td class="small">{{ modelCell(row) }}</td>
-            <td class="small">{{ delegateCell(row) }}</td>
             <td class="nowrap">
               <span class="tag" :class="agentStatus(row)">{{ statusLabel(row) }}</span>
               <span v-if="statusTitle(row)" class="small muted" :title="statusTitle(row)"> ⓘ</span>

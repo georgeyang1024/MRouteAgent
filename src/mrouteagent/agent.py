@@ -198,6 +198,114 @@ def session_mode(session: dict | None) -> str:
     return str((session or {}).get("source") or "")
 
 
+class TeamModelFallback:
+    """一轮内最多一次：团队成员会话（含成员派出的子任务）的模型走入死路时，
+    改用团队（父群）会话正在选用的模型（ADR 0128）。
+
+    资格：成员会话（source='chat' 且 team_id 非空，含 chat/compact 轮）取
+    team_id；mode='task'、会话非 chat/team、无 ext_source 且 task.meta.team_group_id
+    非空的委派子任务（含嵌套）取该 id；其余一律不参与（group_id 为空，失败文案也不加注）。
+    父群实时读取：必须存在、未删除、source='team'。候选必须此刻就能接住：本轮未试过
+    （exclude_ids 由调用方给出）、可用（未禁用/未冷却）、vision 兼容、不在并发上限；
+    自动候选还要满足 context_needed。回退不写、不清任何冷却，也不改会话持久化的模型选择。
+    """
+
+    def __init__(self, agent: "Agent", task: dict | None, session: dict | None):
+        self.agent = agent
+        self.db = agent.db
+        self.task = task or {}
+        self.session = session
+        self.group_id = self._group_id()
+        self.used = False
+        self.reason = ""
+
+    def _group_id(self) -> str:
+        if is_team_member_session(self.session):
+            return str(self.session.get("team_id") or "")
+        task = self.task
+        if (task.get("mode") or "task") != "task":
+            return ""
+        session = self.session
+        if session is not None and (session.get("source") in ("chat", "team")
+                                    or session.get("ext_source")):
+            return ""
+        raw = task.get("meta")
+        try:
+            meta = json.loads(raw) if isinstance(raw, str) and raw else raw
+        except (TypeError, ValueError):
+            meta = None
+        if not isinstance(meta, dict):
+            return ""
+        return str(meta.get("team_group_id") or "")
+
+    def take(self, *, vision: bool = False, exclude_ids: set[int] | None = None,
+             context_needed: int = 0) -> dict | None:
+        """The team model that can take the next call now, or None; a hit uses
+        up this turn's one fallback."""
+        model = self.pick(vision=vision, exclude_ids=exclude_ids, context_needed=context_needed)
+        if model is not None:
+            self.used = True
+        return model
+
+    def pick(self, *, vision: bool = False, exclude_ids: set[int] | None = None,
+             context_needed: int = 0) -> dict | None:
+        self.reason = ""
+        if not self.group_id:
+            return None
+        if self.used:
+            self.reason = "the team model fallback was already used this turn"
+            return None
+        group = self.db.get_session(self.group_id)
+        if group is None:
+            self.reason = "the team conversation no longer exists"
+            return None
+        if group.get("deleted_at"):
+            self.reason = "the team conversation was deleted"
+            return None
+        if group.get("source") != "team":
+            self.reason = "the team conversation is not a team"
+            return None
+        exclude = set(exclude_ids or ())
+        scheduler = self.agent.scheduler
+        pinned = int(group.get("model_id") or 0)
+        if pinned > 0:
+            model = self.db.get_model(pinned)
+            if model is None:
+                self.reason = "the team's pinned model no longer exists"
+                return None
+            if model["id"] in exclude:
+                self.reason = "the team's pinned model was already tried this turn"
+                return None
+            if not scheduler.usable(model):
+                self.reason = "the team's pinned model is disabled or cooling down"
+                return None
+            if vision and not model.get("vision"):
+                self.reason = "the team's pinned model does not take images"
+                return None
+            if scheduler.full(model):
+                self.reason = "the team's pinned model is at its concurrency limit"
+                return None
+            return model
+        order = group.get("auto_order")
+        if not isinstance(order, str) or order not in Scheduler.TASK_ORDERS:
+            order = None  # Scheduler resolves it to model_sort_chat
+        model = scheduler.pick_free(order=order, vision=vision, exclude_ids=exclude,
+                                    context_needed=context_needed)
+        if model is None:
+            available = scheduler.available(vision, context_needed, exclude)
+            self.reason = ("no team model has a free concurrency slot" if available
+                           else "no team model is enabled, available and compatible")
+        return model
+
+    def note(self) -> str:
+        """Suffix appended before the failure's `Last error`; empty without a team."""
+        if not self.group_id:
+            return ""
+        if self.used:
+            return " Team model fallback was already used this turn."
+        return f" Team model fallback unavailable: {self.reason or 'no model could take the call'}."
+
+
 def team_member_prompt_section(db: Database, session: dict) -> str:
     """成员模式的团队协作提示（ADR 0124）：不能使用子智能体，改为在回复里
     @成员名 走群聊 @ 路由。成员名单从所属群实时读取，不写入提示词快照。"""
@@ -210,8 +318,18 @@ def team_member_prompt_section(db: Database, session: dict) -> str:
     members = db.team_members(team_id, deleted=False)
     if not members:
         return ""
-    names = ["@" + MAIN_AGENT_NAME if not m["agent"] else "@" + m["agent"] for m in members]
-    me = "@" + (session.get("agent") or MAIN_AGENT_NAME)
+    cwd = team.get("cwd") or session.get("cwd") or "."
+
+    def token(agent: str) -> str:
+        if not agent:
+            return "@" + MAIN_AGENT_NAME
+        who = agents.display_name(cwd, agent)
+        if who and who != MAIN_AGENT_NAME and not any(ch.isspace() for ch in who):
+            return "@" + who
+        return "@" + agent
+
+    names = [token(m["agent"] or "") for m in members]
+    me = token(session.get("agent") or "")
     return (
         "<agent_team>\n"
         f"You are {me}, a member of the agent team \"{team.get('title') or 'agent team'}\" in a group chat. "
@@ -1232,6 +1350,7 @@ class Agent:
         fails or is cancelled leaves it as it was."""
         if not session or not history:
             raise TaskFailed("Nothing to compact: this session has no history yet.")
+        team_fb = TeamModelFallback(self, task, session)
         choice = self._session_choice(task, session, settings)
         is_chat = True
         order = choice["order"] or str(settings.get("model_sort_chat") or "high")
@@ -1275,7 +1394,7 @@ class Agent:
         before = fixed + llm.estimate_message_tokens(history)
         summary, summarizer = await self._compact(history, model, settings, emit, stats, task["id"], choice["pinned"], retry,
                                                   reason=COMPACTION_REASON_MANUAL, focus=task["instruction"],
-                                                  order=order, images=images)
+                                                  order=order, images=images, team_fb=team_fb)
         if not summary.strip():
             raise TaskFailed("The model returned an empty summary, so the history was left as it was.")
         messages = [{"role": "user", "content": COMPACTION_RESUME.format(summary=summary)},
@@ -1350,6 +1469,8 @@ class Agent:
 
         # Retries spent since the last successful call, for when every model has failed.
         retry = {"used": 0}
+        # ADR 0128: one fallback to the team (parent) group's model in this turn.
+        team_fb = TeamModelFallback(self, task, session)
         # A reopened task keeps its stats and prefers the last model it used,
         # so the prompt cache stays warm; when that model is unavailable the
         # normal selection takes over (ADR 0126).
@@ -1479,7 +1600,7 @@ class Agent:
                 # current model, the same as pinned turns (ADR 0102).
                 summary, summarizer = await self._compact(messages, model, settings, emit, stats, task["id"],
                                                           pinned_id, retry, order=order, images=images,
-                                                          vision=vision)
+                                                          vision=vision, team_fb=team_fb)
                 switch(summarizer)
                 # The history swap breaks the prompt cache anyway, so the system
                 # prompt is refreshed around the newest configuration (ADR 0110).
@@ -1524,8 +1645,11 @@ class Agent:
             # limit. The task leaves it at once for a model with a free slot —
             # nothing failed, so no cooldown — and waits in place only when no
             # model has a slot left; the task's time limit still applies.
-            slot_model = await self._take_call_slot(model, emit, pinned_id, order=order, vision=vision)
+            slot_model = await self._take_call_slot(model, emit, pinned_id, order=order, vision=vision,
+                                                    team_fb=team_fb)
             if slot_model is not model:
+                if team_fb.used and pinned_id:
+                    retry["pinned_used"] = 0  # the fallback model gets its own pinned retry budget
                 switch(slot_model)
                 continue  # re-check the context against the new model's window
             if mode == "task" and self.db.count_queued_messages(task["id"]):
@@ -1547,23 +1671,32 @@ class Agent:
             except llm.LLMError as e:
                 self._note_pool_wedge(e)
                 emit("delta", {"kind": "reset", "text": ""})  # drop whatever was streamed from the failed call
+                retry.setdefault("tried", set()).add(call_model["id"])
                 if pinned_id:  # no failover on a pinned model: retry it alone
                     model = await self._retry_pinned(call_model, str(e), emit, retry, timeout=e.timeout,
                                                      status=e.status)
                     if model is None:
-                        calls = int(self.db.get_setting("pinned_model_retries") or 0) + 1
-                        raise TaskFailed(f"The pinned model {model_label(call_model)} failed {calls} times; "
-                                         f"this turn stopped. Last error: {e}")
+                        failed = set(retry.get("tried") or ()) | set(retry.get("rotated") or ())
+                        nxt = team_fb.take(vision=vision, exclude_ids=failed)
+                        if nxt is None:
+                            calls = int(self.db.get_setting("pinned_model_retries") or 0) + 1
+                            raise TaskFailed(f"The pinned model {model_label(call_model)} failed {calls} times; "
+                                             f"this turn stopped.{team_fb.note()} Last error: {e}")
+                        retry["pinned_used"] = 0
+                        emit("failover", {"from": model_label(call_model), "to": model_label(nxt),
+                                          "team_fallback": True, "team": team_fb.group_id})
+                        switch(nxt)
                     continue
                 needed = math.ceil(used / threshold) if used and threshold > 0 else 0
                 model = await self._fail_over(model, str(e), emit, retry, order=order, vision=vision,
-                                              timeout=e.timeout, context_needed=needed, status=e.status)
+                                              timeout=e.timeout, context_needed=needed, status=e.status,
+                                              team_fb=team_fb)
                 switch(model)
                 continue
             finally:
                 self.scheduler.release(call_model)
             self._call_succeeded(call_model, retry)
-            if chat_session and call_model["id"] != last_id:  # what the next turn stays on
+            if chat_session and call_model["id"] != last_id and not team_fb.used:  # what the next turn stays on
                 last_id = call_model["id"]
                 self.db.update_session(chat_session["id"], last_model_id=last_id)
             # Round-start switches (failover, busy-swap, compaction) are not what
@@ -1724,7 +1857,7 @@ class Agent:
         self.log_delivery(task, session, stats["models"], int(stats["tool_calls"]), ms)
 
     async def _take_call_slot(self, model: dict, emit: Emit, pinned_id: int = 0, order: str | None = None,
-                              vision: bool = False) -> dict:
+                              vision: bool = False, team_fb: TeamModelFallback | None = None) -> dict:
         """Reserve a concurrency slot for one model call.
 
         Returns the model the call should use: the same one, with its slot
@@ -1732,11 +1865,18 @@ class Agent:
         free slot (nothing failed, so no cooldown). Only when no model has a
         slot left does it wait for one on the original model and return that.
         A pinned session never switches away here: its model is the only one,
-        so a full one is waited for in place.
+        so a full one is waited for in place — except a team member turn, which
+        may fall back once to the team (parent) group's model when it has a
+        free slot (ADR 0128).
         """
         if self.scheduler.take(model):
             return model
         if pinned_id:
+            nxt = team_fb.take(vision=vision) if team_fb is not None else None
+            if nxt is not None:
+                emit("model_busy", {"from": model_label(model), "to": model_label(nxt),
+                                    "team_fallback": True, "team": team_fb.group_id})
+                return nxt
             emit("model_wait", {"model": model_label(model), "limit": self.scheduler.limit(model)})
             await self.scheduler.wait_slot(model)
             return model
@@ -1744,6 +1884,11 @@ class Agent:
         if free is not None and free["id"] != model["id"]:
             emit("model_busy", {"from": model_label(model), "to": model_label(free)})
             return free
+        nxt = team_fb.take(vision=vision) if team_fb is not None else None
+        if nxt is not None and nxt["id"] != model["id"]:
+            emit("model_busy", {"from": model_label(model), "to": model_label(nxt),
+                                "team_fallback": True, "team": team_fb.group_id})
+            return nxt
         emit("model_wait", {"model": model_label(model), "limit": self.scheduler.limit(model)})
         await self.scheduler.wait_slot(model)
         return model
@@ -1776,16 +1921,20 @@ class Agent:
     async def _fail_over(self, model: dict, error: str, emit: Emit,
                          retry: dict | None = None, order: str | None = None, vision: bool = False,
                          timeout: bool = False, context_needed: int = 0,
-                         compacting: bool = False, status: int | None = None) -> dict:
+                         compacting: bool = False, status: int | None = None,
+                         team_fb: TeamModelFallback | None = None) -> dict:
         """An automatic call failed. A 4xx/5xx cools the model down at once and
         rotates; any other failure retries the same model after a short wait, as
         many times as `auto_model_retries` says, and the failure after the last
         retry cools it down. Cooling models (and, outside compaction, models too
         small for the current context) are skipped and do not consume the
-        rotation budget (ADR 0102)."""
+        rotation budget (ADR 0102). A team member turn with no model left to
+        rotate to may fall back once to the team (parent) group's model
+        (ADR 0128)."""
         retry = retry if retry is not None else {}
         failures = retry.setdefault("failures", {})
         rotated = retry.setdefault("rotated", set())
+        retry.setdefault("tried", set()).add(model["id"])
         retries = int(self.db.get_setting("auto_model_retries") or 1)
         failures_before_cooldown = retries + 1
         n = failures.get(model["id"], 0) + 1
@@ -1806,8 +1955,18 @@ class Agent:
         nxt = self.scheduler.pick(order=order, vision=vision, context_needed=needed,
                                   exclude_ids=rotated)
         if nxt is None or 1 + len(rotated) >= limit:
+            cand = None
+            if team_fb is not None:
+                failed = set(rotated) | set(retry.get("tried") or ())
+                cand = team_fb.take(vision=vision, exclude_ids=failed, context_needed=needed)
+            if cand is not None:
+                rotated.add(cand["id"])
+                emit("failover", {"from": model_label(model), "to": model_label(cand),
+                                  "team_fallback": True, "team": team_fb.group_id})
+                return cand
+            note = team_fb.note() if team_fb is not None else ""
             raise TaskFailed(
-                f"No further model is available for this turn ({1 + len(rotated)}/{limit} tried). "
+                f"No further model is available for this turn ({1 + len(rotated)}/{limit} tried).{note} "
                 f"Last error from {model_label(model)}: {error}")
         rotated.add(nxt["id"])
         emit("failover", {"from": model_label(model), "to": model_label(nxt)})
@@ -1826,9 +1985,11 @@ class Agent:
                        stats: dict, task_id: str, pinned_id: int = 0,
                        retry: dict | None = None, reason: str = COMPACTION_REASON_FULL,
                        focus: str = "", order: str | None = None, images: Any = None,
-                       vision: bool = False) -> tuple[str, dict]:
+                       vision: bool = False, team_fb: TeamModelFallback | None = None) -> tuple[str, dict]:
         """Have a model write the progress summary. Returns (summary, model that wrote it).
-        `focus` is what the user asked the summary to pay attention to, for a manual compaction."""
+        `focus` is what the user asked the summary to pay attention to, for a manual compaction.
+        `team_fb` is the turn's one team-model fallback (ADR 0128), shared with the
+        main loop; compaction ignores the context-size filter while compacting."""
         max_tokens = int(settings["summary_max_tokens"])
         prompt = COMPACTION_PROMPT.format(max_tokens=max_tokens, reason=reason)
         if focus.strip():
@@ -1849,8 +2010,11 @@ class Agent:
             ]
             # Same concurrency rule as the main loop: switch away from a full
             # model, wait only when nothing has a slot left.
-            slot_model = await self._take_call_slot(model, emit, pinned_id, order=order, vision=vision)
+            slot_model = await self._take_call_slot(model, emit, pinned_id, order=order, vision=vision,
+                                                    team_fb=team_fb)
             if slot_model is not model:
+                if team_fb is not None and team_fb.used and pinned_id and retry is not None:
+                    retry["pinned_used"] = 0  # the fallback model gets its own pinned retry budget
                 model = slot_model
                 continue
             call_model = model
@@ -1861,19 +2025,34 @@ class Agent:
                                       session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id)
             except llm.LLMError as e:
                 self._note_pool_wedge(e)
+                if retry is not None:
+                    retry.setdefault("tried", set()).add(call_model["id"])
                 if pinned_id:  # a pinned model is retried alone, like the main loop
                     nxt = await self._retry_pinned(call_model, str(e), emit, retry or {}, timeout=e.timeout,
                                                    status=e.status)
                     if nxt is None:
+                        failed = (set((retry or {}).get("tried") or ())
+                                  | set((retry or {}).get("rotated") or ()))
+                        cand = (team_fb.take(vision=vision, exclude_ids=failed)
+                                if team_fb is not None else None)
+                        if cand is not None:
+                            if retry is not None:
+                                retry["pinned_used"] = 0
+                            emit("failover", {"from": model_label(call_model), "to": model_label(cand),
+                                              "team_fallback": True, "team": team_fb.group_id})
+                            model = cand
+                            continue
                         calls = int(self.db.get_setting("pinned_model_retries") or 0) + 1
+                        note = team_fb.note() if team_fb is not None else ""
                         raise TaskFailed(f"The pinned model {model_label(call_model)} failed {calls} times; "
-                                         f"the summary was not written. Last error: {e}")
+                                         f"the summary was not written.{note} Last error: {e}")
                     continue
                 # Compaction's rotation skips cooling models but not models that
                 # look too small for the current context: shrinking it is the
                 # whole point of this step (ADR 0102).
                 model = await self._fail_over(model, str(e), emit, retry, order=order, vision=vision,
-                                              timeout=e.timeout, compacting=True, status=e.status)
+                                              timeout=e.timeout, compacting=True, status=e.status,
+                                              team_fb=team_fb)
                 continue
             finally:
                 self.scheduler.release(call_model)

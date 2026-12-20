@@ -8,7 +8,7 @@ export function slotAgentOptions(items, labels) {
   return [
     { name: '', label: main || MAIN_AGENT_NAME, source: 'main', icon: '🤖', ok: true },
     ...(items || []).map((a) => ({
-      name: a.name, label: a.name, icon: a.icon || '🤖',
+      name: a.name, label: a.display_name || a.name, icon: a.icon || '🤖',
       source: a.source === 'project' ? 'project' : 'system',
       ok: a.ok !== false, description: a.description || '',
       sourceLabel: a.source === 'project' ? project : system,
@@ -25,8 +25,9 @@ export function isCovered(config, key) {
 
 // 🚫 的悬停文字只用「图标 名字」，不插文字、不改变这一项的长宽。
 export function coveredName(info, mainLabel, fallback = '') {
-  if (!info || !info.name) return fallback || mainLabel || ''
-  return `${info.icon || '🤖'} ${info.name}`
+  const shown = info && (info.display_name || info.name)
+  if (!shown) return fallback || mainLabel || ''
+  return `${info.icon || '🤖'} ${shown}`
 }
 
 // agent 定义的 model 显示成设置页表单的同一份取值（与 GET /models 的 id 对齐）。

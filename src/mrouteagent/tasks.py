@@ -19,6 +19,7 @@ from .agent import (Agent, OverLimit, TaskFailed, is_team_member_session, load_s
 from .assistant import ASSISTANT_CALLER
 from .defaults import CONCLUSION_PROMPT, MAIN_AGENT_NAME, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
 from . import files, skills, project_mcp, scratch
+from . import agents
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
 from . import activity, runclock
@@ -59,11 +60,38 @@ TEAM_CONTEXT_META_KEY = "team_context"
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([^\s@]+)")
 
 
+def team_member_names(db, group_id: str, members: Iterable[dict]) -> list[dict]:
+    """给群成员行补上各自的显示名（YAML 的 ``name``，没定义就是 agent 名）：
+    @ 点名和成员名单都用它，内部仍按 agent 名（文件名）记。"""
+    group = db.get_session(group_id) if group_id else None
+    cwd = (group or {}).get("cwd") or "."
+    cache: dict[str, str] = {}
+    out = []
+    for member in members:
+        row = dict(member)
+        agent = row.get("agent") or ""
+        if agent and "display_name" not in row:
+            if agent not in cache:
+                cache[agent] = agents.display_name(cwd, agent)
+            row["display_name"] = cache[agent]
+        out.append(row)
+    return out
+
+
 def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
     """服务端点名解析（票 04，ADR 0124 放宽前界）：@ 前只要不是 ASCII 标识符字符
-    （即开头、空白、中文或标点后的 @ 都算，邮箱 x@a1 不算）；名字精确匹配成员
-    agent 名，@main 映射到通用成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
-    known = {m["agent"]: m["agent"] for m in members}
+    （即开头、空白、中文或标点后的 @ 都算，邮箱 x@a1 不算）；名字匹配成员
+    agent 名或其 YAML ``name`` 显示名（单段、不能叫 main），@main 映射到通用
+    成员（agent=''），其余跳过。按出现顺序去重，文本原样保留。"""
+    members = list(members)
+    ids = {m.get("agent") or "" for m in members} - {""}
+    known = {agent: agent for agent in ids}
+    for m in members:
+        agent = m.get("agent") or ""
+        display = str(m.get("display_name") or "").strip()
+        if agent and display and display != MAIN_AGENT_NAME and display not in ids \
+                and not any(ch.isspace() for ch in display):
+            known.setdefault(display, agent)
     mentions: list[str] = []
     for name in _MENTION_RE.findall(text or ""):
         # 正则按捕获组返回名字，@ 前面那个空白不计入；同名的多种写法不会漏掉。
@@ -89,6 +117,15 @@ def _task_hop(task: dict | None) -> int:
     try:
         data = json.loads(raw or "{}")
         return max(0, int(data.get("team_hop") or 0))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return 0
+
+
+def _task_team_message_id(task: dict | None) -> int:
+    """这条任务派发时锚定的群消息/回复行 id（ADR 0129 锚点守卫）：缺省 0。"""
+    raw = (task or {}).get("meta")
+    try:
+        return int(json.loads(raw or "{}").get("team_message_id") or 0)
     except (TypeError, ValueError, json.JSONDecodeError):
         return 0
 
@@ -179,6 +216,9 @@ def team_timeline_listener(db, state=None):
             group = _task_team_group(db, task)
             if not group:
                 return
+            anchor = _task_team_message_id(task)
+            if anchor and not db.team_message_exists(group, anchor):
+                return  # 触发它的群行已被撤回删除：不再补写孤儿提示（ADR 0129）
             child = str(data.get("child") or "")
             desc = str(data.get("description") or "").strip()[:120]
             speaker = (db.get_session(task["session_id"]) or {}).get("agent") or ""
@@ -203,9 +243,12 @@ def team_timeline_listener(db, state=None):
                 and session["source"] == "chat" and session["team_id"]):
             # 成员轮的最终回复（ADR 0121，票 03）。compaction 等非聊天轮不进群。
             group_id = session["team_id"]
+            anchor = _task_team_message_id(task)
+            if anchor and not db.team_message_exists(group_id, anchor):
+                return  # 触发它的群行已被撤回删除：不再补写孤儿回复/提示（ADR 0129）
             speaker = session["agent"] or ""
             hop = _task_hop(task)
-            members = db.team_members(group_id, deleted=False)
+            members = team_member_names(db, group_id, db.team_members(group_id, deleted=False))
             # ADR 0124：最终回复里的 @ 点名（排除自己）触发成员间接力；
             # 超过 hop 上限只落时间线，不再自动派发。
             route_mentions: list[str] = []
@@ -265,7 +308,14 @@ def team_timeline_listener(db, state=None):
             group = _task_team_group(db, task)
             if not group:
                 return
-            speaker = f"子任务 {task['agent'] or '通用'}"
+            anchor = _task_team_message_id(task)
+            if anchor and not db.team_message_exists(group, anchor):
+                return  # 触发它的群行已被撤回删除：不再补写子任务结论（ADR 0129）
+            agent_name = task.get("agent") or ""
+            task_session = db.get_session(task["session_id"]) or {}
+            who = (agents.display_name(task.get("cwd") or task_session.get("cwd") or ".", agent_name)
+                   if agent_name else "通用")
+            speaker = f"子任务 {who}"
             mid = db.add_team_message(group, kind, speaker, receipt, text[:TEAM_CHILD_TEXT_LIMIT])
             publish(group, mid)
             broadcast_team_rows(db, group)
@@ -371,6 +421,11 @@ class TaskManager:
         self._reopened_children: dict[str, set[str]] = {}  # parent turn -> receipts it reopened
         self._generating: dict[str, asyncio.Event] = {}  # one conclusion generation per receipt
         self._conclusion_errors: dict[str, str] = {}  # transient failure shown to callers, never stored
+        # 正在流式输出的思考/回复文字（按任务 id）：delta 不落库，只推给当时在线的
+        # 订阅者；保留一份内存副本，供新连上的会话流/群流在 caught_up 后补发，
+        # 打开正在跑的轮（agent团队 → 成员详情、断线重连）时已思考出的内容不丢。
+        # 本轮调用结束（llm_call）、reset 或任务终态时清掉。
+        self._stream_text: dict[str, dict[str, str]] = {}
         self._team_summary_tasks: dict[str, asyncio.Task] = {}  # one in-flight team summary per group
         self._stopping = False
         # Called with (receipt, type, data) for every stored trace event, after
@@ -616,7 +671,7 @@ class TaskManager:
         from .api import parse_mentions, team_dispatch
         
         db = self.db
-        members = db.team_members(session_id, deleted=False)
+        members = team_member_names(db, session_id, db.team_members(session_id, deleted=False))
         general = next((m for m in members if not m["agent"]), None)
         
         if general is None:
@@ -756,6 +811,7 @@ class TaskManager:
         self.db.unlink_attachments("SELECT ? AS id", (receipt,))
         self.db.execute("DELETE FROM tasks WHERE id = ?", (receipt,))
         self._session_of.pop(receipt, None)
+        self._stream_text.pop(receipt, None)
         event = self._done.pop(receipt, None)
         if event:
             event.set()
@@ -824,33 +880,33 @@ class TaskManager:
                 "jobs_removed": jobs}
 
     def team_withdraw_message(self, group_id: str, message_id: int) -> dict | None:
-        """撤回一条群消息：它派出的在跑/排队轮都停掉，接力 job 删除（后面
-        的点名不再派），时间线行只标 withdrawn=1 保留。返回 None 表示消息
-        不存在或不是 user 行。"""
+        """撤回一条群消息（ADR 0129）：删掉该用户行及它直接派生的 reply/notice 行，
+        从成员历史里移除对应广播段落，删接力 job（后面的点名不再派），撤回排队轮、
+        取消在跑轮。返回 None 表示消息不存在或不是 user 行。"""
         row = self.db.team_message(group_id, message_id)
-        if row is None or row["kind"] != "user":
+        if row is None or row["kind"] != "user" or row["withdrawn"]:
             return None
-        if row["withdrawn"]:
-            return {"ok": True, "already": True, "cancelled": 0, "withdrawn": 0,
-                    "jobs_removed": 0}
         unfinished = self.db.team_tasks_for_message(group_id, message_id)
         running = [t for t in unfinished if t["status"] == "running"]
         queued = [t for t in unfinished if t["status"] != "running"]
         # 先断路再收尾：本轮终态时监听器反查不到 job，就不会接力派下一成员。
         jobs = self.db.delete_team_jobs(group_id, message_id)
-        if not self.db.withdraw_team_message(group_id, message_id):
-            return None  # 并发撤回：另一个请求已经改过了
-        # ADR 0122：成员历史里那条广播也撤掉，下次开轮不再看见已撤回的内容。
-        self.db.drop_team_broadcast(group_id, message_id)
+        deleted_ids = self.db.delete_team_message_thread(group_id, message_id)
+        if deleted_ids is None:
+            return None  # 并发撤回：另一个请求已经删掉了
+        # ADR 0122：成员历史里这些行对应的广播段落也撤掉，下次开轮不再看见撤回内容。
+        for gone in deleted_ids:
+            self.db.drop_team_broadcast(group_id, gone)
+        # 行已删在取消/撤回之前：终态回调的锚点守卫看到锚点不在，不再补写群行。
         for task in queued:
             self.withdraw(task["id"])
         for task in running:
             self.cancel(task["id"])
-        fresh = self.db.team_message(group_id, message_id)
-        if fresh is not None:
-            self.publish_team_message(group_id, fresh)
-        return {"ok": True, "already": False, "cancelled": len(running),
-                "withdrawn": len(queued), "jobs_removed": jobs}
+        # 每个被删的行推一个删除标记：前端从时间线和排队列表里即时移除。
+        for gone in deleted_ids:
+            self.publish_team_message(group_id, {"id": gone, "deleted": True})
+        return {"ok": True, "deleted": True, "cancelled": len(running),
+                "withdrawn": len(queued), "jobs_removed": jobs, "deleted_ids": deleted_ids}
 
     def team_interject_message(self, group_id: str, message_id: int) -> dict | None:
         """让一条待处理群消息立即开跑（ADR 0036 语义）：它排在某个成员轮
@@ -1444,6 +1500,7 @@ class TaskManager:
             self._pump()
             return
         self._session_of.pop(receipt, None)
+        self._stream_text.pop(receipt, None)
         self._waiting.pop(receipt, None)  # a parent that died while waiting frees its slot again
         # A runner cancelled before its first step never reaches its own
         # handlers, so the final status is settled here.
@@ -1653,13 +1710,31 @@ class TaskManager:
         return True
 
     # -- trace events --------------------------------------------------------
+    def live_stream(self, receipt: str) -> dict[str, str] | None:
+        """在跑轮当前已流出的文字（内容/思考），没有或为空时返回 None。"""
+        cur = self._stream_text.get(receipt)
+        if not cur or not (cur.get("content") or cur.get("reasoning")):
+            return None
+        return {"content": cur.get("content", ""), "reasoning": cur.get("reasoning", "")}
+
     def emit(self, receipt: str, type_: str, data: dict) -> None:
         if type_ == "delta":
             # Streamed text is for whoever is watching right now; the complete
             # message is stored when the model call ends. Generated conclusions use
             # stored events, never this transient stream (ADR 0101).
+            kind = data.get("kind")
+            if kind == "reset":
+                self._stream_text.pop(receipt, None)
+            elif kind in ("content", "reasoning"):
+                text = data.get("text") or ""
+                if text:
+                    cur = self._stream_text.setdefault(receipt, {"content": "", "reasoning": ""})
+                    cur[kind] += text
             self._publish({"id": None, "task_id": receipt, "ts": time.time(), "type": type_, "data": data})
             return
+        if type_ == "llm_call" or (type_ == "status" and data.get("status") in FINAL_STATUSES):
+            # 本轮调用完成（完整内容已随 llm_call 落库）或任务结束：不再补发流式尾巴。
+            self._stream_text.pop(receipt, None)
         if self.db.get_task(receipt) is None:
             return  # its session was deleted while it was still winding down
         self._publish(self.db.add_event(receipt, type_, data))
@@ -1749,8 +1824,13 @@ class TaskManager:
         to the group event stream, which subscribes to '*'. The event carries the
         row's id, so a replay and the live copy of the same row deduplicate on
         the client. Callable from any thread like `activity_changed` (the send
-        handler runs in a thread pool)."""
-        event = {"id": row["id"], "task_id": row.get("task_id") or None, "session_id": group_id,
+        handler runs in a thread pool).
+
+        A deletion marker (ADR 0129) is not a stored row, so its transport-level
+        `id` is None: the client's `after` cursor is already at or past the
+        deleted row id, and an event carrying that id would be dropped as seen."""
+        event = {"id": None if row.get("deleted") else row["id"],
+                 "task_id": row.get("task_id") or None, "session_id": group_id,
                  "ts": time.time(), "type": "team_message", "data": row}
 
         def push() -> None:

@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS team_messages (
   speaker TEXT NOT NULL DEFAULT '',   -- agent name (empty for user messages)
   task_id TEXT NOT NULL DEFAULT '',   -- task id if from a member turn, else ''
   text TEXT NOT NULL DEFAULT '',
-  withdrawn INTEGER NOT NULL DEFAULT 0,  -- 撤回后行保留，只把标记置 1（票 06）
+  withdrawn INTEGER NOT NULL DEFAULT 0,  -- 列保留作历史兼容；撤回即删行，不再写 1（ADR 0129）
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at);
@@ -684,6 +684,33 @@ class Database:
             self._conn.execute("CREATE INDEX IF NOT EXISTS team_messages_group ON team_messages(group_id, created_at)")
         if tm_cols and "withdrawn" not in tm_cols:
             self._conn.execute("ALTER TABLE team_messages ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0")
+        # 群消息撤回统一为删行（ADR 0129，2026-12-19）：清掉旧库里标了 withdrawn=1
+        # 的群消息及其直接派生的 reply/notice 行，并从成员历史的广播里移除对应段落。
+        tables = {r[0] for r in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        task_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tasks)")}
+        session_cols_now = {r["name"] for r in self._conn.execute("PRAGMA table_info(sessions)")}
+        required = {"status", "meta"}
+        if ({"tasks", "sessions", "team_messages"} <= tables
+                and required <= task_cols and "team_id" in session_cols_now):
+            stale = self._conn.execute(
+                "SELECT id, group_id FROM team_messages WHERE kind = 'user' AND withdrawn = 1"
+            ).fetchall()
+            for stale_row in stale:
+                mid, gid = int(stale_row["id"]), stale_row["group_id"]
+                derived = [int(r["id"]) for r in self._conn.execute(
+                    "SELECT tm.id FROM team_messages tm WHERE tm.group_id = ? "
+                    "AND tm.kind IN ('reply', 'notice') AND tm.task_id IN ("
+                    "  SELECT t.id FROM tasks t JOIN sessions s ON s.id = t.session_id "
+                    "  WHERE s.team_id = ? AND json_valid(t.meta) "
+                    "  AND CAST(json_extract(t.meta, '$.team_message_id') AS INTEGER) = ?)",
+                    (gid, gid, mid))]
+                for gone in (mid, *derived):
+                    self._conn.execute(
+                        "DELETE FROM team_messages WHERE group_id = ? AND id = ?", (gid, gone))
+                if "messages" in session_cols_now:
+                    for gone in (mid, *derived):
+                        self.drop_team_broadcast(gid, gone)
         tjob_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_jobs)")]
         if "id" not in tjob_cols:
             self._conn.execute("""CREATE TABLE IF NOT EXISTS team_jobs (
@@ -1205,13 +1232,34 @@ class Database:
             "  OR EXISTS (SELECT 1 FROM team_jobs j WHERE j.group_id = tm.group_id "
             "  AND j.message_id = tm.id)) ORDER BY tm.id", (group_id,))
 
-    def withdraw_team_message(self, group_id: str, message_id: int) -> bool:
-        """在群时间线上标记撤回；行保留，返回是否真的改了这一行。"""
+    def team_message_exists(self, group_id: str, message_id: int) -> bool:
+        """这条群时间线行还在不在（任意 kind）：撤回删行后终态监听的锚点守卫用。"""
+        return self.one(
+            "SELECT 1 AS x FROM team_messages WHERE group_id = ? AND id = ?",
+            (group_id, int(message_id))) is not None
+
+    def delete_team_message_thread(self, group_id: str, message_id: int) -> list[int] | None:
+        """撤回时删掉一条用户群消息及由它直接派生的 reply/notice 行（ADR 0129）。
+        派生行靠任务 meta.team_message_id 关联；返回被删的行 id（用户行在前），
+        消息不存在 / 不是 user 行 / 已被删返回 None。"""
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE team_messages SET withdrawn = 1 WHERE group_id = ? AND id = ? "
-                "AND kind = 'user' AND withdrawn = 0", (group_id, message_id))
-            return cur.rowcount > 0
+            row = self.one(
+                "SELECT id, kind FROM team_messages WHERE group_id = ? AND id = ?",
+                (group_id, message_id))
+            if row is None or row["kind"] != "user":
+                return None
+            derived = [int(r["id"]) for r in self.all(
+                "SELECT tm.id FROM team_messages tm WHERE tm.group_id = ? "
+                "AND tm.kind IN ('reply', 'notice') AND tm.task_id IN ("
+                "  SELECT t.id FROM tasks t JOIN sessions s ON s.id = t.session_id "
+                "  WHERE s.team_id = ? AND json_valid(t.meta) "
+                "  AND CAST(json_extract(t.meta, '$.team_message_id') AS INTEGER) = ?) "
+                "ORDER BY tm.id", (group_id, group_id, message_id))]
+            ids = [int(message_id), *derived]
+            self._conn.executemany(
+                "DELETE FROM team_messages WHERE group_id = ? AND id = ?",
+                [(group_id, i) for i in ids])
+            return ids
 
     def set_team_job_receipt(self, job_id: int, position: int, receipt: str) -> None:
         """派发成功时立刻记下该位置的回执（终态监听靠它反查 job；票 04）。"""

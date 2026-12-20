@@ -414,16 +414,38 @@ async def test_full_model_waits_when_nothing_is_free(db, tmp_path):
     assert [t for t, _ in events] == ["model_selected", "model_wait", "llm_call"]
 
 
-async def test_chat_skips_a_full_tier0_with_a_reason(db, tmp_path):
+async def test_a_full_pinned_model_is_waited_for_in_place(db, tmp_path):
+    """ADR 0023/0102: a pinned model is never switched away from. When its
+    concurrency is full the call waits for a slot on the same model — it does
+    not fall back to the regular tiers (a pinned session that silently moved
+    to another model is the bug this pins down)."""
     a = add_model(db, "a", tier=1, concurrency=1)
-    b = add_model(db, "b", tier=9)
-    fake = FakeLLM({"a": [], "b": [sse("hi from b")]})
+    add_model(db, "b", tier=9)
+    fake = FakeLLM({"a": [sse("hi from a")], "b": [sse("hi from b")]})
     agent = make(db, fake)
     assert agent.scheduler.take(agent.db.get_model(a))
-    result, events = await run_chat(agent, tmp_path, model_id=a)
-    assert result == "hi from b"
-    unavailable = next(d for t, d in events if t == "model_unavailable")
-    assert unavailable["model"] == "fake/a" and unavailable["reason"] == "busy"
+    events = []
+    agent.db.insert_session("s_chat", str(tmp_path), "chat", "chat")
+    agent.db.update_session("s_chat", model_id=a)
+    agent.db.insert_task("t1", "hello", str(tmp_path), "panel", "s_chat", "chat")
+
+    async def go():
+        return await agent.run(agent.db.get_task("t1"), lambda t, d: t != "delta" and events.append((t, d)))
+
+    runner = asyncio.create_task(go())
+    for _ in range(200):
+        if any(t == "model_wait" for t, _ in events):
+            break
+        await asyncio.sleep(0.005)
+    else:
+        pytest.fail("the pinned call never waited for a slot")
+    assert "model_unavailable" not in [t for t, _ in events]
+    agent.scheduler.release(agent.db.get_model(a))
+    result = await asyncio.wait_for(runner, 5)
+    assert result == "hi from a"
+    assert [r["model"] for r in fake.requests] == ["a"]
+    assert "model_unavailable" not in [t for t, _ in events]
+    assert json.loads(db.get_task("t1")["models"]) == ["fake/a"]
 
 
 # -- thinking strength --------------------------------------------------------------

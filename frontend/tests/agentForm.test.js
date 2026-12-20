@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  AGENT_KEYS, agentCardRows, agentStatus, catalogOptions, clampByKey, configToolCount, detailKeyRows,
+  AGENT_KEYS, EDIT_GROUPS, agentCardRows, agentStatus, catalogOptions, clampByKey, configToolCount, detailKeyRows,
   displayValue, filterAgentRows, filterCatalog, foldConfigRows, keyRows, modelText, moveItem, rowSource, rowsToYaml,
   selectedChars, selectedItems, systemValues, toggleSelected, usedParts, usedSummary,
 } from '../src/agentForm.js'
@@ -48,6 +48,25 @@ test('keyRows: checked rows use the definition, unchecked rows show the system v
   assert.deepEqual(by.model.value, { sort: 'low' })
   assert.match(by.model.system, /对话设置/)
   assert.equal(rows.length, AGENT_KEYS.length)
+})
+
+test('EDIT_GROUPS: name and icon are combined into the editor first row, not listed separately', () => {
+  const head = EDIT_GROUPS.find((g) => g.title === 'agentSettings.group.head')
+  assert.equal(head.keys.includes('name'), false)
+  assert.equal(head.keys.includes('icon'), false)
+  assert.ok(AGENT_KEYS.includes('name') && AGENT_KEYS.includes('icon'))
+})
+
+test('name: the edit form has a name row and search also matches display_name', () => {
+  const rows = keyRows({ name: '数据分析师' }, { description: '', model: {} }, '对话设置')
+  const nameRow = rows.find((r) => r.key === 'name')
+  assert.equal(nameRow.defined, true)
+  assert.equal(nameRow.value, '数据分析师')
+  const out = rowsToYaml([{ key: 'name', defined: true, value: '数据分析师' },
+    { key: 'description', defined: true, value: '分析' }])
+  assert.equal(out.name, '数据分析师')
+  const listed = [{ name: 'analyst', display_name: '数据分析师', description: '分析', status: 'ok' }]
+  assert.deepEqual(filterAgentRows(listed, '数据').map((r) => r.name), ['analyst'])
 })
 
 test('rowsToYaml: only checked rows are written; empty lists stay, empty strings do not', () => {

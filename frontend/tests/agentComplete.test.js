@@ -87,6 +87,19 @@ test('the team mention list is general first, members with icon, broken ones dis
   assert.equal(mentionList([{ agent: 'w', status: 'ok' }])[0].label, '通用 agent') // 默认中文文案
 })
 
+test('display_name (YAML name) is shown while the agent key stays the identity', () => {
+  assert.equal(chipText({ name: 'analyst', display_name: '数据分析师', icon: '📊' }, 'main agent'), '📊 数据分析师')
+  assert.equal(chipTitle({ name: 'analyst', display_name: '数据分析师', status: 'ok' }, 'main agent'), '数据分析师')
+  const list = mentionList([{ agent: 'a1', name: 'a1', display_name: '数据分析师', icon: '📊', status: 'ok' }], {})
+  assert.equal(list[1].name, 'a1')
+  assert.equal(list[1].label, '数据分析师')
+  assert.equal(list[1].mention, '数据分析师')
+  assert.equal(filterAgents(list, '数据')[0].name, 'a1')
+  // 带空格或保留名 main 的显示名不能当一个 @ 词点名：退回 agent 名
+  assert.equal(mentionList([{ agent: 'a2', display_name: 'Data Analyst', status: 'ok' }], {})[1].mention, 'a2')
+  assert.equal(mentionList([{ agent: 'a3', display_name: 'main', status: 'ok' }], {})[1].mention, 'a3')
+})
+
 test('a long name is cut with an ellipsis for the chip', () => {
   assert.equal(chipName('code-reviewer'), 'code-reviewer')
   assert.equal(chipName('a-very-long-agent-name-for-the-chip', 12), 'a-very-long…')

@@ -158,6 +158,19 @@ def test_session_list_carries_the_agent_brief(client):
     assert row["agent_info"]["status"] == "missing"
 
 
+def test_session_brief_carries_the_yaml_display_name(client):
+    sid = new_session(client, client.state.layout["proj"])["id"]
+    make_agent(client.state.layout, "analyst", "name: 数据分析师\ndescription: 分析\n")
+    assert client.put(f"/api/sessions/{sid}", json={"agent": "analyst"}).status_code == 200
+    session = client.get(f"/api/sessions/{sid}").json()
+    assert session["agent"] == "analyst"
+    assert session["agent_info"]["name"] == "analyst"
+    assert session["agent_info"]["display_name"] == "数据分析师"
+    rows = client.get("/api/sessions", params={"source": "chat"}).json()["items"]
+    row = next(x for x in rows if x["id"] == sid)
+    assert row["agent_info"]["display_name"] == "数据分析师"
+
+
 def test_agents_list_offers_project_and_system_agents(client):
     make_agent(client.state.layout, "proj-a", "description: 项目\n")
     make_agent(client.state.layout, "sys-a", "description: 系统\n", system=True)
