@@ -1,16 +1,17 @@
 STATUS: DONE
 
-设计师阶段：本需求为**移除式改动**（无新增界面/按钮/组件，PM D7 与方案 §5.2/§10.5 明确不产出 prototype.html），已完成界面设计规范，确认撤回相关的视觉决策与现有设计系统约定。
+设计师阶段：按 ADR 0130、规格 0130（票 08 / AC13）、PM 方案与决策记录、`docs/pm/prototype.html` 四屏原型完成「多电脑」界面设计规范与产品可用样式 / 矢量素材。本轮为新增界面（电脑设置页、agent 运行电脑字段、团队执行电脑徽标、任务详情执行电脑与产物），非移除式改动。
 
 产物路径：
-- `docs/design/ui-spec.md` — 设计原则；浅色/深色完整配色 HEX（对齐 `frontend/src/style.css` 的 CSS 变量）；字体与字号阶梯；间距/圆角/阴影；组件规范（含群时间线 `.team-row/.bubble/.team-notice-bubble/.team-run-row` 与本轮撤回决策）；响应式断点（760/640px、暗色两套）；无障碍（对比度、键盘、focus、语义）；动效约束。
-- 视觉素材：**无新增**。本轮不新增 SVG/插画/图片，不下载素材；图标继续使用 `UiIcon.vue` 内联 SVG。
+- `docs/design/ui-spec.md` — 重写本轮规范：设计原则；浅色/深色完整配色 HEX（对齐 `frontend/src/style.css` 变量，含电脑状态→色映射与失败码映射）；字体与字号阶梯；间距/圆角/阴影；组件规范（电脑设置页列表/表单/测试/删除/准备说明、agent 运行电脑、团队徽标与失败 notice、任务详情事实表与产物卡片、令牌「电脑」列）；响应式断点（900/760/640px、暗色两套）；无障碍（实测对比度、键盘、focus、语义、状态不靠颜色单独传达）；动效约束；P0 交互视觉覆盖对照；与原型/上游的差异说明。
+- `frontend/src/computers.css` — 产品实际使用的样式（本轮新增，全部 `comp-`/`pc-` 前缀，颜色仅引用现有 CSS 变量、自动适配深浅主题；不与 `style.css` 既有 `.tag/.switch/.dot` 冲突）。工程师在 `main.js` 的 `import './style.css'` 后加一行 `import './computers.css'`。
+- `frontend/src/assets/computer-monitor.svg` — 电脑图标矢量素材（`currentColor`，零依赖、不外链）；应用内优先用 `UiIcon.vue` 已有 `name="monitor"` 内联 SVG，不用 emoji。
 
-设计侧结论：
-1. 撤回后彻底删行、不渲染占位：`teamRows` 对带 `withdrawn` 的异常/旧快照行做防御过滤；SSE `deleted` 事件按 id 从 rows/queue 即时移除，不加淡出/折叠残影。
-2. 移除三处死样式/死文案：`.team-withdrawn`（style.css:1445）、`chat.teamWithdrawn`（i18n.js en:237 / zh:965）、`Chat.vue:3092/3148` 的「已撤回」占位分支——由工程师在实现阶段删除，设计师不改前端源码。
-3. 不新增撤回按钮/入口、不改布局；跑完的历史消息界面仍无撤回按钮（产品已接受）。
+实现要点（交工程师）：
+1. 类名与 `docs/design/ui-spec.md` §5 一致：电脑设置 `.comp-page/.comp-item/.comp-dot/.comp-badge/.comp-result/.comp-empty/.comp-switch/.comp-form/.comp-testbox/.comp-prep`；电脑徽标 `.pc-chip`(.offline/.missing)/`.pc-cell`；agent 行 `.pc-bind-row/.pc-warn`；任务详情 `.comp-facts/.comp-files/.comp-file/.comp-result-box/.comp-error-box`。复用既有 `.card/.badge/.field/.hint/.callout/.warn-line/.modal*/.subnav/.ui-select/.team-*`。
+2. 响应式：≤900px 列表卡 4 列折叠为单列、表单 .row2 单列；沿用 ≤760/≤640px 既有断点；暗色两套变量值保持一致。
+3. 图标：`<UiIcon name="monitor"/>`，SVG 零依赖；公网 `http://` 显示警告不阻断；令牌密码框留空/掩码不改；P1 后端置灰标「后续支持」；值守电脑行标钳制「值守不跨机」。
 
-本轮仅新增 `docs/design/ui-spec.md` 与本阶段记录，未改代码、未提交工作区既有改动。
+本轮未改 `docs/pm/`、`docs/adr/`、规格文档、业务代码与测试；未提交 git（保留工作区既有改动）。
 
 @engineer 请接手

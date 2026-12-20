@@ -20,7 +20,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import SERVER_NAME, __version__, agents, asr, attachments, assistant, changes, files, generation, integrations, llm, ocr, skills
+from . import SERVER_NAME, __version__, agents, asr, attachments, assistant, changes, computers, computer_transport, files, generation, integrations, llm, ocr, skills
 from . import modelimport
 from . import project_mcp
 from . import schedules as sched
@@ -521,6 +521,7 @@ class TokenIn(BaseModel):
     admin: bool = False  # may manage the tokens (ADR 0061)
     terminal: bool | None = None  # may use the web terminal (ADR 0062); left out it follows admin
     webhook: bool = False  # may wake the sentinel (ADR 0073)
+    computer: bool = False  # may call the computer transport endpoints (ADR 0130)
 
 
 class TokenUpdateIn(BaseModel):
@@ -529,6 +530,35 @@ class TokenUpdateIn(BaseModel):
     admin: bool | None = None
     terminal: bool | None = None
     webhook: bool | None = None
+    computer: bool | None = None
+
+
+class ComputerIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    backend: str = "mrouteagent"
+    url: str = ""
+    token: str = ""
+    workdir: str = ""
+    enabled: bool = True
+
+
+class ComputerUpdateIn(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    backend: str | None = None
+    url: str | None = None
+    token: str | None = None
+    workdir: str | None = None
+    enabled: bool | None = None
+
+
+class ComputerTestIn(BaseModel):
+    id: str | None = None
+    backend: str = "mrouteagent"
+    url: str = ""
+    token: str | None = None
+    workdir: str = ""
 
 
 class MemoryEntryIn(BaseModel):
@@ -599,7 +629,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # Deleted sessions live in the recycle bin (GET /trash), not in any list here;
         # integration sessions only on the integration page (ADR 0057), the
         # assistant's session only on the assistant tab (ADR 0073).
-        where, params = ["s.deleted_at IS NULL", "s.ext_source = ''", "s.caller != 'assistant'", "s.team_id = ''"], []
+        where, params = ["s.deleted_at IS NULL", "s.ext_source = ''", "s.caller != 'assistant'",
+                         "s.team_id = ''", "s.source != 'computer'"], []
         if source:
             where.append("s.source = ?")
             params.append(source)
@@ -701,7 +732,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         (ADR 0116 §6): its icon, whether the file is usable, and the reason it
         is not. A missing or invalid agent shows in red; the turn fails on it."""
         brief = {"name": name, "display_name": name, "icon": "🤖", "status": "ok",
-                 "error": "", "description": ""}
+                 "error": "", "description": "", "computer": None}
         path = agents.find(cwd, name) if name else None
         if path is None:
             brief.update(status="missing", error=f"agent <{name}> 找不到（工作目录与系统目录都查过了）")
@@ -716,8 +747,33 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         keys = definition["keys"]
         brief.update(display_name=keys.get("name") or name,
                      icon=keys.get("icon", "🤖"), description=keys.get("description", ""),
-                     source="project" if not path.startswith(agents.system_agents_dir()) else "system")
+                     source="project" if not path.startswith(agents.system_agents_dir()) else "system",
+                     computer=computers.binding_view(db, keys.get("computer")))
         return brief
+
+    def _binding_for_agent(cwd: str, name: str) -> dict | None:
+        """The computer binding view of an agent in `cwd`, or None when unbound."""
+        if not name:
+            return None
+        path = agents.find(cwd, name)
+        if path is None:
+            return None
+        try:
+            keys = agents.load(path, name)["keys"]
+        except agents.AgentError:
+            return None
+        return computers.binding_view(db, keys.get("computer"))
+
+    def _computer_binding_warning(binding: dict | None) -> str:
+        if not binding:
+            return ""
+        if not binding.get("exists"):
+            return f"绑定的电脑「{binding.get('id')}」不存在（可能已被删除）"
+        if not binding.get("enabled"):
+            return f"绑定的电脑「{binding.get('name')}」已停用"
+        if binding.get("status") == "offline":
+            return f"绑定的电脑「{binding.get('name')}」当前离线"
+        return ""
 
     def _agent_config(session: dict, cache: dict | None = None) -> dict:
         """The selected agent's assembled configuration for the chat position,
@@ -785,6 +841,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             t["attachments"] = _attachments_out(t.get("attachments"))
             if t["status"] == "queued" and t["id"] in state.tasks.queue:
                 t["queue_position"] = list(state.tasks.queue).index(t["id"]) + 1
+            _decorate_task_view(t)
         session["tasks"] = tasks
         # The selected agent of the conversation (ADR 0116): what the header,
         # the settings dialog and the composer's chip show.
@@ -954,13 +1011,18 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     def _agent_assembled(slot: str, name: str, here: str) -> dict:
         try:
-            return agents.resolve(slot, name, here, {k: db.get_setting(k) for k in DEFAULT_SETTINGS},
-                                  system_prompt=db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT,
-                                  outbound=slot == "assistant" and bool(state.agent.assistant
-                                                                        and state.agent.assistant.has_outbound()),
-                                  **state.agent.system_limits())
+            cfg = agents.resolve(slot, name, here, {k: db.get_setting(k) for k in DEFAULT_SETTINGS},
+                                 system_prompt=db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT,
+                                 outbound=slot == "assistant" and bool(state.agent.assistant
+                                                                       and state.agent.assistant.has_outbound()),
+                                 **state.agent.system_limits())
         except agents.AgentError as e:
             raise HTTPException(400, str(e)) from e
+        binding = computers.binding_view(db, cfg.get("computer"))
+        warn = _computer_binding_warning(binding)
+        if warn:
+            cfg.setdefault("warnings", []).append(warn)
+        return cfg
 
     @api.get("/agents")
     def list_agents(cwd: str = ""):
@@ -993,6 +1055,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if item["source"] == "system" and item["shadowed"]:
                 used = {**used, "sessions": 0, "running_tasks": 0}
             item["used"] = used
+            raw_computer = item.get("computer") or ""
+            item["computer_id"] = raw_computer
+            item["computer"] = computers.binding_view(db, raw_computer)
             if not item["ok"]:
                 item["status"] = "missing" if not item.get("path") else "error"
                 continue
@@ -1133,6 +1198,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                             if k not in ("agent_skills", "prompt")}}
         info.update(name=name, display_name=cfg.get("display_name") or name, slot=slot, cwd=here,
                     system_config=system_cfg,
+                    computer=computers.binding_view(db, cfg.get("computer")),
                     scenario_limits=agents.scenario_limits(),
                     warnings=cfg["warnings"], notes=cfg["notes"],
                     skill_files=cfg["skill_files"], mcp=cfg["mcp"],
@@ -1766,10 +1832,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         cache: dict = {}
         items = []
         for member in db.team_members(session_id, deleted=False):
-            brief = ({"name": "", "icon": "🤖", "status": "ok", "error": "", "description": "通用成员"}
+            brief = ({"name": "", "icon": "🤖", "status": "ok", "error": "", "description": "通用成员",
+                      "computer": None}
                      if not member["agent"] else _agent_brief(cwd, member["agent"], cache))
             items.append({"session_id": member["id"], "agent": member["agent"],
-                          "team_id": session_id, **brief})
+                          "team_id": session_id, **brief,
+                          "computer": brief.get("computer") or _binding_for_agent(cwd, member["agent"])})
         return {"items": items}
 
     def _team_session(session_id: str) -> dict:
@@ -2088,31 +2156,39 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             problem = agents.name_problem(agent)
             if problem:
                 raise HTTPException(400, f"agent <{agent}> 不合规：{problem}")
-        where, params = ["mode = 'task'"], []
+        # Remote computer tasks are listed too, even when their mode is chat
+        # (ADR 0130 §4); they are the audit record of what ran on this node.
+        where, params = ["(t.mode = 'task' OR s.source = 'computer')"], []
         if status:
-            where.append("status = ?")
+            where.append("t.status = ?")
             params.append(status)
         if agent == "main":
-            where.append("agent = ''")
+            where.append("t.agent = ''")
         elif agent:
-            where.append("agent = ?")
+            where.append("t.agent = ?")
             params.append(agent)
         for word in q.split():  # every word must appear somewhere in the task
-            where.append("(instruction LIKE ? OR id LIKE ? OR caller LIKE ? OR cwd LIKE ? "
-                         "OR IFNULL(result, '') LIKE ? OR IFNULL(error, '') LIKE ?)")
+            where.append("(t.instruction LIKE ? OR t.id LIKE ? OR t.caller LIKE ? OR t.cwd LIKE ? "
+                         "OR IFNULL(t.result, '') LIKE ? OR IFNULL(t.error, '') LIKE ?)")
             params += [f"%{word}%"] * 6
         clause = "WHERE " + " AND ".join(where)
-        total = db.one(f"SELECT COUNT(*) AS n FROM tasks {clause}", params)["n"]
+        total = db.one(
+            f"SELECT COUNT(*) AS n FROM tasks t LEFT JOIN sessions s ON s.id = t.session_id {clause}",
+            params)["n"]
         rows = db.all(
-            f"SELECT id, substr(instruction, 1, 300) AS instruction, cwd, caller, agent, status, created_at, "
-            f"started_at, finished_at, models, rounds, tool_calls, prompt_tokens, completion_tokens, timeout_s, gen_ms, context_tokens, context_window "
-            f"FROM tasks {clause} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            f"SELECT t.id, substr(t.instruction, 1, 300) AS instruction, t.cwd, t.caller, t.agent, t.status, t.created_at, "
+            f"t.started_at, t.finished_at, t.models, t.rounds, t.tool_calls, t.prompt_tokens, t.completion_tokens, "
+            f"t.timeout_s, t.gen_ms, t.context_tokens, t.context_window, t.meta "
+            f"FROM tasks t LEFT JOIN sessions s ON s.id = t.session_id {clause} "
+            f"ORDER BY t.created_at DESC LIMIT ? OFFSET ?",
             [*params, max(1, min(limit, 200)), max(0, offset)],
         )
         for r in rows:
             r["models"] = json.loads(r["models"])
+            _decorate_task_view(r)
         counts = {r["status"]: r["n"] for r in db.all(
-            "SELECT status, COUNT(*) AS n FROM tasks WHERE mode = 'task' GROUP BY status")}
+            "SELECT t.status, COUNT(*) AS n FROM tasks t LEFT JOIN sessions s ON s.id = t.session_id "
+            "WHERE (t.mode = 'task' OR s.source = 'computer') GROUP BY t.status")}
         return {"total": total, "items": rows, "counts": counts, "agent_filter": agent,
                 "default_timeout_s": db.get_setting("task_timeout_s")}
 
@@ -2204,6 +2280,34 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                         model_id=body.model_id, max_steps=body.max_steps,
                                         compaction_threshold=threshold)}
 
+    def _task_meta_of(task: dict) -> dict:
+        try:
+            meta = json.loads(task.get("meta") or "{}")
+            return meta if isinstance(meta, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _decorate_task_view(task: dict) -> dict:
+        """Add the computer view and returned-output download links (ADR 0130)."""
+        meta = _task_meta_of(task)
+        task["computer"] = computers.task_computer_view(db, meta)
+        task["remote_task_id"] = str(meta.get("remote_task_id") or "")
+        task["computer_hop"] = int(meta.get("computer_hop") or 0)
+        task["computer_error_code"] = str(meta.get("computer_error_code") or "")
+        task["computer_stats"] = meta.get("computer_stats") if isinstance(meta.get("computer_stats"), dict) else None
+        task["computer_remote"] = bool(meta.get("computer_remote"))
+        task["computer_origin"] = meta.get("computer_origin") if isinstance(meta.get("computer_origin"), dict) else None
+        task["computer_warnings"] = meta.get("computer_warnings") if isinstance(meta.get("computer_warnings"), list) else []
+        outputs = []
+        for item in meta.get("computer_outputs") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            outputs.append({**item, "name": name,
+                            "url": f"/api/tasks/{quote(task['id'])}/computer-outputs/{quote(name)}"})
+        task["computer_outputs"] = outputs
+        return task
+
     def _task(task_id: str) -> dict:
         task = state.tasks.get(task_id)
         if not task:
@@ -2216,11 +2320,29 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # General agent has no brief at all, so it can never be mistaken for a
         # broken one.
         task["agent_brief"] = _agent_brief(task["cwd"], task["agent"]) if task["agent"] else None
+        _decorate_task_view(task)
         return task
 
     @api.get("/tasks/{task_id}")
     def get_task(task_id: str):
         return _task(task_id)
+
+    @api.get("/tasks/{task_id}/computer-outputs/{path:path}")
+    def get_task_computer_output(task_id: str, path: str):
+        task = db.get_task(task_id)
+        if task is None:
+            raise HTTPException(404, "task not found")
+        meta = _task_meta_of(task)
+        computer_id = str(meta.get("computer_id") or "")
+        if not computer_id:
+            raise HTTPException(404, "task has no returned computer outputs")
+        try:
+            file = computers.resolve_output(db, computer_id, task_id, path)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        if file is None:
+            raise HTTPException(404, "computer output not found")
+        return FileResponse(str(file), filename=Path(path).name)
 
     @api.get("/tasks/{task_id}/events")
     def get_events(task_id: str, after: int = 0):
@@ -2353,14 +2475,22 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         for member in team_member_names(db, group_id, db.team_members(group_id, deleted=False)):
             task = active.get(member["id"])
             item = {"session_id": member["id"], "agent": member["agent"] or "",
-                    "display_name": member.get("display_name") or member["agent"] or "", "task": None}
+                    "display_name": member.get("display_name") or member["agent"] or "", "task": None,
+                    "computer": _binding_for_agent(
+                        db.get_session(group_id)["cwd"] if db.get_session(group_id) else ".",
+                        member["agent"] or "")}
             if task:
                 position = None
                 if task["status"] == "queued" and task["id"] in state.tasks.queue:
                     position = list(state.tasks.queue).index(task["id"]) + 1
+                try:
+                    task_meta = json.loads(task.get("meta") or "{}")
+                except (TypeError, ValueError):
+                    task_meta = {}
                 item["task"] = {"id": task["id"], "status": task["status"], "mode": task["mode"],
                                 "queue_position": position, "started_at": task["started_at"],
-                                "created_at": task["created_at"]}
+                                "created_at": task["created_at"],
+                                "computer": computers.task_computer_view(db, task_meta)}
             members.append(item)
         return {"members": members, "queue": _team_pending(group_id),
                 "summary": db.team_summary_info(group_id)}
@@ -3023,13 +3153,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         has already answered 401 if it is not) and what it may do: manage the
         tokens, use the terminal (ADR 0061)."""
         row = db.find_token(extract_token(request.headers)) or {}
-        return {"ok": True, "admin": bool(row.get("admin")), "terminal": bool(row.get("terminal"))}
+        return {"ok": True, "admin": bool(row.get("admin")), "terminal": bool(row.get("terminal")),
+                "computer": bool(row.get("computer"))}
 
     def _token_out(t: dict) -> dict:
         out = {"id": t["id"], "name": t["name"], "prefix": t["prefix"],
                "created_at": t["created_at"], "last_used_at": t["last_used_at"],
                "external": bool(t.get("external")), "admin": bool(t.get("admin")),
-               "terminal": bool(t.get("terminal")), "webhook": bool(t.get("webhook"))}
+               "terminal": bool(t.get("terminal")), "webhook": bool(t.get("webhook")),
+               "computer": bool(t.get("computer"))}
         if t.get("token"):
             out["token"] = t["token"]  # stored in plain text, so the panel can copy it again
         return out
@@ -3054,7 +3186,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         """The server generates the value; it is returned this once and cannot be retrieved later."""
         _admin(request)
         out = db.create_token(body.name, external=body.external, admin=body.admin, terminal=body.terminal,
-                              webhook=body.webhook)
+                              webhook=body.webhook, computer=body.computer)
         return {**_token_out(out), "token": out["token"]}
 
     # Async: taking the terminal away drops that token's terminal connections,
@@ -3066,7 +3198,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         _admin(request)
         try:
             row = db.update_token(tid, external=body.external, admin=body.admin, terminal=body.terminal,
-                                  webhook=body.webhook)
+                                  webhook=body.webhook, computer=body.computer)
         except LastAdminError as e:
             raise HTTPException(400, str(e)) from None
         if row is None:
@@ -3086,6 +3218,82 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(404, "token not found")
         state.terminal.revoke(tid)
         return {"ok": True}
+
+    # -- computers (ADR 0130) ----------------------------------------------------
+    @api.get("/computers")
+    def list_computers(cwd: str = ""):
+        return {"items": computers.list_items(db, cwd)}
+
+    @api.post("/computers")
+    def create_computer(body: ComputerIn, cwd: str = ""):
+        try:
+            return computers.create(db, body.model_dump(), cwd)
+        except computers.ComputerConflict as e:
+            raise HTTPException(409, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
+    @api.put("/computers/{computer_id}")
+    def update_computer(computer_id: str, body: ComputerUpdateIn, cwd: str = ""):
+        data = body.model_dump(exclude_unset=True)
+        try:
+            return computers.update(db, computer_id, data, cwd)
+        except KeyError:
+            raise HTTPException(404, "computer not found") from None
+        except computers.ComputerConflict as e:
+            raise HTTPException(409, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
+    @api.delete("/computers/{computer_id}")
+    def delete_computer(computer_id: str):
+        if not computers.delete(db, computer_id):
+            raise HTTPException(404, "computer not found")
+        return {"ok": True}
+
+    def _test_warning(url: str) -> str:
+        if computers.is_public_http(url):
+            return "公网 http:// 地址会明文传输令牌与内容；请置于 HTTPS 隧道、VPN 或带鉴权的反向代理之后"
+        return ""
+
+    @api.post("/computers/test")
+    async def test_computer(body: ComputerTestIn):
+        try:
+            url = computers.normalize_url(body.url)
+            workdir = computers.normalize_workdir(body.workdir)
+            backend = "mrouteagent" if body.backend in (None, "") else str(body.backend).strip().lower()
+            if backend not in computers.P0_BACKENDS:
+                raise ValueError(f"后端 {backend} 后续支持（当前仅支持 mrouteagent）")
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        token = (body.token or "").strip()
+        if (not token or "•" in token or "…" in token) and body.id:
+            saved = db.get_computer(body.id)
+            if saved is not None:
+                token = saved["token"]
+        if not token:
+            raise HTTPException(400, "电脑令牌不能为空")
+        result = await computers.test_connection(db, url=url, token=token, workdir=workdir,
+                                                 backend=backend, computer_id=body.id)
+        warning = _test_warning(url)
+        if warning:
+            result["warning"] = warning
+        return result
+
+    @api.post("/computers/{computer_id}/test")
+    async def test_saved_computer(computer_id: str):
+        row = db.get_computer(computer_id)
+        if row is None:
+            raise HTTPException(404, "computer not found")
+        result = await computers.test_connection(
+            db, url=row["url"], token=row["token"], workdir=row["workdir"],
+            backend=row["backend"], computer_id=computer_id)
+        computers.write_connect_result(db, computer_id, result)
+        warning = _test_warning(row["url"])
+        if warning:
+            result["warning"] = warning
+        result["status"] = (db.get_computer(computer_id) or {}).get("status") or ""
+        return result
 
     # -- web terminal (ADR 0062) ---------------------------------------------------
     @api.websocket("/terminal")
@@ -3538,4 +3746,5 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 pass
         return state.project_mcp.status(session["cwd"]) if state.project_mcp else []
 
+    computer_transport.register(api, state)
     return api

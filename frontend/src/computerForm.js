@@ -1,0 +1,100 @@
+// 多电脑（ADR 0130 / 规格 0130 票 08）表单与展示的纯函数；node --test 直接测。
+
+export const P0_BACKENDS = ['mrouteagent']
+export const ALL_BACKENDS = ['mrouteagent', 'codex', 'claude', 'dsh', 'pi']
+export const COMPUTER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+
+/** 令牌输入为空或带掩码（• / …）表示不改已保存的令牌（规格 AC2）。 */
+export function isUnchangedToken(value) {
+  const v = String(value ?? '').trim()
+  return v === '' || v.includes('•') || v.includes('…')
+}
+
+/** 表单校验：返回 i18n key，合规返回空串。editing=true 时标识不可改且令牌可留空。 */
+export function validateComputerForm(form, editing = false) {
+  const f = form || {}
+  const id = String(f.id || '').trim()
+  if (!editing && (!id || !COMPUTER_ID_RE.test(id) || id === 'local')) return 'computers.errors.id'
+  if (editing && !id) return 'computers.errors.id'
+  if (!String(f.name || '').trim()) return 'computers.errors.name'
+  if (String(f.name || '').trim().length > 64) return 'computers.errors.name'
+  const backend = String(f.backend || 'mrouteagent')
+  if (!P0_BACKENDS.includes(backend)) return 'computers.errors.backend'
+  const rawUrl = String(f.url || '').trim()
+  let url
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    return 'computers.errors.url'
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
+      || (url.pathname !== '/' && url.pathname !== '') || url.search || url.hash) return 'computers.errors.url'
+  const workdir = String(f.workdir || '').trim()
+  if (!workdir || workdir === '/' || /^[A-Za-z]:[\\/]?$/.test(workdir) || !(workdir.startsWith('/') || /^[A-Za-z]:[\\/]/.test(workdir))) return 'computers.errors.workdir'
+  if (!editing && !String(f.token || '').trim()) return 'computers.errors.token'
+  if (String(f.token || '').length > 512) return 'computers.errors.token'
+  return ''
+}
+
+export function createPayload(form) {
+  const f = form || {}
+  return {
+    id: String(f.id || '').trim(),
+    name: String(f.name || '').trim(),
+    backend: String(f.backend || 'mrouteagent'),
+    url: String(f.url || '').trim(),
+    token: String(f.token || '').trim(),
+    workdir: String(f.workdir || '').trim(),
+    enabled: !!f.enabled,
+  }
+}
+
+export function updatePayload(form) {
+  const f = form || {}
+  const out = {
+    name: String(f.name || '').trim(),
+    backend: String(f.backend || 'mrouteagent'),
+    url: String(f.url || '').trim(),
+    workdir: String(f.workdir || '').trim(),
+    enabled: !!f.enabled,
+  }
+  if (!isUnchangedToken(f.token)) out.token = String(f.token).trim()
+  return out
+}
+
+export function testPayload(form) {
+  const f = form || {}
+  const out = {
+    backend: String(f.backend || 'mrouteagent'),
+    url: String(f.url || '').trim(),
+    workdir: String(f.workdir || '').trim(),
+  }
+  if (f.id) out.id = String(f.id).trim()
+  if (!isUnchangedToken(f.token)) out.token = String(f.token).trim()
+  return out
+}
+
+export function statusClass(status) {
+  if (status === 'online') return 'online'
+  if (status === 'offline') return 'offline'
+  if (['unauthorized', 'incompatible', 'error'].includes(status)) return 'warn'
+  if (status === 'disabled') return 'disabled'
+  return ''
+}
+
+/** 测试连接结果 → 展示色：成功 ok；连接类失败 bad；权限/不兼容/目录/自指 warn。 */
+export function testResultClass(code) {
+  if (code === 'ok') return 'ok'
+  if (['unreachable', 'timeout', 'unauthorized', 'forbidden'].includes(code)) return 'bad'
+  return 'warn'
+}
+
+export function outputUrl(taskId, name) {
+  const rel = String(name || '').split('/').map(encodeURIComponent).join('/')
+  return `/api/tasks/${encodeURIComponent(taskId)}/computer-outputs/${rel}`
+}
+
+export function backendLabel(backend, labels = {}) {
+  if (P0_BACKENDS.includes(backend)) return labels.mrouteagent || 'mrouteagent'
+  return (labels[backend] || backend) + (labels.later ? `（${labels.later}）` : '')
+}

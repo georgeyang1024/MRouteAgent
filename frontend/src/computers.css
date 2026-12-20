@@ -1,0 +1,166 @@
+/* ============================================================
+ * 多电脑（ADR 0130 / 规格 0130）专用样式
+ * 由 main.js 在 import './style.css' 之后引入：import './computers.css'
+ * 类名与 docs/design/ui-spec.md 一一对应；颜色全部引用 style.css 的 CSS
+ * 变量，自动适配浅色 / 深色（prefers-color-scheme 与 [data-theme=dark]）。
+ * 新类统一 comp- / pc- 前缀，避免与既有 .tag/.switch/.dot 冲突。
+ * ============================================================ */
+
+/* --- 电脑设置：页面骨架 --- */
+.comp-page { max-width: 1120px; margin: 0 auto; padding: 22px 22px 60px; }
+.comp-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
+.comp-head h1 { margin: 0 0 4px; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+.comp-head p { margin: 0; color: var(--muted); max-width: 720px; font-size: 13px; }
+.comp-head .comp-actions { margin-left: auto; }
+
+/* 安全提示条（info / warn） */
+.comp-notice { display: flex; gap: 10px; align-items: flex-start; padding: 11px 14px;
+  border-radius: var(--radius); background: var(--info-bg); color: var(--info);
+  border: 1px solid color-mix(in srgb, var(--info) 22%, transparent); font-size: 13px; margin-bottom: 16px; }
+.comp-notice.warn { background: var(--warn-bg); color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 25%, transparent); }
+.comp-notice .ico { flex: 0 0 auto; }
+.comp-notice b { font-weight: 600; }
+
+/* 工具栏 */
+.comp-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+
+/* --- 电脑列表 --- */
+.comp-list { display: flex; flex-direction: column; gap: 12px; }
+.comp-item { display: grid;
+  grid-template-columns: minmax(190px, 1.25fr) minmax(200px, 1.4fr) minmax(210px, 1.25fr) auto;
+  gap: 16px; align-items: center; background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; box-shadow: var(--shadow-sm); padding: 14px 16px; }
+.comp-item.disabled { opacity: 0.68; }
+.comp-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.comp-name strong { font-size: 14.5px; }
+.comp-name .ui-icon { flex: 0 0 auto; color: var(--muted); }
+.comp-slug { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px; color: var(--muted); }
+.comp-url { color: var(--muted); margin-top: 3px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.comp-badges { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.comp-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px;
+  border-radius: 999px; font-size: 11.5px; background: var(--secondary);
+  color: var(--muted); white-space: nowrap; }
+.comp-badge.mra { background: var(--info-bg); color: var(--info); }
+.comp-badge.warnings { background: var(--warn-bg); color: var(--warn); }
+
+/* 状态列 */
+.comp-status { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; }
+.comp-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); flex: 0 0 auto; }
+.comp-dot.online { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+.comp-dot.offline { background: var(--err); box-shadow: 0 0 0 3px var(--err-bg); }
+.comp-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
+.comp-dot.disabled { background: var(--muted); box-shadow: none; }
+.comp-status-detail { color: var(--muted); margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; }
+.comp-status-detail.err { color: var(--err); }
+.comp-meta { color: var(--muted); font-size: 11.5px; margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
+.comp-bound { display: flex; gap: 4px; flex-wrap: wrap; align-items: center;
+  color: var(--muted); font-size: 12px; margin-top: 6px; }
+.comp-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; align-items: center; }
+
+/* 测试连接就地结果（跨列） */
+.comp-result { grid-column: 1 / -1; margin: 0 -2px -2px; padding: 8px 10px;
+  border-radius: 6px; font-size: 12.5px; }
+.comp-result.ok { background: var(--ok-bg); color: var(--ok); }
+.comp-result.bad { background: var(--err-bg); color: var(--err); }
+.comp-result.warn { background: var(--warn-bg); color: var(--warn); }
+
+/* 空状态 */
+.comp-empty { text-align: center; padding: 40px 16px; border: 1px dashed var(--border);
+  border-radius: 10px; color: var(--muted); background: var(--card); }
+.comp-empty .ui-icon { display: block; margin: 0 auto 12px; width: 34px; height: 34px; color: var(--muted); }
+
+/* 启用开关（原生 checkbox，键盘可达） */
+.comp-switch { position: relative; display: inline-flex; align-items: center; gap: 6px;
+  cursor: pointer; font-size: 12.5px; color: var(--muted); }
+.comp-switch input { appearance: none; -webkit-appearance: none; width: 32px; height: 18px;
+  border-radius: 999px; background: var(--border); position: relative;
+  transition: background 0.15s; cursor: pointer; margin: 0; }
+.comp-switch input::after { content: ""; position: absolute; top: 2px; left: 2px;
+  width: 14px; height: 14px; border-radius: 50%; background: var(--card);
+  transition: transform 0.15s; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); }
+.comp-switch input:checked { background: var(--primary); }
+.comp-switch input:checked::after { transform: translateX(14px); }
+.comp-switch input:focus-visible { outline: none;
+  box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--ring); }
+
+/* 远程电脑准备说明（折叠面板） */
+.comp-prep { margin-top: 12px; }
+.comp-prep summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.comp-prep-body { margin-top: 10px; padding: 12px 14px; background: var(--card);
+  border: 1px solid var(--border); border-radius: 8px; }
+.comp-prep-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; }
+.comp-prep-list li { margin: 4px 0; }
+.comp-prep code { background: var(--secondary); padding: 1px 5px; border-radius: 4px; color: var(--text); }
+.comp-token-table { margin-top: 8px; border: 1px solid var(--border); border-radius: 8px;
+  overflow: hidden; font-size: 12.5px; }
+.comp-token-row { display: flex; gap: 12px; padding: 6px 10px; align-items: center; }
+.comp-token-row.head { background: var(--secondary); color: var(--muted); font-weight: 600; }
+.comp-token-row + .comp-token-row { border-top: 1px solid var(--border); }
+.comp-token-row span { display: inline-flex; align-items: center; gap: 4px; }
+
+/* --- 添加 / 编辑表单（复用 .modal-mask / .modal / .field / button） --- */
+.comp-form .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.comp-testbox { padding: 9px 11px; border-radius: 7px; font-size: 12.5px; margin-top: 8px; display: none; }
+.comp-testbox.show { display: block; }
+.comp-testbox.ok { background: var(--ok-bg); color: var(--ok); }
+.comp-testbox.bad { background: var(--err-bg); color: var(--err); }
+.comp-testbox.warn { background: var(--warn-bg); color: var(--warn); }
+.comp-form-error { color: var(--err); font-size: 12.5px; margin: 2px 0 8px; display: none; }
+.comp-form-error.show { display: block; }
+
+/* --- 电脑徽标（团队 / 任务 / 对话 / agent 通用） --- */
+.pc-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+  border-radius: 999px; background: var(--secondary); color: var(--text);
+  font-size: 11.5px; border: 1px solid var(--border); white-space: nowrap; max-width: 100%; }
+.pc-chip .ui-icon { flex: 0 0 auto; }
+.pc-chip.offline, .pc-chip.missing { background: var(--err-bg); color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 25%, transparent); }
+.pc-chip.muted { color: var(--muted); }
+.pc-cell { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.pc-cell .pc-slug { font-weight: 400; color: var(--muted); font-size: 11.5px; }
+
+/* agent 运行电脑行 */
+.pc-bind-row { display: flex; align-items: center; gap: 8px; }
+.pc-bind-row .ui-select, .pc-bind-row select { flex: 1; min-width: 0; }
+.pc-warn { color: var(--warn); font-size: 12px; margin-top: 4px; display: flex; gap: 6px; align-items: flex-start; }
+.pc-warn .ui-icon { flex: 0 0 auto; margin-top: 2px; }
+
+/* --- 任务详情：事实表 / 产物 / 结果 --- */
+.comp-facts { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.comp-facts th { text-align: left; color: var(--muted); font-weight: 500;
+  padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.comp-facts td { padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.comp-facts tr:last-child td { border-bottom: 0; }
+.comp-files { display: flex; flex-direction: column; gap: 8px; }
+.comp-file { display: flex; align-items: center; gap: 10px; padding: 9px 11px;
+  border: 1px solid var(--border); border-radius: 8px; }
+.comp-file-icon { width: 28px; height: 28px; border-radius: 6px; background: var(--secondary);
+  display: grid; place-items: center; flex: 0 0 auto; }
+.comp-file-name { font-weight: 600; font-size: 13px; }
+.comp-file-meta { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
+.comp-file-dl { margin-left: auto; flex: 0 0 auto; }
+.comp-result-box { background: var(--secondary); border-radius: 8px; padding: 10px 12px;
+  font-size: 13px; white-space: pre-wrap; }
+.comp-error-box { background: var(--err-bg); color: var(--err);
+  border: 1px solid color-mix(in srgb, var(--err) 25%, transparent);
+  border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+
+/* --- 响应式 --- */
+@media (max-width: 900px) {
+  .comp-item { grid-template-columns: 1fr; gap: 10px; }
+  .comp-actions { justify-content: flex-start; }
+  .comp-head .comp-actions { margin-left: 0; }
+  .comp-form .row2 { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .comp-head { flex-direction: column; align-items: flex-start; }
+  .comp-meta { gap: 6px; }
+}
+
+/* --- 减少动效 --- */
+@media (prefers-reduced-motion: reduce) {
+  .comp-switch input, .comp-switch input::after { transition: none; }
+}

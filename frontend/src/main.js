@@ -1,6 +1,7 @@
 import { createApp } from 'vue'
 import App from './App.vue'
 import './style.css'
+import './computers.css'
 
 // A render error would otherwise leave a blank page with no hint of the cause.
 function showError(err) {

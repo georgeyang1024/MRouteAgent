@@ -40,12 +40,16 @@ SCENARIO_CLAMPS = {
     "schedules": ("task", "assistant"),
     "subagents": ("task",),
     "vision": ("integration",),
+    "computer": ("assistant",),
 }
 SCENARIO_CLAMP_REASONS = {
     "schedules": "任务与值守场景没有定时任务工具",
     "subagents": "任务场景不支持子智能体",
     "vision": "接入场景不收图片",
+    "computer": "值守轮不跨机（外发工具只在本机值守管理器上装配）",
 }
+COMPUTER_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}\Z")
+COMPUTER_RESERVED = {"local"}
 AGENT_SUBDIR = (".agents", "agents")
 SUFFIXES = (".yaml", ".yml")
 MAX_AGENTS = 50  # 一个位置最多列出多少个 agent，与 Skill 上限一致
@@ -61,7 +65,7 @@ ASSISTANT_MAX_STEPS = 90  # 值守常驻会话的步数（assistant.ensure_sessi
 BOOL_KEYS = ("modify_exec", "bash_bg", "schedules", "subagents", "vision", "image_gen", "video_gen",
              "memory", "project_instructions", "system_instructions")
 LIST_KEYS = ("skills", "mcp", "tools_allow", "tools_deny")
-ALL_KEYS = ("name", "description", "icon", "prompt", "model", *BOOL_KEYS, *LIST_KEYS,
+ALL_KEYS = ("name", "description", "icon", "prompt", "model", "computer", *BOOL_KEYS, *LIST_KEYS,
             "compaction_threshold", "max_steps", "timeout_s")
 
 NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,63})\Z")
@@ -169,6 +173,14 @@ def parse(text: str, name: str, path: str = "") -> dict:
             if not isinstance(data[key], bool):
                 raise AgentError(f"agent <{name}> 的 {key} 必须是 true/false{where}")
             keys[key] = data[key]
+    computer = data.get("computer")
+    if computer is not None:
+        if (not isinstance(computer, str) or not computer or "\n" in computer or "\r" in computer
+                or computer.strip() != computer or computer in COMPUTER_RESERVED
+                or not COMPUTER_ID_RE.match(computer)):
+            raise AgentError(
+                f"agent <{name}> 的 computer 必须是电脑标识（小写字母、数字、-、_，以字母或数字开头，最长 32 个字符，不能是 local）{where}")
+        keys["computer"] = computer
     for key in LIST_KEYS:
         if key in data:
             value = data[key]
@@ -238,7 +250,7 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
             item = {"name": name, "display_name": name, "path": file, "source": source,
                     "system": source == "system",
                     "ok": False, "errors": [], "notes": [], "description": "", "icon": "🤖",
-                    "model": None, "subagents": None, "shadowed": any(f["name"] == name for f in found)}
+                    "model": None, "computer": "", "subagents": None, "shadowed": any(f["name"] == name for f in found)}
             problem = name_problem(name)
             if problem:
                 item["errors"].append(problem)
@@ -249,6 +261,7 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
                                 description=definition["keys"]["description"],
                                 icon=definition["keys"].get("icon", "🤖"),
                                 model=definition["keys"].get("model"),
+                                computer=definition["keys"].get("computer") or "",
                                 subagents=definition["keys"].get("subagents"), notes=definition["notes"])
                 except AgentError as e:
                     item["errors"].append(str(e))
@@ -360,7 +373,7 @@ def system_config(slot: str, settings: dict) -> dict:
     s = settings or {}
     if slot == "chat":
         switches = {key: bool(s.get(sk, DEFAULT_SETTINGS.get(sk))) for key, sk in _CHAT_SWITCHES.items()}
-        return {"page": SLOT_PAGES[slot], "switches": switches,
+        return {"page": SLOT_PAGES[slot], "switches": switches, "computer": "",
                 "model": {"sort": str(s.get("model_sort_chat", DEFAULT_SETTINGS["model_sort_chat"]))},
                 "max_steps": _int(s, "max_steps_chat"), "timeout_s": _int(s, "chat_timeout_s"),
                 "compaction_threshold": _fraction(s, "compaction_threshold_chat")}
@@ -373,7 +386,7 @@ def system_config(slot: str, settings: dict) -> dict:
                     "system_instructions": _bool(s, "task_system_instructions"),
                     "schedules": False, "project_mcp": False, "skills": False,
                     "project_instructions": False, "tasks": False, "subagents": False}
-        return {"page": SLOT_PAGES[slot], "switches": switches,
+        return {"page": SLOT_PAGES[slot], "switches": switches, "computer": "",
                 "model": {"sort": str(s.get("model_sort_task", DEFAULT_SETTINGS["model_sort_task"]))},
                 "max_steps": _int(s, "max_steps_task"), "timeout_s": _int(s, "task_timeout_s"),
                 "compaction_threshold": TASK_COMPACTION_THRESHOLD}
@@ -387,7 +400,7 @@ def system_config(slot: str, settings: dict) -> dict:
                         image_gen=False, video_gen=False)
         pin = _int(s, "integration_model_id")
         model = {"pin": pin} if pin > 0 else {"sort": str(s.get("integration_model_sort", DEFAULT_SETTINGS["integration_model_sort"]))}
-        return {"page": SLOT_PAGES[slot], "switches": switches, "model": model,
+        return {"page": SLOT_PAGES[slot], "switches": switches, "model": model, "computer": "",
                 "max_steps": _int(s, "integration_max_steps"), "timeout_s": _int(s, "integration_timeout_s"),
                 "compaction_threshold": _fraction(s, "integration_compaction_threshold")}
     if slot == "assistant":
@@ -395,7 +408,7 @@ def system_config(slot: str, settings: dict) -> dict:
         switches["schedules"] = False  # 位置硬限制：值守没有定时任务工具
         pin = _int(s, "assistant_model_id")
         model = {"pin": pin} if pin > 0 else {"sort": str(s.get("assistant_model_sort", DEFAULT_SETTINGS["assistant_model_sort"]))}
-        return {"page": SLOT_PAGES[slot], "switches": switches, "model": model,
+        return {"page": SLOT_PAGES[slot], "switches": switches, "model": model, "computer": "",
                 "max_steps": ASSISTANT_MAX_STEPS, "timeout_s": 0,
                 "compaction_threshold": ASSISTANT_COMPACTION_THRESHOLD}
     raise ValueError(f"未知位置 {slot!r}（可选：{'/'.join(SLOTS)}）")
@@ -536,6 +549,7 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
                  "page": syscfg["page"], "keys": {}, "switches": {}, "model": None,
                  "max_steps": 0, "timeout_s": 0, "compaction_threshold": 0.0,
                  "prompt": "", "prompt_head": "", "prompt_swapped": False,
+                 "computer": keys.get("computer", ""),
                  "agent_skills": "", "skill_files": [], "mcp": [],
                  "tools_allow": [], "tools_deny": [], "warnings": warnings,
                  "notes": list(definition["notes"])}
@@ -562,6 +576,10 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
             put(key, [], "system", note="不过滤")  # 没定义：工具名单原样
         else:  # skills / mcp 没定义：走系统配置的对应开关，不是空名单
             put(key, None, "system", note=f"走系统配置：{syscfg['page']}")
+    if "computer" in keys:
+        put("computer", keys["computer"], "agent")
+    else:
+        put("computer", "", "system", note="走系统配置：本机（不绑定电脑）")
     put("description", keys["description"], "agent")
     put("icon", keys.get("icon", "🤖"), "agent", note=None if "icon" in keys else "默认值")
     if keys.get("model") is not None:
@@ -583,6 +601,14 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
     # 定义了也不生效的项标出来（设置页划掉）并警告，不失败。
     for key, slots in SCENARIO_CLAMPS.items():
         if slot not in slots:
+            continue
+        if key == "computer":
+            out["computer"] = ""
+            entry = out["keys"].get("computer")
+            if entry and entry["source"] == "agent" and entry["value"]:
+                entry["active"] = False
+                warnings.append(f"computer 定义了但{SLOT_NAMES[slot]}场景不适用"
+                                f"（{SCENARIO_CLAMP_REASONS[key]}），已钳制为不生效")
             continue
         switches[key] = False
         entry = out["keys"].get(key)

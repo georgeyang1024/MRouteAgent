@@ -3,7 +3,7 @@ import { ref } from 'vue'
 const messages = {
   en: {
     nav: { chat: 'Chat', tasks: 'AgentTasks', integrations: 'Integrations', assistants: 'Sentinel', memory: 'Memory', stats: 'Stats', mcp: 'Agent service', models: 'Model settings', settings: 'System settings' },
-    settingsNav: { models: 'Model settings', chat: 'Chat settings', task: 'Sub-agent settings', integration: 'Integration settings', assistant: 'Sentinel settings', prompts: 'Prompt settings', agentsmd: 'AGENTS.md settings', mcp: 'MCP settings', skills: 'Skill settings', agents: 'Multi-agent settings', terminal: 'Terminal', system: 'System', generation: 'Generation' },
+    settingsNav: { models: 'Model settings', chat: 'Chat settings', task: 'Sub-agent settings', integration: 'Integration settings', assistant: 'Sentinel settings', prompts: 'Prompt settings', agentsmd: 'AGENTS.md settings', mcp: 'MCP settings', skills: 'Skill settings', agents: 'Multi-agent settings', computers: 'Computers', terminal: 'Terminal', system: 'System', generation: 'Generation' },
     terminal: {
       shellHint: 'The shell to run; choosing another one closes the current shell and opens the chosen one.',
       reopen: 'Reopen', stop: 'End terminal',
@@ -135,7 +135,7 @@ const messages = {
       enter: 'Enter', logout: 'Sign out', invalid: 'This access token is not valid.', unreachable: 'Cannot reach the service: {error}',
     },
     chat: {
-      new: 'New chat', search: 'Search', all: 'All', sourceChat: 'Chat', untitled: 'Untitled',
+      new: 'New chat', computer: 'Computer', computerOffline: 'Computer unavailable', search: 'Search', all: 'All', sourceChat: 'Chat', untitled: 'Untitled',
       summary: '{running} running, {queued} queued, {total} sessions',
       empty: 'No sessions yet.', intro: 'Pick a working directory and start talking to the agent.',
       firstMessage: 'Send a message to start.', placeholder: 'Message (Enter to send, Shift+Enter for a new line)',
@@ -391,6 +391,7 @@ const messages = {
     },
     // Agent 设置页（票 04）：列表、详情、表单与多选弹窗
     agentSettings: {
+      computerLocal: 'This machine (unbound)', computerUnknown: 'Computer not found', computerHint: 'Takes effect for chat, tasks, integrations and team-member turns; the sentinel never crosses computers; project-level context (AGENTS.md, project skills/MCP) is not sent with the turn.', computerClamped: 'Not effective: the sentinel never runs on a remote computer',
       systemTab: 'System agents', projectTab: 'Project agents', hint: 'Agents defined in YAML: the keys they set override the system settings for one position, from the next turn on.',
       description: 'Description', statusTitle: 'Status', usedBy: 'Used by',
       status: { ok: 'OK', warn: 'Notes', error: 'Invalid', missing: 'Missing' },
@@ -441,6 +442,7 @@ const messages = {
     },
     // agent YAML 定义的 key 名 → 人话（spec 0116）：实际配置卡与 agent 设置页共用，票 04 同用
     agentKeys: {
+      computer: 'Run on computer',
       prompt: 'System prompt', model: 'Model', modify_exec: 'Modify & execute', bash_bg: 'Background shells',
       schedules: 'Scheduled tasks', subagents: 'Sub-agents (AgentTasks)', vision: 'Image vision',
       image_gen: 'Generate images', video_gen: 'Generate videos', memory: 'Memory',
@@ -450,6 +452,7 @@ const messages = {
       name: 'Display name', description: 'Description', icon: 'Icon',
     },
     tasks: {
+      computer: 'Computer', remoteSource: 'Source computer',
       all: 'All', search: 'Search instruction, result, directory, receipt or caller', receipt: 'Receipt', caller: 'Caller',
       instruction: 'Instruction', model: 'Model', duration: 'Duration', created: 'Submitted',
       summary: '{running} running, {queued} queued, {total} in total', prev: 'Previous', next: 'Next', first: 'First page', last: 'Last page', pageOf: 'Page {page} of {pages}', perPage: 'Per page',
@@ -477,6 +480,7 @@ const messages = {
       agentLoading: 'Loading agent configuration…',
     },
     detail: {
+      computer: 'Computer', remoteTaskId: 'Remote task ID', hop: 'Computer hop', outputs: 'Returned outputs', outputsHint: 'Single file 50 MB / total 200 MB / 200 files; only outputs/, verified and written atomically.', download: 'Download', computerStats: 'Remote stats (from the computer)', noOutputs: 'No returned outputs.',
       cwd: 'Working directory', agent: 'Agent', rounds: 'Rounds', toolCalls: 'Tool calls', tokens: 'Tokens (in / out)',
       timeout: 'Time limit', speed: 'Output speed', context: 'Context', firstToken: 'first token', result: 'Result', overLimitResult: 'Over-limit conclusion', generatedResult: 'Conclusion', error: 'Failure reason', trace: 'Trace', cancelTask: 'Cancel AgentTask',
       queuePosition: 'Position in queue: {n}', instruction: 'Instruction', live: 'Live',
@@ -685,7 +689,7 @@ const messages = {
       toolCalls: 'Tool calls', commandTimeoutNote: 'These timeouts apply to the bash and PowerShell tools. The max also caps `wait_s` in the background-shell query and generation-status tools: omitting it takes the current state at once, a positive value waits up to the cap. Every other tool and every LLM call has its own limits.',
       commandTimeoutMax: 'Max command timeout (seconds)', commandTimeoutMaxHint: 'The model may ask for a longer timeout for one command, but never beyond this. Minimum 1, no upper limit.',
       idleTimeout: 'Mid-stream timeout (seconds)', idleTimeoutHint: 'Once output has started, silence for this long counts as one failure.',
-      cooldown: 'Cooldown after a failure (seconds)', tokenColumn: 'Token', tokenAdmin: 'Administrator', tokenAdminHint: 'Administrator tokens manage the access tokens: they alone see this list and can create, delete and tick tokens. Ticking it ticks the terminal too.', tokenTerminal: 'Terminal', tokenTerminalHint: 'Whether this token may use the web terminal under Settings → Terminal, a shell on the machine the service runs on, shared by every token ticked here.', tokenExternal: 'External API', tokenExternalHint: 'Whether this token may call the integration API (/api/integrations), which outside programs such as the DingTalk bot use to hand in conversations.', tokenWebhook: 'Webhook', tokenWebhookHint: 'Whether this token may wake the sentinel through POST /api/assistants/webhook: outside systems\u2019 way in to the resident sentinel.', pinnedModelRetries: 'Retries for a pinned model', pinnedModelRetriesHint: 'After a failure, retry the pinned model this many times before giving up (0 = no retry). No model switch is made.', autoModelRetries: 'Retries in auto mode', autoModelRetriesHint: 'After a retryable failure (timeout, network error, empty reply), call the same model again this many times before it cools down; at least 1. A 4xx/5xx answer is not retried at all: that model cools down at once and the turn moves to the next one.', autoFailoverModels: 'Model limit in auto mode', autoFailoverModelsHint: 'Maximum different models tried in one agent task, including the first. The task fails if the last one fails.', compaction: 'Compaction threshold', compactionHint: 'When a conversation uses this share of the model\'s context window, it compacts the context in place with the current model. New conversations follow it; a conversation can set its own in the new-chat dialog or its settings.', compactionIntegrationHint: 'When an integration session uses this share of the model\'s context window, it compacts the context in place with the current model. Shared by every integration session; 20% by default.', compactionAssistantHint: 'When the sentinel uses this share of the model\'s context window, it compacts the context in place with the current model. New sentinel sessions start at 20%; this session can set its own here.', currency: 'Currency', currencyCNY: 'Yuan (¥)', currencyUSD: 'US dollar ($)', currencyHint: 'The currency model prices are typed in and the estimated bill is shown in (Models, Statistics). Amounts are stored in yuan; dollars convert at the default price table\u2019s fixed rate, so switching changes no price.', storage: 'Storage', retention: 'Data retention (days)', retentionHint: 'How long stored data is kept. A session with no activity for this many days is deleted with everything that is its own: AgentTasks, traces, scheduled tasks, model-call statistics, cost data, images and image/video generation records; files in the scratchpad left unchanged this long go too, and the integration event stream is kept 7 days. Sessions with a queued or running task are kept. 7 to 365 days, 30 by default; the cleanup runs every six hours. The audit archive keeps its own retention below; settings, models, providers, tokens, the memory and files written to project folders are not data this deletes.', archiveRetention: 'Audit archive retention (days)', archiveRetentionHint: 'A hard-deleted conversation goes to the audit archive before its records go: only the user messages and the final replies of its turns stay, tool calls and traces are dropped. The archive is read-only: it cannot be restored, edited or deleted by hand; it is swept automatically after this many days, between 7 and 365.', archivedRecords: 'Audit archive records', archivesEmpty: 'Nothing in the audit archive yet.', archivesModalHint: 'Read-only records kept when conversations are hard-deleted; each is swept automatically when its retention passes.', archivesTurns: '{n} turns', archivesArchivedAt: 'archived {time}', archivesUser: 'User', archivesReply: 'AI', archivesFailed: 'failed',
+      cooldown: 'Cooldown after a failure (seconds)', tokenColumn: 'Token', tokenAdmin: 'Administrator', tokenAdminHint: 'Administrator tokens manage the access tokens: they alone see this list and can create, delete and tick tokens. Ticking it ticks the terminal too.', tokenTerminal: 'Terminal', tokenTerminalHint: 'Whether this token may use the web terminal under Settings → Terminal, a shell on the machine the service runs on, shared by every token ticked here.', tokenExternal: 'External API', tokenExternalHint: 'Whether this token may call the integration API (/api/integrations), which outside programs such as the DingTalk bot use to hand in conversations.', tokenWebhook: 'Webhook', tokenWebhookHint: 'Whether this token may wake the sentinel through POST /api/assistants/webhook: outside systems\u2019 way in to the resident sentinel.', tokenComputer: 'Computer', tokenComputerHint: 'Whether this token may call the computer transport endpoints (/api/computer/*). A token with only Computer ticked is computer-only: it cannot sign in or write the panel, call /mcp, terminal, external API or webhook. Ticking Computer on a plain token with nothing else ticked makes it computer-only.', tokenComputerOnlyHint: 'Computer-only tokens may only call /api/computer/* (not the panel, /mcp, terminal, external API or webhook). Administrator tokens do not imply the Computer bit; do not paste an administrator token into a computer.', pinnedModelRetries: 'Retries for a pinned model', pinnedModelRetriesHint: 'After a failure, retry the pinned model this many times before giving up (0 = no retry). No model switch is made.', autoModelRetries: 'Retries in auto mode', autoModelRetriesHint: 'After a retryable failure (timeout, network error, empty reply), call the same model again this many times before it cools down; at least 1. A 4xx/5xx answer is not retried at all: that model cools down at once and the turn moves to the next one.', autoFailoverModels: 'Model limit in auto mode', autoFailoverModelsHint: 'Maximum different models tried in one agent task, including the first. The task fails if the last one fails.', compaction: 'Compaction threshold', compactionHint: 'When a conversation uses this share of the model\'s context window, it compacts the context in place with the current model. New conversations follow it; a conversation can set its own in the new-chat dialog or its settings.', compactionIntegrationHint: 'When an integration session uses this share of the model\'s context window, it compacts the context in place with the current model. Shared by every integration session; 20% by default.', compactionAssistantHint: 'When the sentinel uses this share of the model\'s context window, it compacts the context in place with the current model. New sentinel sessions start at 20%; this session can set its own here.', currency: 'Currency', currencyCNY: 'Yuan (¥)', currencyUSD: 'US dollar ($)', currencyHint: 'The currency model prices are typed in and the estimated bill is shown in (Models, Statistics). Amounts are stored in yuan; dollars convert at the default price table\u2019s fixed rate, so switching changes no price.', storage: 'Storage', retention: 'Data retention (days)', retentionHint: 'How long stored data is kept. A session with no activity for this many days is deleted with everything that is its own: AgentTasks, traces, scheduled tasks, model-call statistics, cost data, images and image/video generation records; files in the scratchpad left unchanged this long go too, and the integration event stream is kept 7 days. Sessions with a queued or running task are kept. 7 to 365 days, 30 by default; the cleanup runs every six hours. The audit archive keeps its own retention below; settings, models, providers, tokens, the memory and files written to project folders are not data this deletes.', archiveRetention: 'Audit archive retention (days)', archiveRetentionHint: 'A hard-deleted conversation goes to the audit archive before its records go: only the user messages and the final replies of its turns stay, tool calls and traces are dropped. The archive is read-only: it cannot be restored, edited or deleted by hand; it is swept automatically after this many days, between 7 and 365.', archivedRecords: 'Audit archive records', archivesEmpty: 'Nothing in the audit archive yet.', archivesModalHint: 'Read-only records kept when conversations are hard-deleted; each is swept automatically when its retention passes.', archivesTurns: '{n} turns', archivesArchivedAt: 'archived {time}', archivesUser: 'User', archivesReply: 'AI', archivesFailed: 'failed',
       web: 'Web tools', tavily: 'Tavily API key', firecrawl: 'Firecrawl API key', webHint: 'Without a key, search reads the Bing and DuckDuckGo result pages and fetch downloads pages directly. With a key that service is used; with both, each call picks one at random, falling back to the other and then to the built-in way.',
       webBuiltin: 'Built-in, no key', webKeyed: 'Key set',
       webKeysTitle: 'Web search has no API key.',
@@ -698,6 +702,27 @@ const messages = {
       lastUsed: 'Last used', never: 'never', lastToken: 'The last remaining token cannot be deleted.', lastAdmin: 'The last administrator token must stay an administrator and cannot be deleted; make another token administrator first.',
       legacyToken: 'Created before values were stored; it still works, but cannot be copied. Create a new one to replace it.',
       builtin: 'Built-in tools on this machine', about: 'About',
+    },
+    computers: {
+      title: 'Computers', subtitle: 'Register reachable MRouteAgent instances and let agents run their turns on them. Unavailable computers fail explicitly and never fall back to this machine.',
+      refresh: 'Refresh', add: 'Add computer', addTitle: 'Add computer', editTitle: 'Edit {name}', later: 'later',
+      noticeTitle: 'Computer tokens and exposure.', noticeBody: 'Create a token ticked only for "Computer" on the remote node. A node reachable from a public network must sit behind an HTTPS tunnel, VPN or authenticated reverse proxy.',
+      empty: 'No computers yet. Click "Add computer" to start.', enabled: 'Enabled', enabledHint: 'Disabled computers show as disabled and fail immediately without a network request.',
+      boundAgents: 'Bound agents:', noBoundAgents: 'none', latency: 'latency', checkedAt: 'checked {time}',
+      test: 'Test connection', testing: 'Testing…', testOk: 'Connected', testBeforeSave: 'You can test before saving.',
+      deleteConfirm: 'Delete "{name}"? Bound agents: {agents}. Their binding is kept and will fail at runtime.', 
+      fieldId: 'ID', fieldIdHint: 'Lowercase letters, digits, - or _; max 32 chars; "local" is reserved; cannot be changed later.',
+      fieldName: 'Display name', fieldNamePlaceholder: 'Office PC', fieldBackend: 'Backend', fieldUrl: 'Address',
+      fieldToken: 'Computer token', tokenPlaceholder: 'Paste a token with the Computer permission', tokenKeep: 'Leave blank to keep the saved token',
+      fieldTokenHint: 'Stored write-only: no API response returns it. Do not paste an administrator token here.', fieldWorkdir: 'Remote working directory',
+      httpWarning: 'Plain http:// on a public address sends the token and content in clear text; put it behind an HTTPS tunnel, VPN or authenticated reverse proxy.',
+      prepTitle: 'Preparing a remote computer', prepIntro: 'On the remote node: run mrouteagent serve, create an access token ticked only for "Computer", and choose a writable working directory.',
+      prepStep1: 'Run a reachable MRouteAgent instance (the address must be http(s)://host[:port]).', prepStep2: 'Under Access tokens create a token with only "Computer" ticked (a computer-only token can only call /api/computer/*).', prepStep3: 'Expose a public node only behind HTTPS/VPN/authenticated reverse proxy; panel read APIs stay as ADR 0044 describes.',
+      tokenPerm: 'Permissions', tokenComputer: 'Computer', tokenOther: 'Other permissions', tokenSpecial: 'Remote node token',
+      tokenHint: 'A token with only "Computer" ticked is computer-only: it cannot sign in or write the panel, call /mcp, terminal, external API or webhook. Ticking Computer on a plain token with nothing else ticked makes it computer-only. Administrator tokens do not imply the Computer bit.',
+      status: { unknown: 'Not checked', online: 'Online', offline: 'Offline', unauthorized: 'Auth failed', incompatible: 'Incompatible', error: 'Error', disabled: 'Disabled', missing: 'Missing' },
+      code: { ok: 'OK', unauthorized: 'Authentication failed', forbidden: 'Missing Computer permission', unreachable: 'Unreachable', timeout: 'Timed out', incompatible: 'Incompatible node', workdir: 'Work directory unavailable', self: 'Points at this machine', bad_url: 'Invalid address', not_found: 'Computer not found', disabled: 'Computer disabled', loop: 'Loop or hop limit', remote_error: 'Remote execution failed', transfer: 'Transfer failed', too_large: 'File too large', bad_path: 'Invalid path', checksum: 'Checksum mismatch', bad_request: 'Invalid request', conflict: 'Conflict', unsupported: 'Unsupported' },
+      errors: { id: 'ID must be lowercase letters, digits, - or _, starting with a letter or digit, max 32 characters, and not "local".', name: 'Enter a display name (max 64 characters).', url: 'Enter http(s)://host[:port] with no path, query or credentials.', workdir: 'The working directory must be an absolute path.', token: 'Enter a computer token.', backend: 'Only the mrouteagent backend is supported for now.' },
     },
     stats: {
       from: 'From', to: 'to', allModels: 'All models', date: 'Date', model: 'Model',
@@ -730,7 +755,7 @@ const messages = {
   },
   zh: {
     nav: { chat: '对话', tasks: '任务', integrations: '接入', assistants: '值守', memory: '记忆', stats: '统计', mcp: '智能体服务', models: '模型设置', settings: '系统设置' },
-    settingsNav: { models: '模型设置', chat: '对话设置', task: '子智能体设置', integration: '接入设置', assistant: '值守设置', prompts: '提示词设置', agentsmd: 'AGENTS.md 设置', mcp: 'MCP 设置', skills: 'SKILL 设置', agents: '多 agent 设置', terminal: '终端', system: '系统配置', generation: '生成' },
+    settingsNav: { models: '模型设置', chat: '对话设置', task: '子智能体设置', integration: '接入设置', assistant: '值守设置', prompts: '提示词设置', agentsmd: 'AGENTS.md 设置', mcp: 'MCP 设置', skills: 'SKILL 设置', agents: '多 agent 设置', computers: '电脑设置', terminal: '终端', system: '系统配置', generation: '生成' },
     terminal: {
       shellHint: '要运行的 shell；换一个会关掉当前的 shell，按新选的重新打开。',
       reopen: '重新打开', stop: '结束终端',
@@ -867,7 +892,7 @@ const messages = {
       enter: '进入', logout: '退出', invalid: '访问令牌无效。', unreachable: '连接不上服务：{error}',
     },
     chat: {
-      new: '新建对话', search: '搜索', all: '全部', sourceChat: '对话', untitled: '未命名',
+      new: '新建对话', computer: '电脑', computerOffline: '电脑不可用', search: '搜索', all: '全部', sourceChat: '对话', untitled: '未命名',
       summary: '运行中 {running} 个，排队 {queued} 个，共 {total} 个会话',
       empty: '还没有会话。', intro: '选一个工作目录，开始和 agent 对话。',
       firstMessage: '发一条消息开始。', placeholder: '输入消息（Enter 发送，Shift+Enter 换行）',
@@ -1123,6 +1148,7 @@ const messages = {
     },
     // Agent 设置页（票 04）：列表、详情、表单与多选弹窗
     agentSettings: {
+      computerLocal: '本机（不绑定）', computerUnknown: '电脑不存在', computerHint: '对对话、任务、接入与团队成员轮生效；值守不跨机；项目级上下文（AGENTS.md、项目 skills/MCP）不随轮下发。', computerClamped: '不生效：值守不跨机',
       systemTab: '系统 agent', projectTab: '项目 agent', hint: 'YAML 定义的 agent：定义了的 key 在该位置覆盖系统配置，下一轮生效。',
       description: '说明', statusTitle: '状态', usedBy: '被谁用着',
       status: { ok: '正常', warn: '有提示', error: '有误', missing: '找不到' },
@@ -1173,6 +1199,7 @@ const messages = {
     },
     // agent YAML 定义的 key 名 → 人话（spec 0116）：实际配置卡与 agent 设置页共用，票 04 同用
     agentKeys: {
+      computer: '运行电脑',
       prompt: '系统提示词', model: '模型', modify_exec: '常用修改执行', bash_bg: '后台 shell',
       schedules: '定时任务', subagents: '子智能体（智能体任务）', vision: '图像视觉',
       image_gen: '生成图片', video_gen: '生成视频', memory: '记忆',
@@ -1182,6 +1209,7 @@ const messages = {
       name: '显示名', description: '说明', icon: '图标',
     },
     tasks: {
+      computer: '电脑', remoteSource: '来源电脑',
       all: '全部', search: '搜索指令、结果、目录、回执或调用方', receipt: '回执', caller: '调用方',
       instruction: '指令', model: '模型', duration: '耗时', created: '提交时间',
       summary: '运行中 {running} 个，排队 {queued} 个，共 {total} 个', prev: '上一页', next: '下一页', first: '第一页', last: '最后一页', pageOf: '第 {page} / {pages} 页', perPage: '每页',
@@ -1209,6 +1237,7 @@ const messages = {
       agentLoading: '正在读取 agent 配置…',
     },
     detail: {
+      computer: '电脑', remoteTaskId: '远程任务 ID', hop: '电脑跳数', outputs: '回传产物', outputsHint: '单文件 50 MB / 合计 200 MB / 200 文件；只回传 outputs/，逐个校验、原子落盘。', download: '下载', computerStats: '远端统计（来自电脑）', noOutputs: '本轮没有回传产物。',
       cwd: '任务工作目录', agent: 'Agent', rounds: '轮数', toolCalls: '工具调用', tokens: 'Token（输入 / 输出）',
       timeout: '时限', speed: '输出速度', context: '上下文', firstToken: '首字', result: '结果', overLimitResult: '超限结论', generatedResult: '结论', error: '失败原因', trace: '处理过程', cancelTask: '取消智能体任务',
       queuePosition: '排在第 {n} 位', instruction: '指令', live: '实时',
@@ -1417,7 +1446,7 @@ const messages = {
       toolCalls: '工具调用', commandTimeoutNote: '这两个超时作用于 bash 和 PowerShell 工具；上限同时还管后台 shell 查询和生成状态查询工具的 wait_s：不给立即取当前结果，给正数最多等到上限。其他工具和模型调用有各自的时限。',
       commandTimeoutMax: '命令超时上限（秒）', commandTimeoutMaxHint: '模型可以为单条命令请求更长的超时，但最多到这里。最小 1，不设上限。',
       idleTimeout: '中途超时（秒）', idleTimeoutHint: '开始输出之后，这么久没有新数据，算一次失败。',
-      cooldown: '失败后的冷却时间（秒）', tokenColumn: '令牌', tokenAdmin: '管理员', tokenAdminHint: '管理员令牌管理访问令牌：只有它能看到这个列表，能新建、删除令牌和改勾选项。勾上时终端跟着勾上。', tokenTerminal: '终端', tokenTerminalHint: '这个令牌能不能用 系统设置 → 终端 里的网页终端：服务所在机器上的一个 shell，这里勾了的令牌共用同一个。', tokenExternal: '外部 API 接入', tokenExternalHint: '这个令牌能不能调接入接口（/api/integrations）。钉钉机器人这类外部程序用它把对话接进来。', tokenWebhook: 'Webhook', tokenWebhookHint: '这个令牌能不能调 POST /api/assistants/webhook 唤醒值守：外部系统把事件推给常驻值守智能体的入口。', pinnedModelRetries: '钉死模型的重试次数', pinnedModelRetriesHint: '钉死模型调用失败后，用同一个模型再试这么多次；0 = 不重试，期间不换模型。', autoModelRetries: '自动模式的重试次数', autoModelRetriesHint: '可重试的失败（超时、网络错误、空回复）发生后，用同一个模型再试这么多次才冷却，最少 1 次。模型返回 4xx/5xx 时完全不重试：该模型立即冷却，本轮直接轮换到下一个模型。', autoFailoverModels: '自动模式的轮换模型上限', autoFailoverModelsHint: '一个智能体任务最多尝试几个不同模型（含首次）；达到上限仍失败，任务即失败。', compaction: '压缩阈值', compactionHint: '对话占用上下文窗口达到这个比例时，用当前模型原地压缩上下文。新建对话默认跟随它，单个对话可以在新建对话框或会话设置里另设。', compactionIntegrationHint: '接入会话占用上下文窗口达到这个比例时，用当前模型原地压缩上下文。所有接入会话共用，默认 20%。', compactionAssistantHint: '值守会话占用上下文窗口达到这个比例时，用当前模型原地压缩上下文。新建值守会话默认 20%，当前会话可在这里单独设置。', currency: '币种', currencyCNY: '人民币（¥）', currencyUSD: '美元（$）', currencyHint: '模型价格的录入和预估费用的显示（模型、统计页）用这个币种。金额内部按人民币存，美元按默认价格表的固定汇率换算，切换币种不会改动任何价格。', storage: '存储', retention: '数据保留天数', retentionHint: '存储数据保留多久。超过这么多天没有活动的会话，连同它的全部数据一起删除：智能体任务、处理过程、定时任务、模型调用统计、费用数据、图片和生图/生视频记录；临时目录里这么久没改过的文件也会删掉，接入事件流保存 7 天。还有任务在排队或运行的会话不删。最少 7 天、最多 365 天，默认 30 天；每 6 小时检查清理一次。留痕归档按下面的「留痕归档保存天数」单独清理；设置、模型、供应商、令牌、记忆和写进项目等文件夹的文件不在清理之列。', archiveRetention: '留痕归档保存天数', archiveRetentionHint: '对话被硬删除时先留痕归档：只留每轮的用户消息和 AI 最终回复，工具调用和处理过程不存。留痕归档只读：不能恢复、不能编辑、不能手动删除，超过这么多天自动清除，最少 7 天、最多 365 天。', archivedRecords: '留痕归档记录', archivesEmpty: '还没有留痕归档。', archivesModalHint: '对话被硬删除时留痕归档的只读记录，超过留痕归档保存天数后自动清除。', archivesTurns: '{n} 轮', archivesArchivedAt: '归档于 {time}', archivesUser: '用户', archivesReply: 'AI', archivesFailed: '失败',
+      cooldown: '失败后的冷却时间（秒）', tokenColumn: '令牌', tokenAdmin: '管理员', tokenAdminHint: '管理员令牌管理访问令牌：只有它能看到这个列表，能新建、删除令牌和改勾选项。勾上时终端跟着勾上。', tokenTerminal: '终端', tokenTerminalHint: '这个令牌能不能用 系统设置 → 终端 里的网页终端：服务所在机器上的一个 shell，这里勾了的令牌共用同一个。', tokenExternal: '外部 API 接入', tokenExternalHint: '这个令牌能不能调接入接口（/api/integrations）。钉钉机器人这类外部程序用它把对话接进来。', tokenWebhook: 'Webhook', tokenWebhookHint: '这个令牌能不能调 POST /api/assistants/webhook 唤醒值守：外部系统把事件推给常驻值守智能体的入口。', tokenComputer: '电脑', tokenComputerHint: '这个令牌能不能调电脑传输接口（/api/computer/*）。只勾「电脑」、其它勾选项全不勾的令牌是电脑专用：不能登录/写面板、调 /mcp、终端、外部接入或 webhook；给其它全不勾的普通令牌补勾电脑会变成电脑专用。', tokenComputerOnlyHint: '电脑专用令牌只能调 /api/computer/*（不能登录/写面板、/mcp、终端、外部接入、webhook）。管理员令牌不会自动拥有电脑权限；不要把管理员令牌填进电脑设置。', pinnedModelRetries: '钉死模型的重试次数', pinnedModelRetriesHint: '钉死模型调用失败后，用同一个模型再试这么多次；0 = 不重试，期间不换模型。', autoModelRetries: '自动模式的重试次数', autoModelRetriesHint: '可重试的失败（超时、网络错误、空回复）发生后，用同一个模型再试这么多次才冷却，最少 1 次。模型返回 4xx/5xx 时完全不重试：该模型立即冷却，本轮直接轮换到下一个模型。', autoFailoverModels: '自动模式的轮换模型上限', autoFailoverModelsHint: '一个智能体任务最多尝试几个不同模型（含首次）；达到上限仍失败，任务即失败。', compaction: '压缩阈值', compactionHint: '对话占用上下文窗口达到这个比例时，用当前模型原地压缩上下文。新建对话默认跟随它，单个对话可以在新建对话框或会话设置里另设。', compactionIntegrationHint: '接入会话占用上下文窗口达到这个比例时，用当前模型原地压缩上下文。所有接入会话共用，默认 20%。', compactionAssistantHint: '值守会话占用上下文窗口达到这个比例时，用当前模型原地压缩上下文。新建值守会话默认 20%，当前会话可在这里单独设置。', currency: '币种', currencyCNY: '人民币（¥）', currencyUSD: '美元（$）', currencyHint: '模型价格的录入和预估费用的显示（模型、统计页）用这个币种。金额内部按人民币存，美元按默认价格表的固定汇率换算，切换币种不会改动任何价格。', storage: '存储', retention: '数据保留天数', retentionHint: '存储数据保留多久。超过这么多天没有活动的会话，连同它的全部数据一起删除：智能体任务、处理过程、定时任务、模型调用统计、费用数据、图片和生图/生视频记录；临时目录里这么久没改过的文件也会删掉，接入事件流保存 7 天。还有任务在排队或运行的会话不删。最少 7 天、最多 365 天，默认 30 天；每 6 小时检查清理一次。留痕归档按下面的「留痕归档保存天数」单独清理；设置、模型、供应商、令牌、记忆和写进项目等文件夹的文件不在清理之列。', archiveRetention: '留痕归档保存天数', archiveRetentionHint: '对话被硬删除时先留痕归档：只留每轮的用户消息和 AI 最终回复，工具调用和处理过程不存。留痕归档只读：不能恢复、不能编辑、不能手动删除，超过这么多天自动清除，最少 7 天、最多 365 天。', archivedRecords: '留痕归档记录', archivesEmpty: '还没有留痕归档。', archivesModalHint: '对话被硬删除时留痕归档的只读记录，超过留痕归档保存天数后自动清除。', archivesTurns: '{n} 轮', archivesArchivedAt: '归档于 {time}', archivesUser: '用户', archivesReply: 'AI', archivesFailed: '失败',
       web: '网页工具', tavily: 'Tavily API key', firecrawl: 'Firecrawl API key', webHint: '不填 key 时用内置方式：搜索读 Bing、DuckDuckGo 的结果页，抓取直接下载网页。填了 key 就用该服务；两个都填时每次随机选一个，失败依次换另一个、内置方式。',
       webBuiltin: '内置方式（免 key）', webKeyed: '已配置 key',
       webKeysTitle: '网页搜索未配置 API key',
@@ -1430,6 +1459,27 @@ const messages = {
       lastUsed: '最近使用', never: '从未', lastToken: '最后一个令牌不能删除。', lastAdmin: '最后一个管理员令牌不能取消管理员，也不能删除；先把别的令牌设为管理员。',
       legacyToken: '旧版令牌没有保存原文，仍可使用但无法复制；可新建一个替代。',
       builtin: '本机的内置工具', about: '关于',
+    },
+    computers: {
+      title: '电脑设置', subtitle: '登记可达的 MRouteAgent 电脑，让 agent 的轮次在指定电脑上执行。电脑不可用时明确失败，不自动回退本机。',
+      refresh: '刷新状态', add: '添加电脑', addTitle: '添加电脑', editTitle: '编辑 {name}', later: '后续支持',
+      noticeTitle: '电脑令牌与公网暴露。', noticeBody: '在远端节点创建只勾「电脑」的专用令牌；节点暴露到公网必须置于 HTTPS 隧道、VPN 或带鉴权的反向代理之后，读接口仍按 ADR 0044 保持不变。',
+      empty: '还没有电脑，点「添加电脑」开始。', enabled: '启用', enabledHint: '停用的电脑显示为已停用，派发时立即失败、不发网络请求。',
+      boundAgents: '绑定 agent：', noBoundAgents: '无', latency: '延迟', checkedAt: '检测于 {time}',
+      test: '测试连接', testing: '测试中…', testOk: '连接成功', testBeforeSave: '保存前也可先测试连接。',
+      deleteConfirm: '删除「{name}」？绑定的 agent：{agents}。绑定关系会保留，运行时将明确失败。',
+      fieldId: '标识', fieldIdHint: '小写字母、数字、- 或 _，字母或数字开头，最长 32 个字符；local 保留；创建后不可改。',
+      fieldName: '显示名', fieldNamePlaceholder: '办公室主机', fieldBackend: '后端', fieldUrl: '地址',
+      fieldToken: '电脑令牌', tokenPlaceholder: '粘贴远端只勾「电脑」的令牌', tokenKeep: '留空表示不修改已保存的令牌',
+      fieldTokenHint: '只写不读：任何接口都不返回明文。不要把管理员令牌填进来。', fieldWorkdir: '远程工作目录',
+      httpWarning: '公网 http:// 地址会明文传输令牌与内容；请置于 HTTPS 隧道、VPN 或带鉴权的反向代理之后。',
+      prepTitle: '远端电脑准备说明', prepIntro: '在远端节点：运行 mrouteagent serve，创建一个只勾「电脑」的访问令牌，并准备一个可写的工作目录。',
+      prepStep1: '运行可访问的 MRouteAgent 实例（地址格式 http(s)://主机[:端口]）。', prepStep2: '在访问令牌里只勾「电脑」创建一个令牌（电脑专用令牌只能调 /api/computer/*）。', prepStep3: '公网部署必须走 HTTPS/VPN/带鉴权反向代理；面板读接口维持 ADR 0044 的现状。',
+      tokenPerm: '权限', tokenComputer: '电脑', tokenOther: '其它权限', tokenSpecial: '远端节点令牌',
+      tokenHint: '只勾「电脑」的令牌是电脑专用：不能登录/写面板、调 /mcp、终端、外部接入或 webhook；给其它全不勾的普通令牌补勾电脑会变成专用。管理员令牌不会自动拥有电脑权限。',
+      status: { unknown: '未检测', online: '在线', offline: '离线', unauthorized: '认证失败', incompatible: '不兼容', error: '异常', disabled: '已停用', missing: '不存在' },
+      code: { ok: '连接成功', unauthorized: '认证失败', forbidden: '缺少「电脑」权限', unreachable: '无法连接', timeout: '超时', incompatible: '不是兼容的 MRouteAgent 节点', workdir: '工作目录不可用', self: '指向本机自身', bad_url: '地址格式错误', not_found: '电脑不存在', disabled: '电脑已停用', loop: '成环或超过跳数', remote_error: '远端执行失败', transfer: '传输失败', too_large: '文件超过上限', bad_path: '非法路径', checksum: '校验不一致', bad_request: '请求无效', conflict: '重复提交冲突', unsupported: '不支持' },
+      errors: { id: '标识只能用小写字母、数字、-、_，字母或数字开头，最长 32 个字符，且不能是 local。', name: '请填写显示名（最多 64 个字符）。', url: '请填写 http(s)://主机[:端口]，不能带路径、查询或凭据。', workdir: '远程工作目录必须是绝对路径。', token: '请填写电脑令牌。', backend: '当前仅支持 mrouteagent 后端。' },
     },
     stats: {
       from: '从', to: '到', allModels: '全部模型', date: '日期', model: '模型',

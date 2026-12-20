@@ -45,7 +45,7 @@ async function checkToken(token) {
   try {
     body = await res.json()
   } catch {}
-  permissions.value = { admin: !!body.admin, terminal: !!body.terminal }
+  permissions.value = { admin: !!body.admin, terminal: !!body.terminal, computer: !!body.computer }
   return true
 }
 
@@ -80,7 +80,7 @@ export async function login(token) {
 
 export function logout() {
   storeToken('')
-  permissions.value = { admin: false, terminal: false }
+  permissions.value = { admin: false, terminal: false, computer: false }
   auth.value = 'out'
 }
 

@@ -3075,6 +3075,11 @@ async function confirmPurge() {
                 <strong class="ellipsis">{{ headerTitle }}</strong>
                 <!-- 成员详情标题已是成员名，胶囊只在该 agent 不可用时用来提示 -->
                 <span v-if="session.agent && (!isMember || agentBroken)" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle"><span class="nm">{{ agentLabel }}</span></span>
+                <span v-if="agentInfo && agentInfo.computer" class="pc-chip"
+                      :class="{ offline: agentInfo.computer.status === 'offline' || agentInfo.computer.status === 'unauthorized', missing: !agentInfo.computer.exists || agentInfo.computer.status === 'missing' || agentInfo.computer.status === 'disabled' }"
+                      :title="t('chat.computer') + '：' + agentInfo.computer.name + '（' + agentInfo.computer.id + '）'">
+                  <UiIcon name="monitor" :size="12" /> {{ agentInfo.computer.name }}
+                </span>
                 <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
               </div>
               <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
@@ -3094,6 +3099,10 @@ async function confirmPurge() {
               <span class="nm">{{ m.icon }} {{ m.name }}</span>
               <span v-if="m.state === 'running'" class="team-dot run" :title="t('chat.teamProcessing')"></span>
               <span v-else-if="m.state === 'queued'" class="team-dot idle" :title="t('chat.teamPendingQueued')"></span>
+            </span>
+            <span v-if="m.computer" class="pc-chip" :class="{ offline: m.computer.status === 'offline', missing: !m.computer.exists || m.computer.status === 'missing' || m.computer.status === 'disabled' }"
+                  :title="t('chat.computer') + '：' + m.computer.name + '（' + m.computer.id + '）'">
+              <UiIcon name="monitor" :size="11" /> {{ m.computer.name }}
             </span>
           </a>
         </div>
@@ -3129,6 +3138,10 @@ async function confirmPurge() {
                   <div class="team-speaker">
                     <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ row.icon }} {{ row.name }}</span></a>
                     <span v-else class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span>
+                    <span v-if="row.computer" class="pc-chip" :class="{ offline: row.computer.status === 'offline', missing: !row.computer.exists || row.computer.status === 'missing' || row.computer.status === 'disabled' }"
+                          :title="t('chat.computer') + '：' + row.computer.name + '（' + row.computer.id + '）'">
+                      <UiIcon name="monitor" :size="11" /> {{ row.computer.name }}
+                    </span>
                   </div>
                   <!-- 提示行（ADR 0125）：统一左对齐卡片；终态带状态徽标，进度提示为中性信息 -->
                   <div v-if="row.kind === 'notice'" class="bubble team-notice-bubble"
@@ -3153,6 +3166,7 @@ async function confirmPurge() {
                 <div class="team-speaker">
                   <a v-if="run.runner && run.runner.session_id" class="agent-chip team-member-link" :href="'#/chat/' + run.runner.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ run.runner.icon }} {{ run.runner.name }}</span></a>
                   <span v-else class="agent-chip"><span class="nm">…</span></span>
+                  <span v-if="run.runner && run.runner.computer" class="pc-chip" :title="t('chat.computer') + '：' + run.runner.computer.name"><UiIcon name="monitor" :size="11" /> {{ run.runner.computer.name }}</span>
                   <span class="badge working"><i></i><i></i><i></i></span>
                 </div>
                 <div class="bubble assistant">
@@ -3183,6 +3197,10 @@ async function confirmPurge() {
                     <div class="team-speaker">
                       <a v-if="item.row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + item.row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></a>
                       <span v-else class="agent-chip" :title="item.row.name"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></span>
+                      <span v-if="item.row.computer" class="pc-chip" :class="{ offline: item.row.computer.status === 'offline', missing: !item.row.computer.exists || item.row.computer.status === 'missing' }"
+                            :title="t('chat.computer') + '：' + item.row.computer.name">
+                        <UiIcon name="monitor" :size="11" /> {{ item.row.computer.name }}
+                      </span>
                     </div>
                     <div v-if="item.row.kind === 'notice'" class="bubble team-notice-bubble"
                          :class="{ cancelled: item.row.cancelled, failed: item.row.noticeStatus === 'failed', progress: item.row.progress }">
@@ -3383,6 +3401,7 @@ async function confirmPurge() {
             </div>
             <!-- agent 胶囊（spec 0116）：始终在模型下拉左边，主 agent 时灰态，点开与 @ 同一份列表 -->
             <div v-if="!isTeam" ref="agentSlot" class="agent-slot">
+              <span v-if="agentInfo && agentInfo.computer" class="pc-chip" :title="t('chat.computer') + '：' + agentInfo.computer.name"><UiIcon name="monitor" :size="11" /> {{ agentInfo.computer.name }}</span>
               <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
                       aria-haspopup="menu" :aria-expanded="agentMenu" @click="openAgentMenu">
                 <span class="nm">{{ agentLabel }}</span>

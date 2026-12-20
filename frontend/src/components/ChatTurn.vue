@@ -50,8 +50,13 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
     </div>
     <div class="trace">
       <!-- 本轮跑在哪个 agent 下（ADR 0116）：主 agent 是空串，不显示 -->
-      <div v-if="turn.task.agent" class="turn-agent">
-        <span class="agent-chip" :title="turn.task.agent"><span class="nm">{{ turn.task.agent }}</span></span>
+      <div v-if="turn.task.agent || turn.task.computer" class="turn-agent">
+        <span v-if="turn.task.agent" class="agent-chip" :title="turn.task.agent"><span class="nm">{{ turn.task.agent }}</span></span>
+        <span v-if="turn.task.computer" class="pc-chip"
+              :class="{ offline: turn.task.computer.status === 'offline' || turn.task.computer.status === 'unauthorized', missing: !turn.task.computer.exists || turn.task.computer.status === 'missing' }"
+              :title="t('chat.computer') + '：' + turn.task.computer.name + '（' + turn.task.computer.id + '）'">
+          <UiIcon name="monitor" :size="12" /> {{ turn.task.computer.name }}
+        </span>
       </div>
       <template v-for="ev in groups" :key="ev.id">
         <template v-if="ev.type === 'model_switch'">

@@ -10,6 +10,7 @@ import Prompts from './Prompts.vue'
 import Downstream from './Downstream.vue'
 import SystemSkills from './SystemSkills.vue'
 import AgentSettings from './AgentSettings.vue'
+import ComputersSettings from './ComputersSettings.vue'
 import AgentsMdSettings from './AgentsMdSettings.vue'
 import SystemSettings from './SystemSettings.vue'
 // xterm is big: the terminal page loads only when it is opened (ADR 0062)
@@ -25,6 +26,7 @@ const props = defineProps({ sub: { type: String, default: '' } })
 // tab, and its address opens the first one.
 const sections = computed(() => [
   ['agents', AgentSettings],
+  ['computers', ComputersSettings],
   ['prompts', Prompts],
   ['chat', ChatSettings],
   ['task', TaskSettings],

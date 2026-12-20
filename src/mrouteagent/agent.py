@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import agents, assistant, attachments, generation, integrations, llm, memory, runclock, scratch, skills
+from . import agents, assistant, attachments, computers, generation, integrations, llm, memory, runclock, scratch, skills
 from .assistant import ASSISTANT_CALLER, prompt_section as assistant_prompt_section
 from .schedules import schedule_tools
 from .db import Database, exchange_model, voids_delivery
@@ -429,9 +429,21 @@ def images_switch(session: dict | None, settings: dict, assembled: dict | None =
     return bool(settings.get("task_vision", False))
 
 
+def _task_meta(task: dict | None) -> dict:
+    try:
+        meta = json.loads((task or {}).get("meta") or "{}")
+        return meta if isinstance(meta, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
 def extra_section(db: Database, session: dict | None, task: dict | None = None) -> str:
     """Append the assistant mode paragraph selected for this turn, or the
     team-member collaboration section (ADR 0124)."""
+    meta = _task_meta(task)
+    if meta.get("computer_remote"):
+        extra = (meta.get("computer_payload") or {}).get("extra_system") or ""
+        return extra if isinstance(extra, str) else ""
     if is_team_member_session(session):
         return team_member_prompt_section(db, session)
     if session is not None and (session["caller"] or "") == ASSISTANT_CALLER:
@@ -830,6 +842,8 @@ class Agent:
         AgentTask. None means the main agent. Raises agents.AgentError when
         the selected agent is missing or invalid: the turn then fails instead
         of quietly falling back to the main agent."""
+        if _task_meta(task).get("computer_remote"):
+            return computers.remote_assembled(self.db, task, settings, **self.system_limits())
         slot, name = self._selected_agent(session, task)
         if not name:
             return None
@@ -1220,7 +1234,17 @@ class Agent:
             assembled = self.agent_config(session, settings, task["cwd"], task)
         except agents.AgentError as e:
             raise TaskFailed(str(e)) from None
-        if session and (task.get("mode") or "task") in ("chat", "compact"):
+        remote_meta = _task_meta(task)
+        if remote_meta.get("computer_remote") and assembled is not None:
+            # Remote warnings (missing skills/MCP on that node) travel back to
+            # the controller in the task meta.
+            warnings = list(assembled.get("warnings") or [])
+            if warnings:
+                old = _task_meta(self.db.get_task(task["id"]))
+                old["computer_warnings"] = warnings
+                self.db.update_task(task["id"], meta=json.dumps(old, ensure_ascii=False))
+        if (session and (task.get("mode") or "task") in ("chat", "compact")
+                and not remote_meta.get("computer_remote")):
             # The turn records the agent it actually runs under ('' = main).
             self.db.update_task(task["id"], agent=(assembled["name"] if assembled else ""))
         # The turn's images (ADR 0053): whether its image switch is on, and the
@@ -1265,7 +1289,8 @@ class Agent:
         # A message typed by a person may start with /skill-name: that skill's instructions go along with it.
         content, named = (skills.attach(task["instruction"], task["cwd"], session_options(session),
                                          skills.system_off(self.db))
-                          if mode == "chat" else (task["instruction"], []))
+                          if mode == "chat" and not remote_meta.get("computer_remote")
+                          else (task["instruction"], []))
         if named:
             emit("skills_attached", {"skills": [{"name": s["name"], "path": s["path"]} for s in named]})
         # agent 团队（ADR 0122）：群上下文由 team_dispatch 在派发前作为带
@@ -1320,6 +1345,16 @@ class Agent:
         for the regular automatic selection. `"order"` is None for tasks, which
         follow the task order — unless the panel pinned a model on the task
         session (spec 0118, ADR 0120)."""
+        meta = _task_meta(task)
+        if meta.get("computer_remote"):
+            cm = meta.get("computer_model")
+            if isinstance(cm, dict):
+                if cm.get("error"):
+                    raise TaskFailed(str(cm["error"]))
+                if cm.get("pinned_id"):
+                    return {"pinned": int(cm["pinned_id"]), "order": None}
+                if cm.get("order"):
+                    return {"pinned": None, "order": str(cm["order"])}
         if (task.get("mode") or "task") not in ("chat", "compact") or not session:
             # A task turn is automatic like before — unless the panel's
             # new-task dialog pinned a model on its session (spec 0118, ADR 0120).
@@ -1488,10 +1523,8 @@ class Agent:
             elif vision and not model.get("vision"):
                 raise TaskFailed(f"This message carries images, but the pinned model {model_label(model)} does not "
                                  "take images. Pin a model ticked to take images, or send the message without them.")
-            elif not self.scheduler.usable(model) or self.scheduler.full(model):
-                if self.scheduler.full(model):
-                    reason, until = "busy", 0
-                elif model["cooldown_until"] > time.time():
+            elif not self.scheduler.usable(model):
+                if model["cooldown_until"] > time.time():
                     reason, until = "cooldown", model["cooldown_until"]
                 else:
                     reason, until = "disabled", 0
@@ -1499,6 +1532,8 @@ class Agent:
                 pinned_id = 0
                 model = None
             else:
+                # A full pinned model stays pinned: _take_call_slot either waits
+                # in place or falls back to the team model (ADR 0023/0102/0128).
                 emit("model_selected", {"model": model_label(model), "tier": model["tier"], "pinned": True})
         if model is None and resume_last:
             candidate = next((m for m in self.db.list_models() if model_label(m) == resume_last), None)

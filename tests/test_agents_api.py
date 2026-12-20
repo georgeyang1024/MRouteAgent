@@ -132,7 +132,7 @@ def test_detail_returns_every_key_with_source_and_inactive_marks(client):
     assert out["config"]["warnings"]
     assert out["system_config"]["page"] == agents.SLOT_PAGES["task"]
     assert out["system_config"]["prompt"]  # 未定义 prompt 的行要显示系统模板前段
-    assert {item["key"] for item in out["scenario_limits"]} == {"schedules", "subagents", "vision"}
+    assert {item["key"] for item in out["scenario_limits"]} == {"schedules", "subagents", "vision", "computer"}
     assert out["brief"]["status"] == "ok"
     assert client.get("/api/agents/ghost").status_code == 404
     assert client.get("/api/agents/reviewer", params={"slot": "nope"}).status_code == 400

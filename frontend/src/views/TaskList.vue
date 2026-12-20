@@ -9,6 +9,7 @@ import AgentConfigCard from '../components/AgentConfigCard.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import UiSelect from '../components/UiSelect.vue'
+import UiIcon from '../components/UiIcon.vue'
 import { copyText } from '../clipboard'
 
 // Rows per page: 20 unless the viewer picked another size, which is remembered.
@@ -270,6 +271,7 @@ async function copyPreview() {
             <th>{{ t('models.state') }}</th>
             <th>{{ t('tasks.instruction') }}</th>
             <th>{{ t('tasks.caller') }}</th>
+            <th>{{ t('tasks.computer') }}</th>
             <th>{{ t('tasks.model') }}</th>
             <th>{{ t('tasks.duration') }}</th>
             <th>{{ t('detail.speed') }}</th>
@@ -282,6 +284,8 @@ async function copyPreview() {
             <td><StatusBadge :status="task.status" /></td>
             <td class="clip" :title="task.instruction">{{ task.instruction }}</td>
             <td class="nowrap">{{ task.caller }}</td>
+            <td class="nowrap"><span v-if="task.computer" class="pc-chip" :class="{ offline: task.computer.status === 'offline', missing: !task.computer.exists || task.computer.status === 'missing' }"
+                  :title="task.computer.name + '（' + task.computer.id + '）'"><UiIcon name="monitor" :size="12" /> {{ task.computer.name }}</span><span v-else class="muted">—</span></td>
             <td class="nowrap">{{ task.models.join(' → ') }}</td>
             <td class="nowrap">{{ taskDuration(task, now) }}</td>
             <td class="nowrap">{{ fmtSpeed(task.completion_tokens, task.gen_ms) }}</td>
@@ -369,7 +373,10 @@ async function copyPreview() {
         <p v-if="!formConfig" class="muted small" style="margin: 0 0 8px">{{ t('tasks.agentLoading') }}</p>
         <template v-else>
           <p v-if="formConfig.brief?.error" class="error-text small" style="margin: 0 0 8px">{{ formConfig.brief.error }}</p>
-          <AgentConfigCard v-else :config="formConfig.config" />
+          <template v-else>
+            <p v-if="formConfig.computer" style="margin: 0 0 8px"><span class="pc-chip" :class="{ missing: !formConfig.computer.exists, offline: formConfig.computer.status === 'offline' }"><UiIcon name="monitor" :size="12" /> {{ formConfig.computer.name }}（{{ formConfig.computer.id }}）</span></p>
+            <AgentConfigCard :config="formConfig.config" />
+          </template>
         </template>
         <p class="hint" style="margin: 8px 0 12px">{{ t('tasks.agentConfigHint') }}</p>
       </template>

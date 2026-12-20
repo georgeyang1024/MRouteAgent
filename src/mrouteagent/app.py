@@ -17,7 +17,7 @@ from . import asr, llm, prices
 from .agent import Agent
 from .api import build_api
 from .tasks import team_timeline_listener
-from .auth import extract_token
+from .auth import computer_only, extract_token, has_computer
 from .assistant import AssistantManager
 from .db import Database, default_data_dir
 from .magpie import MagpieCosts
@@ -158,6 +158,50 @@ class McpSwitch:
         await self.app(scope, receive, send)
 
 
+class ComputerGate:
+    """Outermost guard for the computer transport (ADR 0130 §2): every
+    /api/computer/* method (GET included) needs a token with the computer bit,
+    browser Origins are refused outright, and a computer-only token may not
+    touch any other API, /mcp or the panel login check."""
+
+    def __init__(self, app, state: State):
+        self.app = app
+        self.state = state
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+            path = scope.get("path") or ""
+            is_computer = path == "/api/computer" or path.startswith("/api/computer/")
+            if is_computer:
+                if "origin" in headers:
+                    resp = JSONResponse({"detail": "cross-origin requests are not allowed", "code": "forbidden"}, status_code=403)
+                    await resp(scope, receive, send)
+                    return
+                row = self.state.db.find_token(extract_token(headers))
+                if row is None:
+                    resp = JSONResponse({"detail": "missing or invalid access token", "code": "unauthorized"},
+                                        status_code=401, headers={"WWW-Authenticate": "Bearer"})
+                    await resp(scope, receive, send)
+                    return
+                if not has_computer(row):
+                    resp = JSONResponse({"detail": "this access token is not allowed to use the computer endpoints",
+                                         "code": "forbidden"}, status_code=403)
+                    await resp(scope, receive, send)
+                    return
+                self.state.db.touch_token(row["id"])
+            else:
+                token = extract_token(headers)
+                if token:
+                    row = self.state.db.find_token(token)
+                    if row is not None and computer_only(row):
+                        resp = JSONResponse({"detail": "computer-only tokens may only call /api/computer/*",
+                                             "code": "forbidden"}, status_code=403)
+                        await resp(scope, receive, send)
+                        return
+        await self.app(scope, receive, send)
+
+
 def create_app(state: State | None = None, host: str = "127.0.0.1", allowed_origins=()):
     state = state or State()
 
@@ -189,4 +233,4 @@ def create_app(state: State | None = None, host: str = "127.0.0.1", allowed_orig
                 await state.stop()
 
     app.router.lifespan_context = lifespan
-    return McpSwitch(app, state)
+    return ComputerGate(McpSwitch(app, state), state)
