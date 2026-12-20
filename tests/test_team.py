@@ -808,6 +808,62 @@ def queue_items(client, gid):
     return r.json()["items"]
 
 
+def _slow_thinking_stream(reasoning, content, delay=1.5):
+    """先流出一段思考，停一会儿再给最终回复：留出新连接补发快照的窗口。"""
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            first = json.dumps({"choices": [{"delta": {"reasoning_content": reasoning}}]},
+                               ensure_ascii=False)
+            yield f"data: {first}\n\n".encode()
+            await asyncio.sleep(delay)
+            last = json.dumps({"choices": [{"delta": {"content": content}}]}, ensure_ascii=False)
+            yield f"data: {last}\n\n".encode()
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    return httpx.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
+
+
+def test_streams_replay_running_turn_text_after_caught_up(team_server):
+    """进入成员详情/重连群流时，正在跑的轮已思考出的文字在 caught_up 后补发。"""
+    api, state, gid, fake = team_server
+    members = api.get(f"/api/sessions/{gid}/team-members").json()["items"]
+    a1_sid = next(m["session_id"] for m in members if m["agent"] == "a1")
+    fake.scripts["m"] = [_slow_thinking_stream("先想好的", "答案", 1.5)]
+    sent = api.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 想想"}).json()["task_id"]
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        tail = state.tasks.live_stream(sent)
+        if tail and tail["reasoning"] == "先想好的":
+            break
+        time.sleep(0.02)
+    assert state.tasks.live_stream(sent) == {"content": "", "reasoning": "先想好的"}
+
+    def has_reasoning(events):
+        return any(e.get("type") == "delta" and e.get("data", {}).get("kind") == "reasoning"
+                   for e in events)
+
+    # 成员会话流：成员详情走的就是 /sessions/{member}/stream
+    with api.stream("GET", f"/api/sessions/{a1_sid}/stream") as r:
+        got = _read_sse(r, until=has_reasoning)
+    caught = next(i for i, e in enumerate(got) if e["type"] == "caught_up")
+    after = [e for e in got[caught + 1:] if e["type"] == "delta"]
+    assert [e["data"]["kind"] for e in after] == ["reset", "reasoning"]
+    assert after[1]["task_id"] == sent and after[1]["session_id"] == a1_sid
+    assert after[1]["data"]["text"] == "先想好的"
+
+    # 群流（回到群/刷新群页）：同样补发在跑成员的流式尾巴
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream") as r:
+        got = _read_sse(r, until=has_reasoning)
+    caught = next(i for i, e in enumerate(got) if e["type"] == "caught_up")
+    ev = next(e for e in got[caught + 1:] if e.get("type") == "delta"
+              and e.get("data", {}).get("kind") == "reasoning")
+    assert ev["task_id"] == sent and ev["session_id"] == a1_sid
+    assert ev["data"]["text"] == "先想好的"
+
+    task = wait_task(api, sent)
+    assert task["status"] == "succeeded" and task["result"] == "答案"
+    assert state.tasks.live_stream(sent) is None
+
+
 def test_team_stream_pushes_pending_queue_and_withdrawal(team_server):
     """待处理列表跟群事件流走：新消息进队列、撤回后实时从队列消失。"""
     api, state, gid, fake = team_server
@@ -834,8 +890,15 @@ def test_team_stream_pushes_pending_queue_and_withdrawal(team_server):
                 assert api.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()["ok"]
             if mid is not None and ev["type"] == "team_state" and not ev["data"].get("queue"):
                 break
-        assert any(e["type"] == "team_message" and e["data"].get("withdrawn") for e in live)
+        assert any(e["type"] == "team_message" and e["data"].get("id") == mid
+                   and e["data"].get("deleted") for e in live)
+        assert not any(e["type"] == "team_message" and e["data"].get("withdrawn") for e in live)
+        # 删除标记不是存储行：传输层 id 为 None，否则客户端游标同 id 去重会把它丢掉
+        deletes = [e for e in live if e["type"] == "team_message"
+                   and e["data"].get("id") == mid and e["data"].get("deleted")]
+        assert deletes and all(e.get("id") is None for e in deletes)
         assert any(e["type"] == "team_state" and not e["data"].get("queue") for e in live)
+    assert api.get(f"/api/sessions/{gid}/team-messages").json()["items"] == []
 
 
 def test_team_stop_cancels_running_turns_withdraws_queued_and_clears_jobs(client, work):
@@ -895,7 +958,7 @@ def test_team_stop_leaves_ordinary_conversations_alone(client, work):
 
 
 def test_withdraw_team_message_stops_its_turns_and_never_relays(client, work):
-    """撤回群消息：在跑轮取消、排队轮撤回、job 删除（后续点名不再派）、行标 withdrawn。"""
+    """撤回已发出的群消息：删行，在跑轮取消但终态不补写 notice，排队轮撤回、job 删除。"""
     gid, members = team(client, work)
     client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("不该接力")]
     sent = client.post(f"/api/sessions/{gid}/messages",
@@ -906,20 +969,141 @@ def test_withdraw_team_message_stops_its_turns_and_never_relays(client, work):
     assert queue_items(client, gid)[0]["mentions"] == ["a1", "b2"]
 
     result = client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()
+    assert result["ok"] and result["deleted"] is True
     assert result["cancelled"] == 1 and result["jobs_removed"] == 1
+    assert result["deleted_ids"] == [mid]
     assert client.state.db.team_jobs_for_group(gid) == []
-    row = client.state.db.team_message(gid, mid)
-    assert row["withdrawn"] == 1 and row["text"] == "@a1 慢 @b2 接力"
+    assert client.state.db.team_message(gid, mid) is None
+    assert timeline(client, gid) == []
     assert queue_items(client, gid) == []
     assert wait_task(client, sent)["status"] == "cancelled"
-    wait_for(lambda: any(r["kind"] == "notice" and r["task_id"] == sent
-                         for r in timeline(client, gid)))
+    time.sleep(0.2)
+    # 锚点守卫：被取消的轮终态不再往群里补写孤儿 notice
+    assert timeline(client, gid) == []
     assert client.get(f"/api/sessions/{members['b2']['session_id']}").json()["tasks"] == []
-    assert not any(r["kind"] == "reply" for r in timeline(client, gid))
     # 撤回的行不再进后续成员的群增量
     assert "@a1 慢 @b2 接力" not in client.state.db.team_context(gid, 0)[0]
-    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").status_code == 409
+    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").status_code == 404
     assert client.post(f"/api/sessions/{gid}/team-messages/99999/withdraw").status_code == 404
+
+
+def test_withdraw_finished_message_removes_thread_and_keeps_others(client, work):
+    """撤回已跑完的消息：用户行与它直接派生的回复一起删，其它消息及其回复不动。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("先撤回的回复"), sse("留下的回复")]
+    first = client.post(f"/api/sessions/{gid}/messages", json={"text": "先撤回的一条"}).json()
+    assert wait_task(client, first["task_id"])["status"] == "succeeded"
+    second = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 留下的一条"}).json()
+    assert wait_task(client, second["task_id"])["status"] == "succeeded"
+    items = timeline(client, gid)
+    assert [(r["kind"], r["text"]) for r in items] == [
+        ("user", "先撤回的一条"), ("reply", "先撤回的回复"),
+        ("user", "@a1 留下的一条"), ("reply", "留下的回复")]
+    mid, reply_mid = items[0]["id"], items[1]["id"]
+
+    result = client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()
+    assert result["ok"] and result["deleted"] is True
+    assert result["deleted_ids"] == [mid, reply_mid]
+    kept = [items[2]["id"], items[3]["id"]]
+    assert [r["id"] for r in timeline(client, gid)] == kept
+    assert client.state.db.team_message(gid, mid) is None
+    assert client.state.db.team_message(gid, reply_mid) is None
+    # 刷新 / 另一条连接的快照同样不含被删行
+    assert [r["id"] for r in client.get(f"/api/sessions/{gid}/team-messages").json()["items"]] == kept
+    # 重复撤回 / 不存在的 id 统一 404
+    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").status_code == 404
+    assert client.post(f"/api/sessions/{gid}/team-messages/{reply_mid}/withdraw").status_code == 404
+
+
+def test_withdraw_anchor_guard_blocks_reply_anchored_relay(client, work):
+    """锚点是 reply 行的二次接力轮：上一条 reply 被撤回删掉后，该轮结束也不写群行。"""
+    gid, members = team(client, work)
+    short_tool = {"name": "bash", "arguments": {"command": "sleep 1"}}
+    client.fake.scripts["m"] = [sse("@b2 复核"), sse(tool_calls=[short_tool]), sse("不该出现")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 发起"}).json()["task_id"]
+    wait_task(client, sent)
+    wait_for(lambda: any(r["kind"] == "reply" and r["speaker"] == "a1"
+                         for r in timeline(client, gid)))
+    items = timeline(client, gid)
+    user_mid, reply_mid = items[0]["id"], items[1]["id"]
+    b2_sid = members["b2"]["session_id"]
+    wait_for(lambda: any(t["status"] == "running"
+                         for t in client.get(f"/api/sessions/{b2_sid}").json()["tasks"]))
+    b2_task = next(t["id"] for t in client.get(f"/api/sessions/{b2_sid}").json()["tasks"]
+                   if t["status"] == "running")
+
+    result = client.post(f"/api/sessions/{gid}/team-messages/{user_mid}/withdraw").json()
+    assert result["deleted_ids"] == [user_mid, reply_mid]
+    assert [r["id"] for r in timeline(client, gid)] == []
+    assert wait_task(client, b2_task, timeout=15)["status"] == "succeeded"
+    time.sleep(0.2)
+    assert timeline(client, gid) == []
+
+
+
+def test_withdraw_unsent_queued_message_removes_it_from_timeline(client, work):
+    """撤回还没发出的排队消息（成员在干活时排队的）：直接删掉时间线行，不留「已撤回」占位。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("不该出现")]
+    first = client.post(f"/api/sessions/{gid}/messages",
+                        json={"text": "@a1 慢慢做"}).json()["task_id"]
+    wait_for(lambda: (work / "started").exists())
+    second = client.post(f"/api/sessions/{gid}/messages",
+                         json={"text": "@a1 还没轮到你"}).json()["task_id"]
+    wait_for(lambda: len(timeline(client, gid)) == 2)
+    rows = timeline(client, gid)
+    first_mid, queued_mid = rows[0]["id"], rows[1]["id"]
+    assert client.get(f"/api/tasks/{second}").json()["status"] == "queued"
+
+    result = client.post(f"/api/sessions/{gid}/team-messages/{queued_mid}/withdraw").json()
+    assert result["ok"] and result["deleted"] is True and result["withdrawn"] == 1
+    assert [r["id"] for r in timeline(client, gid)] == [first_mid]
+    assert client.state.db.team_message(gid, queued_mid) is None
+    assert client.get(f"/api/tasks/{second}").status_code == 404
+    assert "还没轮到你" not in client.state.db.team_context(gid, 0)[0]
+    assert [r["id"] for r in queue_items(client, gid)] == [first_mid]
+    assert client.post(f"/api/sessions/{gid}/team-messages/{queued_mid}/withdraw").status_code == 404
+
+
+def test_team_stream_pushes_deleted_for_unsent_withdraw(team_server):
+    """没发出就撤回的排队消息：事件流推删除标记（不是 withdrawn 行），排队列表跟着消失。"""
+    api, state, gid, fake = team_server
+    fake.scripts["m"] = [sse(tool_calls=[SLOW_TOOL]), sse("不该出现")]
+    first = api.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 慢慢做"}).json()["task_id"]
+    for _ in range(200):
+        if api.get(f"/api/tasks/{first}").json()["status"] == "running":
+            break
+        time.sleep(0.05)
+    api.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 排着的一条"})
+    wait_for(lambda: len([r for r in api.get(f"/api/sessions/{gid}/team-messages").json()["items"]
+                          if r["kind"] == "user"]) == 2)
+    rows = api.get(f"/api/sessions/{gid}/team-messages").json()["items"]
+    first_mid = next(r["id"] for r in rows if r["kind"] == "user")
+    mid = [r["id"] for r in rows if r["kind"] == "user"][1]
+    with api.stream("GET", f"/api/sessions/{gid}/team-stream") as r:
+        live, after = [], False
+        for line in r.iter_lines():
+            if not line.startswith("data: "):
+                continue
+            ev = json.loads(line[6:])
+            if after:
+                live.append(ev)
+            if ev["type"] == "caught_up" and not after:
+                after = True
+                assert api.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()["deleted"] is True
+            if after and any(e["type"] == "team_message" and e["data"].get("deleted")
+                             and e["data"].get("id") == mid for e in live):
+                break
+        assert any(e["type"] == "team_message" and e["data"].get("id") == mid
+                   and e["data"].get("deleted") for e in live)
+        assert not any(e["type"] == "team_message" and e["data"].get("id") == mid
+                       and e["data"].get("withdrawn") for e in live)
+        deletes = [e for e in live if e["type"] == "team_message"
+                   and e["data"].get("id") == mid and e["data"].get("deleted")]
+        assert deletes and all(e.get("id") is None for e in deletes)
+        states = [e for e in live if e["type"] == "team_state"]
+        assert states and [x["id"] for x in states[-1]["data"]["queue"]] == [first_mid]
+    assert [r["id"] for r in api.get(f"/api/sessions/{gid}/team-messages").json()["items"]] == [first_mid]
 
 
 def test_interject_team_message_stops_the_head_and_starts_that_message(client, work):
@@ -982,6 +1166,55 @@ def test_migration_adds_withdrawn_to_an_old_team_timeline(tmp_path):
     assert "withdrawn" in cols
     assert db.one("SELECT withdrawn FROM team_messages") is None
     db.close()
+
+
+def test_migration_clears_withdrawn_rows_their_derived_rows_and_broadcasts(tmp_path):
+    """旧库里标了 withdrawn=1 的行及其派生 reply 行在启动时清掉，未撤回消息、
+    其它会话与广播里的其它段落保留；重复启动幂等（ADR 0129）。"""
+    from mrouteagent.db import Database
+
+    path = tmp_path / "old.db"
+    db = Database(path)
+    gid = "g_old"
+    member = "s_member"
+    db.insert_session(gid, str(tmp_path), "team", title="👥 agent团队")
+    db.insert_session(member, str(tmp_path), "chat")
+    db.update_session(member, team_id=gid)
+    keep_mid = db.add_team_message(gid, "user", "", "", "保留的一条")
+    drop_mid = db.add_team_message(gid, "user", "", "", "旧的已撤回")
+    draft_mid = db.add_team_message(gid, "user", "", "", "没派过轮的旧撤回")
+    db.insert_task("t_drop", "旧的已撤回", str(tmp_path), "panel", session_id=member,
+                   mode="chat", meta={"team_message_id": drop_mid})
+    db.insert_task("t_keep", "保留的一条", str(tmp_path), "panel", session_id=member,
+                   mode="chat", meta={"team_message_id": keep_mid})
+    drop_reply = db.add_team_message(gid, "reply", "a1", "t_drop", "旧的回复")
+    keep_reply = db.add_team_message(gid, "reply", "a1", "t_keep", "留着的回复")
+    # 模拟旧行为：先按当时未撤回写了广播，再撤回保留行并标 withdrawn=1
+    db.append_team_broadcast(member, db.team_broadcast(gid, 0))
+    db.execute("UPDATE team_messages SET withdrawn = 1 WHERE id IN (?, ?)", (drop_mid, draft_mid))
+    db.close()
+
+    db = Database(path)
+    try:
+        assert db.team_message(gid, drop_mid) is None
+        assert db.team_message(gid, draft_mid) is None
+        assert db.team_message(gid, drop_reply) is None
+        assert db.team_message(gid, keep_mid) is not None
+        assert db.team_message(gid, keep_reply) is not None
+        content = "".join(m["content"] for m in json.loads(db.get_session(member)["messages"])
+                          if m.get("_team_broadcast"))
+        assert "旧的已撤回" not in content and "旧的回复" not in content
+        assert "没派过轮的旧撤回" not in content
+        assert "保留的一条" in content and "留着的回复" in content
+    finally:
+        db.close()
+    # 重复启动幂等
+    db = Database(path)
+    try:
+        assert db.team_message(gid, keep_mid) is not None
+        assert db.team_message(gid, keep_reply) is not None
+    finally:
+        db.close()
 
 
 # -- 票 09：群聊摘要压缩 ----------------------------------------------------
@@ -1176,24 +1409,31 @@ def test_delegated_subtask_start_and_result_flow_back_to_the_group(client, work)
 
 
 def test_withdraw_removes_the_broadcast_from_member_histories(client, work):
-    """撤回群消息：成员历史里的对应广播整条删除，未撤回的段仍留着。"""
+    """撤回群消息：成员历史里对应的广播段落与被删派生行的段落一起移除，未撤回的段仍留着。"""
     gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("要被删的回复"), sse("留下的回复")]
     first = client.post(f"/api/sessions/{gid}/messages", json={"text": "会被撤回的一条"}).json()
     assert wait_task(client, first["task_id"])["status"] == "succeeded"
     second = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 留下的一条"}).json()
     assert wait_task(client, second["task_id"])["status"] == "succeeded"
     sid = members["a1"]["session_id"]
+    gen = members[""]["session_id"]
     before = [m for m in json.loads(client.state.db.get_session(sid)["messages"])
               if m.get("_team_broadcast")]
-    assert before and "会被撤回的一条" in before[0]["content"]
-    mid = timeline(client, gid)[0]["id"]
-    assert client.post(f"/api/sessions/{gid}/team-messages/{mid}/withdraw").json()["ok"]
+    assert before and any("会被撤回的一条" in m["content"] for m in before)
+    items = timeline(client, gid)
+    user_mid, reply_mid = items[0]["id"], items[1]["id"]
+    result = client.post(f"/api/sessions/{gid}/team-messages/{user_mid}/withdraw").json()
+    assert result["deleted_ids"] == [user_mid, reply_mid]
     after = [m for m in json.loads(client.state.db.get_session(sid)["messages"])
              if m.get("_team_broadcast")]
     assert not any("会被撤回的一条" in m["content"] for m in after)
+    assert not any("要被删的回复" in m["content"] for m in after)
     # 同一条广播里的其它行不跟着一起消失（ADR 0122：按行删段落）
-    assert any("hi there" in m["content"] for m in after)
-    assert "@a1 留下的一条" not in [m["content"] for m in after]  # 指令是本轮自己的 user 消息
+    gen_after = [m for m in json.loads(client.state.db.get_session(gen)["messages"])
+                 if m.get("_team_broadcast")]
+    assert any("留下的一条" in m["content"] for m in gen_after)
+    assert any("留下的回复" in m["content"] for m in gen_after)
 
 
 # -- ADR 0123：回数、成员详情返回与上下文、已取消标识 -------------------------

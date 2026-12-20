@@ -32,19 +32,38 @@ def test_the_default_table_is_well_formed():
 
 
 @pytest.mark.parametrize("model, expected", [
-    ("gpt-6.1-sol", (13.44, 67.2, 0.672)),
-    ("gpt-6.2-sol", (13.44, 67.2, 0.672)),
-    ("gpt-6-astra", (67.2, 336.0, 6.72)),
-    ("gpt-6.2-astra", (53.76, 268.8, 5.376)),
-    ("gpt-6-luna", (0.672, 3.36, 0.0672)),
-    ("gpt-5.6-luna", (1.344, 8.064, 0.1344)),
-    ("claude-haiku-5-5", (0.672, 3.36, 0.0672)),
+    ("gpt-6.1-sol", (13.4, 67.0, 0.67)),
+    ("gpt-6.2-sol", (13.4, 67.0, 0.67)),
+    ("gpt-6-astra", (67.0, 335.0, 6.7)),
+    ("gpt-6.2-astra", (53.6, 268.0, 2.68)),
+    ("gpt-6-luna", (0.67, 3.35, 0.067)),
+    ("gpt-5.6-luna", (1.34, 8.04, 0.134)),
+    ("claude-haiku-5-5", (0.67, 3.35, 0.067)),
     ("deepseek-v4.1-flash", (2, 8, 0.04)),
     ("qwen3.8-flash-next", (0.8, 2.7, 0.1)),
     ("z-ai/glm-5.3-flash", (0.8, 2.8, 0.23)),
     ("glm-5.3", (8, 28, 2)),
-    ("xiaomi/mimo-v2.6-flash", (0.9408, 1.8816, 0.0188)),
+    ("xiaomi/mimo-v2.6-flash", (0.938, 1.876, 0.01876)),
     ("doubao-seed-2-1-pro", (6, 30, None)),
+    # new since the 2026-12-02 check
+    ("gpt-6.3-astra", (53.6, 268.0, 2.68)),
+    ("claude-mythos-5-2", (53.6, 268.0, 1.34)),
+    ("gemini-4-carbon", (26.8, 134.0, 1.34)),
+    ("gemini-4-neon", (20.1, 100.5, 1.005)),
+    ("gemini-4-hydrogen", (10.05, 50.25, 0.5025)),
+    ("gemini-3.6-flash", (5.025, 25.125, 0.5025)),
+    ("grok-4.5", (13.4, 40.2, 2.01)),
+    ("MiniMax-M4-Highspeed", (10.72, 41.54, 0.67)),
+    ("MiniMax-M4", (5.36, 20.77, 0.335)),
+    ("qwen4-max", (10, 30, 0.5)),
+    ("qwen4-35b-a3b", (0.402, 2.412, 0.0201)),
+    ("glm-5.4", (8, 28, 2)),
+    ("amazon/ergo-1.0", (6.7, 20.1, 0.201)),
+    ("muse-ember-1.1", (0.469, 2.345, 0.0134)),
+    ("muse-wonder", (26.8, 134.0, 1.34)),
+    ("perplexity/hydra-1-flash", (1.005, 3.35, 0.201)),
+    ("mistral-5-flash", (1.407, 4.02, 0.1675)),
+    ("mistral-5-nano", (0.7035, 2.01, 0.08375)),
     # free and local models cost nothing
     ("Qwen3.8-27B-GGUF", (0, 0, 0)),
     ("beam-free", (0, 0, 0)),
@@ -217,7 +236,7 @@ def test_an_old_models_table_gets_the_price_columns(tmp_path):
     try:
         assert db.one("SELECT price_input FROM models")["price_input"] is None
         prices.fill_existing(db)
-        assert db.one("SELECT price_input FROM models")["price_input"] == pytest.approx(13.44)
+        assert db.one("SELECT price_input FROM models")["price_input"] == pytest.approx(13.4)
     finally:
         db.close()
 
@@ -239,7 +258,7 @@ def test_a_magpie_call_is_billed_at_magpies_cost_never_the_estimate(db):
     db.log_model_usage(noon("2026-11-10"), None, None, "Magpie/gpt-6.1-sol", 1000, 1000, response_id="chatcmpl-1")
     db.log_model_usage(noon("2026-11-10"), None, None, "Magpie/gpt-6.1-sol", 1000, 1000, response_id="chatcmpl-2")
     db.log_model_usage(noon("2026-11-11"), None, None, "Magpie/gpt-6.1-sol", 1000, 1000, response_id="chatcmpl-3")
-    assert {r["date"]: r["cost"] for r in db.stats(("date",))} == {"2026-11-10": pytest.approx(6.72), "2026-11-11": None}
+    assert {r["date"]: r["cost"] for r in db.stats(("date",))} == {"2026-11-10": pytest.approx(6.7), "2026-11-11": None}
 
 
 def magpie_db(tmp_path):
@@ -345,7 +364,7 @@ def test_amounts_follow_the_chosen_currency(client):
     # typed in dollars, stored in yuan
     mid = client.post("/api/models", json=model_body(client, price_input=2, price_output=10, price_cache=0.0028)).json()["id"]
     stored = client.state.db.one("SELECT price_input, price_output, price_cache FROM models WHERE id = ?", (mid,))
-    assert (stored["price_input"], stored["price_output"]) == (pytest.approx(13.44), pytest.approx(67.2))
+    assert (stored["price_input"], stored["price_output"]) == (pytest.approx(13.4), pytest.approx(67.0))
     shown = next(m for m in client.get("/api/models").json() if m["id"] == mid)
     assert (shown["price_input"], shown["price_output"], shown["price_cache"]) == (2, 10, 0.0028)
     # saved back as shown: the stored price is kept as it was, no new record
@@ -354,20 +373,20 @@ def test_amounts_follow_the_chosen_currency(client):
                                                      price_output=shown["price_output"], price_cache=shown["price_cache"]))
     assert price_rows(client) == before
     guess = client.get("/api/models/price-guess?model=deepseek-v4.1-flash").json()
-    assert guess["currency"] == "USD" and guess["input"] == pytest.approx(2 / 6.72, abs=1e-6)
-    client.state.db.execute("INSERT INTO model_prices(model, day, input, output, cache) VALUES('cpa/m', '2026-11-10', 6.72, 0, NULL)")
+    assert guess["currency"] == "USD" and guess["input"] == pytest.approx(2 / 6.7, abs=1e-6)
+    client.state.db.execute("INSERT INTO model_prices(model, day, input, output, cache) VALUES('cpa/m', '2026-11-10', 6.7, 0, NULL)")
     client.state.db.log_model_usage(noon("2026-11-10"), None, None, "cpa/m", 1_000_000, 0)
     stats = client.get("/api/stats?start=2026-11-10&end=2026-11-10").json()
     assert stats["currency"] == "USD" and stats["total"]["cost"] == pytest.approx(1.0)
     assert client.put("/api/settings", json={"currency": "CNY"}).status_code == 200
-    assert client.get("/api/stats?start=2026-11-10&end=2026-11-10").json()["total"]["cost"] == pytest.approx(6.72)
+    assert client.get("/api/stats?start=2026-11-10&end=2026-11-10").json()["total"]["cost"] == pytest.approx(6.7)
 
 
 # -- the dollar rate of each day (ADR 0105) -------------------------------------
 
 def test_the_tables_rate_is_written_the_day_it_changes(db, monkeypatch):
     assert prices.record_rate(db) is True
-    assert db.all("SELECT day, usd_cny FROM fx_rates") == [{"day": prices.today(), "usd_cny": 6.72}]
+    assert db.all("SELECT day, usd_cny FROM fx_rates") == [{"day": prices.today(), "usd_cny": 6.7}]
     assert prices.record_rate(db) is False  # unchanged: nothing new
     monkeypatch.setattr(prices, "usd_cny", lambda: 7.0)
     assert prices.record_rate(db) is True  # a release with a new rate: today's row says so

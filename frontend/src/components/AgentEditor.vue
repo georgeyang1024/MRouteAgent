@@ -69,6 +69,8 @@ async function loadForm() {
 }
 
 const rowOf = (key) => rows.value.find((r) => r.key === key)
+const iconRow = computed(() => rowOf('icon'))
+const nameRow = computed(() => rowOf('name'))
 const label = (key) => { const v = t('agentKeys.' + key); return v === 'agentKeys.' + key ? key : v }
 
 // 场景钳制（ADR 0116 第 2 节）：这个 key 在哪些场景不适用、为什么。
@@ -245,6 +247,28 @@ async function save() {
         <template v-for="group in EDIT_GROUPS" :key="group.title">
           <div class="edit-section">{{ t(group.title) }}</div>
           <div class="ovr-list">
+            <!-- 图标与显示名并成首行：图标占 1/3 宽，名字占 2/3 -->
+            <div v-if="group.title === 'agentSettings.group.head' && iconRow && nameRow" class="ovr-row id-row">
+              <div class="id-cell" :class="{ on: iconRow.defined }">
+                <label class="ovr-check">
+                  <input v-model="iconRow.defined" type="checkbox" /> {{ t('agentSettings.defined') }}
+                </label>
+                <span class="ovr-label">{{ label('icon') }} <span class="mono muted small">icon</span></span>
+                <div class="ovr-control">
+                  <input v-model="iconRow.value" :disabled="!iconRow.defined" placeholder="🤖" class="mono" />
+                </div>
+              </div>
+              <div class="id-cell" :class="{ on: nameRow.defined }">
+                <label class="ovr-check">
+                  <input v-model="nameRow.defined" type="checkbox" /> {{ t('agentSettings.defined') }}
+                </label>
+                <span class="ovr-label">{{ label('name') }} <span class="mono muted small">name</span></span>
+                <div class="ovr-control">
+                  <input v-model="nameRow.value" :disabled="!nameRow.defined"
+                         :placeholder="name" :title="t('agentSettings.nameHint', { name })" />
+                </div>
+              </div>
+            </div>
             <div v-for="row in rows.filter((r) => group.keys.includes(r.key))" :key="row.key"
                  class="ovr-row" :class="{ on: row.defined, wide: row.key === 'prompt' }">
               <label class="ovr-check">

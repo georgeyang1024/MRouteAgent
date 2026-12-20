@@ -25,13 +25,14 @@ import UiSelect from '../components/UiSelect.vue'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
 import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
-import { MAIN_AGENT_NAME, agentQuery, agentModelText, applyAgent as applyAgentMention, applyMention, chipName, chipText,
-  chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
+import { MAIN_AGENT_NAME, agentQuery, agentModelText, agentSwitchNeedsConfirm, applyAgent as applyAgentMention, applyMention,
+  chipName, chipText, chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mergeSessions, mergeTeamMessages,
   teamCreateBody, teamMemberEntries, teamOptions, teamQueueView, teamRows, teamRunByMessage, teamRunningMembers,
-  teamStreamApply, teamSummaryView, teamTracePaths, teamTraceView, TEAM_VALUE } from '../team'
+  teamRunTailText, teamRunThinkingText, teamStreamApply, teamSummaryView, teamTracePaths, teamTraceView,
+  TEAM_VALUE } from '../team'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -515,10 +516,14 @@ function onTeamEvent(ev) {
     const sid = ev.session_id || ''
     if (!sid) return
     const data = ev.data || {}
-    const add = pendingTeamLive.get(sid) || { content: '', reasoning: '', reset: false }
-    if (data.kind === 'reset') add.reset = true
-    else if (data.kind === 'content' || data.kind === 'reasoning') add[data.kind] += data.text || ''
-    else if (typeof data.content === 'string') add.content += data.content
+    // reset 丢掉此前未刷出的尾巴：重连后服务端补发的是完整快照，不叠加两份。
+    let add = pendingTeamLive.get(sid)
+    if (data.kind === 'reset') add = { content: '', reasoning: '', reset: true }
+    else {
+      add ||= { content: '', reasoning: '', reset: false }
+      if (data.kind === 'content' || data.kind === 'reasoning') add[data.kind] += data.text || ''
+      else if (typeof data.content === 'string') add.content += data.content
+    }
     pendingTeamLive.set(sid, add)
     teamLiveTimer ||= setTimeout(flushTeamLive, LIVE_FLUSH_MS)
     return
@@ -580,7 +585,11 @@ function startMemberContext(teamId) {
     onEvent: (ev) => {
       if (session.value?.team?.id !== teamId) return
       if (ev.type === 'team_message' && ev.data?.id != null) {
-        memberCtxRows.value = mergeTeamMessages(memberCtxRows.value, [ev.data])
+        const data = ev.data
+        // 撤回删除标记按 id 移除上下文行；其余行按 id 合并（ADR 0129）
+        memberCtxRows.value = data.deleted || data.withdrawn
+          ? memberCtxRows.value.filter((x) => x && x.id !== data.id)
+          : mergeTeamMessages(memberCtxRows.value, [data])
       }
     },
     onCaughtUp: ({ initial }) => {
@@ -610,13 +619,11 @@ const teamMemberPills = computed(() => {
   })
 })
 
-// 处理中的尾巴（票 05 改版）：有字显示最后约 400 字（半截流式文本不追全文），
-// 没字退回「思考中」打字机；找不到 runner 时两样都不画，只留动画。
-function teamRunTail(runner) {
-  const c = String(runner?.tail?.content || '').trim()
-  if (!c) return ''
-  return c.length > 400 ? '…' + c.slice(-400) : c
-}
+// 处理中的尾巴（票 05 改版）：有字显示最后约 400 字（半截流式文本不追全文）；
+// 还没回复文字时显示最后一行思考文字（与单聊 LiveTail 同口径，2026-12-19），
+// 两样都没有才退回「思考中」打字机；找不到 runner 时只留动画。
+function teamRunTail(runner) { return teamRunTailText(runner?.tail) }
+function teamRunThinking(runner) { return teamRunThinkingText(runner?.tail) }
 
 // 处理过程弹窗（票 07）：群本身没有轮次，按气泡的 task_id 走单聊看轮次的取数路径
 // （GET /tasks/{id} + /tasks/{id}/events，同 turnBriefs.js），再交给 ChatTurn 画。
@@ -896,17 +903,37 @@ watch(agentActive, () => nextTick(() => {
   agentMenuEl.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
 }))
 
-// Switching the conversation's agent: the person's "next turn on" choice. The
-// service also applies the agent's model silently and refuses session switches
-// while an agent is selected, so the panel re-reads the session afterwards.
+// Switching the conversation's agent: the person's "next turn on" choice.
+// A real switch replaces the system prompt and tools, so it first goes through
+// the shared confirmation dialog (ADR 0116); saying no leaves everything alone.
+// The service also applies the agent's model silently and refuses session
+// switches while an agent is selected, so the panel re-reads the session after.
+// Returns whether the switch actually happened, so callers can undo their UI.
+function agentLabelOf(name) {
+  return name === MAIN_AGENT_NAME ? t('chat.agentMain')
+    : (agentOptions.value.find((a) => a.name === name)?.label || name)
+}
 async function switchAgent(name) {
+  const current = session.value?.agent || MAIN_AGENT_NAME
+  if (agentSwitchNeedsConfirm(current, name) && !(await askConfirm({
+    tone: 'warn', title: t('chat.agentSwitchWarnTitle'),
+    message: t('chat.agentSwitchWarnText', { from: agentLabelOf(current), to: agentLabelOf(name) }),
+    confirmText: t('chat.agentSwitchWarnConfirm'),
+  }))) return false
   try {
     await api.put('/sessions/' + props.id, { agent: name === MAIN_AGENT_NAME ? '' : name })
     await loadSession()
     await loadList()
+    if (!sessionIsAgent.value) {
+      resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null,
+        session.value?.options?.timeout_s ?? null)
+      loadDraft()
+    }
     error.value = ''
+    return true
   } catch (e) {
     error.value = e.message
+    return false
   }
 }
 // One pick from either list: through "@" the typed mention goes (the rest of
@@ -928,6 +955,8 @@ async function pickAgent(name, mention) {
     return
   }
   if (typing) {
+    // 取消切换时保留刚输入的 @…；确认后才删掉它。
+    if (!(await switchAgent(name))) return
     const { text, caret } = applyAgentMention(draft.value)
     agentDismissed.value = null
     draft.value = text
@@ -935,6 +964,7 @@ async function pickAgent(name, mention) {
       editor.value?.focus()
       editor.value?.setSelectionRange(caret, caret)
     })
+    return
   }
   await switchAgent(name)
 }
@@ -1064,17 +1094,11 @@ function openSubDialog(which) {
   else if (which === 'sysmcp') loadSystemMcp() // fresh state every time
   else loadSkills() // fresh list every time the pane opens
 }
-// The settings dialog's agent dropdown: picking a name switches the
-// conversation to it at once, the same "next turn on" choice the composer's
-// chip makes; the card below follows the reloaded session. Back on the main
-// agent the dialog's own form returns, re-read from the reloaded session.
+// The settings dialog's agent dropdown: the same "next turn on" choice the
+// composer's chip makes, with the same warning. Cancelling (or a failed PUT)
+// puts the select back to the agent the conversation actually still uses.
 async function tuneAgent(e) {
-  await switchAgent(e.target.value)
-  if (!sessionIsAgent.value) {
-    resetLimits(tuneLimits, session.value?.options?.max_steps ?? null, session.value?.options?.compaction_threshold ?? null,
-      session.value?.options?.timeout_s ?? null)
-    loadDraft()
-  }
+  if (!(await switchAgent(e.target.value))) e.target.value = session.value?.agent || MAIN_AGENT_NAME
 }
 
 // A new scheduled task for this session: the "+" menu only creates one. The
@@ -2657,7 +2681,15 @@ async function stop() {
 // ADR 0036 停当前成员轮并把这条消息挪到队首（压缩中服务端会拒绝）。
 async function withdrawTeam(item) {
   try {
-    await api.post(`/sessions/${props.id}/team-messages/${item.id}/withdraw`)
+    const res = await api.post(`/sessions/${props.id}/team-messages/${item.id}/withdraw`)
+    // 不等 SSE：按响应的被删行 id 立即从时间线与排队列表移除（ADR 0129）
+    const gone = Array.isArray(res?.deleted_ids) && res.deleted_ids.length
+      ? res.deleted_ids : [item.id]
+    let next = teamLive.value
+    for (const id of gone) {
+      next = teamStreamApply(next, { type: 'team_message', data: { id, deleted: true } })
+    }
+    teamLive.value = next
     error.value = ''
   } catch (e) {
     error.value = e.message
@@ -3049,7 +3081,6 @@ async function confirmPurge() {
             </div>
           </div>
           <a class="activity-link" :class="{ idle: !activityCount }" href="#" role="button" :title="t('chat.activityHint')" @click.prevent="openActivity">{{ t('chat.activity') }}<span v-if="activityCount" class="activity-count">{{ activityCount }}</span></a>
-          <button v-if="isTeam && teamBusy" type="button" class="danger" :title="t('chat.teamStopHint')" @click="stop">{{ t('chat.stop') }}</button>
           <button class="ghost" @click="openTuning">{{ t('chat.tuning') }}</button>
           <button class="ghost" @click="showInfo">{{ t('chat.info') }}</button>
           <!-- 删除入口只在会话列表右键菜单（软删进回收站）：顶部按钮收起抽屉后容易误点，2026-12-09 移除 -->
@@ -3091,8 +3122,7 @@ async function confirmPurge() {
               <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
               <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="['team-' + row.kind, { 'team-cancelled': row.cancelled }]">
                 <template v-if="row.kind === 'user'">
-                  <div v-if="row.withdrawn" class="bubble user team-withdrawn"><span class="muted">{{ t('chat.teamWithdrawn') }}</span></div>
-                  <div v-else class="bubble user"><MarkdownView :text="row.text" /></div>
+                  <div class="bubble user"><MarkdownView :text="row.text" /></div>
                 </template>
                 <!-- 成员回复与成员位置的错误气泡都署名；发言人也可直接进该成员的会话（票 07） -->
                 <template v-else>
@@ -3113,7 +3143,7 @@ async function confirmPurge() {
                       <span v-if="row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ row.meta.model }}</span></span>
                       <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: row.meta.tools }) }}</span>
                     </template>
-                    <span class="spacer"></span>
+                    <span v-if="row.task_id" class="stat mono">#{{ row.task_id }}</span>
                   </div>
                 </template>
               </div>
@@ -3127,6 +3157,12 @@ async function confirmPurge() {
                 </div>
                 <div class="bubble assistant">
                   <div v-if="run.runner && teamRunTail(run.runner)" class="team-run-tail">{{ teamRunTail(run.runner) }}<span class="cursor">▍</span></div>
+                  <!-- 还没回复文字时显示它最后一次思考的文字（同单聊 LiveTail），完整文本在悬停提示里 -->
+                  <div v-else-if="run.runner && teamRunThinking(run.runner)" class="thinking team-run-thinking"
+                       :title="run.runner.tail?.reasoning || ''">
+                    <span class="thinking-tag"><UiIcon name="brain" :size="13" /> {{ t('detail.thinkingNow') }}</span>
+                    <span class="thinking-line">{{ teamRunThinking(run.runner) }}<span class="cursor">▍</span></span>
+                  </div>
                   <div v-else class="team-run-tail muted">{{ t('detail.thinkingNow') }}<span class="cursor">▍</span></div>
                 </div>
               </div>
@@ -3141,8 +3177,7 @@ async function confirmPurge() {
                 <ChatTurn v-if="item.kind === 'turn'" :turn="item.turn" :live="live" @diff="openDiff" />
                 <div v-else class="team-row" :class="['team-' + item.row.kind, { 'team-cancelled': item.row.cancelled }]">
                   <template v-if="item.row.kind === 'user'">
-                    <div v-if="item.row.withdrawn" class="bubble user team-withdrawn"><span class="muted">{{ t('chat.teamWithdrawn') }}</span></div>
-                    <div v-else class="bubble user"><MarkdownView :text="item.row.text" /></div>
+                    <div class="bubble user"><MarkdownView :text="item.row.text" /></div>
                   </template>
                   <template v-else>
                     <div class="team-speaker">
@@ -3161,7 +3196,7 @@ async function confirmPurge() {
                         <span v-if="item.row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ item.row.meta.model }}</span></span>
                         <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: item.row.meta.tools }) }}</span>
                       </template>
-                      <span class="spacer"></span>
+                      <span v-if="item.row.task_id" class="stat mono">#{{ item.row.task_id }}</span>
                     </div>
                   </template>
                 </div>
@@ -3389,7 +3424,9 @@ async function confirmPurge() {
             </span>
             <!-- 不放 spacer：它会和模型选框平分剩余空间，命中率后面永远悬一块空白，
                  选框也到不了 550px；删掉后剩余空间全归选框，按钮紧跟命中率（2026-12-12） -->
-            <button v-if="busy" type="button" class="danger" @click="stop">{{ t('chat.stop') }}</button>
+            <!-- 停止按钮和普通对话一样放在输入框下方这一行（群聊停掉全群在跑/排队的成员轮） -->
+            <button v-if="busy || (isTeam && teamBusy)" type="button" class="danger"
+                    :title="isTeam ? t('chat.teamStopHint') : ''" @click="stop">{{ t('chat.stop') }}</button>
             <button type="submit" :disabled="!draft.trim() && !attached.length">{{ busy ? t('chat.queueSend') : t('chat.send') }}</button>
           </div>
         </form>

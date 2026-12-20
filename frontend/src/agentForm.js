@@ -9,9 +9,10 @@ export const AGENT_KEYS = [
   'compaction_threshold', 'max_steps', 'timeout_s',
 ]
 
-// 编辑表单的分区：每组一段，标题走 i18n。
+// 编辑表单的分区：每组一段，标题走 i18n。name 与 icon 在编辑弹窗里并成首行
+// 两个格子（图标占 1/3），不在这里单列。
 export const EDIT_GROUPS = [
-  { title: 'agentSettings.group.head', keys: ['name', 'description', 'icon', 'prompt', 'model'] },
+  { title: 'agentSettings.group.head', keys: ['description', 'prompt', 'model'] },
   { title: 'agentSettings.group.tools', keys: ['modify_exec', 'bash_bg', 'schedules', 'subagents', 'vision', 'image_gen', 'video_gen', 'tools_allow', 'tools_deny'] },
   { title: 'agentSettings.group.skills', keys: ['skills', 'mcp'] },
   { title: 'agentSettings.group.instructions', keys: ['project_instructions', 'system_instructions', 'memory'] },

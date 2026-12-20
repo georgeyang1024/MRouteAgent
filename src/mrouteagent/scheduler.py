@@ -244,9 +244,14 @@ class Scheduler:
         available = self.available()
         return self.rng.choice(available) if available else None
 
-    def pick_free(self, order: str | None = None, vision: bool = False) -> dict | None:
-        """The best-tier model that has a free concurrency slot, or None."""
-        return self._pick_from(self._free(self.available(vision)), order)
+    def pick_free(self, order: str | None = None, vision: bool = False,
+                  exclude_ids: set[int] | None = None, context_needed: int = 0) -> dict | None:
+        """The best-tier model that has a free concurrency slot, or None.
+
+        `exclude_ids` and `context_needed` narrow the candidates the same way
+        as in `available` (ADR 0128: the team model fallback uses them).
+        """
+        return self._pick_from(self._free(self.available(vision, context_needed, exclude_ids)), order)
 
     def pick_larger(self, context_window: int, order: str | None = None, vision: bool = False) -> dict | None:
         """A model with a larger context window than the current one (escalation)."""

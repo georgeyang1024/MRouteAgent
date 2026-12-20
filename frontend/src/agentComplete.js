@@ -13,6 +13,13 @@
 // reaches the service: the API takes '' for the main agent.
 export const MAIN_AGENT_NAME = 'main'
 
+// Switching a conversation's agent replaces its system prompt and tools from
+// the next turn, so the upstream prompt cache is reset (ADR 0116). Picking the
+// agent it already runs under changes nothing and needs no warning.
+export function agentSwitchNeedsConfirm(current, next) {
+  return (current || MAIN_AGENT_NAME) !== (next || MAIN_AGENT_NAME)
+}
+
 // The name field being typed after "@", or null when no mention is open. A
 // mention counts at the start of the message or after whitespace, and ends at
 // the next whitespace — a bare "@" or "@ " is plain text, as the spec says.

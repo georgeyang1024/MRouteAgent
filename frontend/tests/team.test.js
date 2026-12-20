@@ -5,8 +5,8 @@ import assert from 'node:assert/strict'
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
 import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
   teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunByMessage,
-  teamRunningMembers, teamStreamApply, teamSummaryView, teamTaskMessageId, teamTracePaths, teamTraceResult,
-  teamTraceView, TEAM_VALUE } from '../src/team.js'
+  teamRunTailText, teamRunThinkingText, teamRunningMembers, teamStreamApply, teamSummaryView, teamTaskMessageId,
+  teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
 
 const agents = [
   { name: MAIN_AGENT_NAME, label: 'General agent', icon: '🤖' },
@@ -335,21 +335,50 @@ test('teamQueueView names @ mentions and keeps the pending message ids for withd
   assert.deepEqual(teamQueueView(null), [])
 })
 
-test('a withdrawn row clears its queue entry and renders as a kept placeholder', () => {
+test('a withdrawn row disappears from the timeline and the queue (no placeholder)', () => {
   const s0 = teamStreamApply(emptyTeamStreamState(), { type: 'team_state', data: {
     members: [], queue: [{ id: 4, text: '撤回我', mentions: [], status: 'queued' }, { id: 5, text: '留着' }],
   } })
   assert.deepEqual(s0.queue.map((x) => x.id), [4, 5])
   assert.deepEqual(emptyTeamStreamState().queue, [])
-  const s1 = teamStreamApply(s0, { id: 4, type: 'team_message',
-    data: { id: 4, kind: 'user', text: '撤回我', withdrawn: 1 } })
+  const s1 = teamStreamApply({ ...s0, rows: [{ id: 4, kind: 'user', text: '撤回我' }] },
+    { id: 4, type: 'team_message', data: { id: 4, kind: 'user', text: '撤回我', withdrawn: 1 } })
   assert.deepEqual(s1.queue.map((x) => x.id), [5])
   assert.deepEqual(teamQueueView(s1).map((x) => x.id), [5])
-  const rows = teamRows(s1.rows, [], {})
-  assert.equal(rows[0].withdrawn, true)
-  assert.equal(rows[0].text, '') // 时间线行保留，原文不再显示
-  assert.equal(rows[0].id, 4)
-  assert.equal(teamRows([{ id: 6, kind: 'user', text: '活着' }], [], {})[0].withdrawn, false)
+  assert.deepEqual(s1.rows.map((x) => x.id), [])
+  // 旧快照残留的 withdrawn 行在 teamRows 里也被防御过滤掉
+  const rows = teamRows([{ id: 4, kind: 'user', text: '撤回我', withdrawn: 1 },
+    { id: 6, kind: 'user', text: '活着' }], [], {})
+  assert.deepEqual(rows.map((x) => x.id), [6])
+  assert.equal(rows[0].text, '活着')
+  assert.equal('withdrawn' in rows[0], false)
+  // 删除标记行同样不渲染
+  assert.deepEqual(teamRows([{ id: 4, deleted: true }, { id: 6, kind: 'user', text: '活着' }], [], {})
+    .map((x) => x.id), [6])
+})
+
+test('a deleted (never started) row disappears from the timeline and the queue', () => {
+  const s0 = teamStreamApply(emptyTeamStreamState(), { type: 'team_state', data: {
+    members: [], queue: [{ id: 4, text: '撤回我', mentions: [], status: 'queued' }, { id: 5, text: '留着' }],
+  } })
+  const withRows = { ...s0, rows: [{ id: 4, kind: 'user', text: '撤回我' }, { id: 5, kind: 'user', text: '留着' }] }
+  const s1 = teamStreamApply(withRows, { id: 4, type: 'team_message', data: { id: 4, deleted: true } })
+  assert.deepEqual(s1.rows.map((x) => x.id), [5])
+  assert.deepEqual(s1.queue.map((x) => x.id), [5])
+  assert.equal(s1.rows[0].text, '留着')
+})
+
+test('teamRunThinkingText keeps the last non-empty thinking line, tail-capped like LiveTail', () => {
+  assert.equal(teamRunThinkingText({ content: '', reasoning: '第一行\n  第二行  \n\n' }), '第二行')
+  const long = 'x'.repeat(200)
+  assert.equal(teamRunThinkingText({ reasoning: long }), '…' + long.slice(-160))
+  assert.equal(teamRunThinkingText({ reasoning: ' \n ' }), '')
+  assert.equal(teamRunThinkingText(null), '')
+  assert.equal(teamRunTailText({ content: ' 写好的回复 ' }), '写好的回复')
+  const big = 'a'.repeat(500)
+  assert.equal(teamRunTailText({ content: big }), '…' + big.slice(-400))
+  // 只有思考、还没有回复文字时 tail 为空，由界面退回思考行（不是回复尾巴）
+  assert.equal(teamRunTailText({ content: '   ', reasoning: '思考' }), '')
 })
 
 test('teamRows gives delegated task results their own icon and keeps their speaker', () => {

@@ -2,8 +2,8 @@
   "_doc": "模型默认价格表（ADR 0105）：按顺序用正则搜索模型 ID（不区分大小写，不含供应商名），第一条命中的生效。价格单位为人民币元 / 百万 token：input 是未命中缓存的输入，cache 是缓存命中的输入（null 表示按 input 算），output 是输出。美元价按 usd_cny 折算；分峰谷计价的取高峰价。只在仓库里维护，改完随版本发布。",
   "currency": "CNY",
   "unit": "per 1M tokens",
-  "usd_cny": 6.72,
-  "checked": "2026-12-02",
+  "usd_cny": 6.7,
+  "checked": "2026-12-20",
   "rules": [
     {
       "pattern": ":free$|(^|[-_\\s/])free($|[-_\\s])",
@@ -21,128 +21,170 @@
     },
     {
       "pattern": "gpt-6\\.2-astra",
-      "input": 53.76,
-      "cache": 5.376,
-      "output": 268.8,
-      "source": "OpenAI GPT-6.2 Astra，$8 / $40，缓存按一折估；单一来源，2026-11 第三方汇总"
+      "input": 53.6,
+      "cache": 2.68,
+      "output": 268.0,
+      "source": "OpenAI GPT-6.2 Astra，$8 / 缓存 $0.40 / $40，2026-12 多家汇总一致（原缓存按一折估，现改用官方缓存价）"
+    },
+    {
+      "pattern": "gpt-6\\.3-astra",
+      "input": 53.6,
+      "cache": 2.68,
+      "output": 268.0,
+      "source": "OpenAI GPT-6.3 Astra，$8 / 缓存 $0.40 / $40，2026-12-11 发布，与 6.2 同价"
     },
     {
       "pattern": "gpt-6(\\.\\d+)?-astra",
-      "input": 67.2,
-      "cache": 6.72,
-      "output": 336.0,
+      "input": 67.0,
+      "cache": 6.7,
+      "output": 335.0,
       "source": "OpenAI GPT-6 Astra，$10 / 缓存 $1 / $50，2026-11 多家汇总一致"
     },
     {
       "pattern": "gpt-6(\\.\\d+)?-sol",
-      "input": 13.44,
-      "cache": 0.672,
-      "output": 67.2,
+      "input": 13.4,
+      "cache": 0.67,
+      "output": 67.0,
       "source": "OpenAI GPT-6.x Sol（6.1、6.2 同价），$2 / 缓存 $0.10 / $10，2026-11"
     },
     {
       "pattern": "gpt-6(\\.\\d+)?-terra",
-      "input": 6.72,
-      "cache": 0.336,
-      "output": 33.6,
+      "input": 6.7,
+      "cache": 0.335,
+      "output": 33.5,
       "source": "OpenAI GPT-6.1 Terra，$1 / 缓存 $0.05 / $5，2026-11"
     },
     {
       "pattern": "gpt-6(\\.\\d+)?-luna",
-      "input": 0.672,
-      "cache": 0.0672,
-      "output": 3.36,
+      "input": 0.67,
+      "cache": 0.067,
+      "output": 3.35,
       "source": "OpenAI GPT-6 Luna，$0.10 / 缓存 $0.01 / $0.50，2026-11"
     },
     {
       "pattern": "gpt-5\\.6-sol",
-      "input": 33.6,
-      "cache": 3.36,
-      "output": 201.6,
+      "input": 33.5,
+      "cache": 3.35,
+      "output": 201.0,
       "source": "OpenAI GPT-5.6 Sol 官方发布价 $5 / 缓存 $0.50 / $30（促销价 $4 / $20 已于 2026-11-21 结束）"
     },
     {
       "pattern": "gpt-5\\.6-terra",
-      "input": 13.44,
-      "cache": 1.344,
-      "output": 80.64,
+      "input": 13.4,
+      "cache": 1.34,
+      "output": 80.4,
       "source": "OpenAI GPT-5.6 Terra，2026-07-30 降价后 $2 / 缓存 $0.20 / $12"
     },
     {
       "pattern": "gpt-5\\.6-luna",
-      "input": 1.344,
-      "cache": 0.1344,
-      "output": 8.064,
+      "input": 1.34,
+      "cache": 0.134,
+      "output": 8.04,
       "source": "OpenAI GPT-5.6 Luna，2026-07-30 降价后 $0.20 / 缓存 $0.02 / $1.20"
     },
     {
       "pattern": "claude-fable-5|(^|/)fable-5",
-      "input": 53.76,
-      "cache": 1.344,
-      "output": 268.8,
+      "input": 53.6,
+      "cache": 1.34,
+      "output": 268.0,
       "source": "Anthropic Claude Fable 5.x，$8 / 缓存读 $0.20 / $40，2026-11"
     },
     {
+      "pattern": "claude-mythos-5[-.]2",
+      "input": 53.6,
+      "cache": 1.34,
+      "output": 268.0,
+      "source": "Anthropic Claude Mythos 5.2，$8 / 缓存读 $0.20 / $40，2026-12 官方价目表"
+    },
+    {
       "pattern": "claude-opus-5[-.]5",
-      "input": 26.88,
-      "cache": 1.344,
-      "output": 134.4,
+      "input": 26.8,
+      "cache": 1.34,
+      "output": 134.0,
       "source": "Anthropic Claude Opus 5.5，$4 / 缓存读 $0.20 / $20，2026-11"
     },
     {
       "pattern": "claude-sonnet-5[-.]5",
-      "input": 13.44,
-      "cache": 0.672,
-      "output": 67.2,
+      "input": 13.4,
+      "cache": 0.67,
+      "output": 67.0,
       "source": "Anthropic Claude Sonnet 5.5，$2 / 缓存读 $0.10（2026-10-07 下调）/ $10"
     },
     {
       "pattern": "claude-haiku-5[-.]5",
-      "input": 0.672,
-      "cache": 0.0672,
-      "output": 3.36,
+      "input": 0.67,
+      "cache": 0.067,
+      "output": 3.35,
       "source": "Anthropic Claude Haiku 5.5（10 万 token 以内），$0.10 / 缓存读 $0.01 / $0.50"
     },
     {
+      "pattern": "gemini-4-(carbon|argon)",
+      "input": 26.8,
+      "cache": 1.34,
+      "output": 134.0,
+      "source": "Google Gemini 4 Carbon / Argon，12-01 起 $4 / 缓存 $0.20 / $20；Argon 12-15 起路由到 Carbon"
+    },
+    {
+      "pattern": "gemini-4-neon",
+      "input": 20.1,
+      "cache": 1.005,
+      "output": 100.5,
+      "source": "Google Gemini 4 Neon，$3 / 缓存 $0.15 / $15，2026-12 官方价目表"
+    },
+    {
+      "pattern": "gemini-4-hydrogen",
+      "input": 10.05,
+      "cache": 0.5025,
+      "output": 50.25,
+      "source": "Google Gemini 4 Hydrogen，$1.50 / 缓存 $0.075 / $7.50，2026-12 官方价目表"
+    },
+    {
+      "pattern": "gemini-3\\.6-flash(?!-lite)",
+      "input": 5.025,
+      "cache": 0.5025,
+      "output": 25.125,
+      "source": "Google Gemini 3.6 Flash 优惠价 $0.75 / 缓存 $0.075 / $3.75（至 2026-12-31，之后翻倍）"
+    },
+    {
       "pattern": "gemini-3\\.1-flash-lite",
-      "input": 1.68,
-      "cache": 0.168,
-      "output": 10.08,
+      "input": 1.675,
+      "cache": 0.1675,
+      "output": 10.05,
       "source": "Google Gemini 3.1 Flash-Lite，$0.25 / 缓存 $0.025 / $1.50"
     },
     {
       "pattern": "gemini-3\\.5-flash-lite",
-      "input": 2.016,
-      "cache": 0.2016,
-      "output": 16.8,
+      "input": 2.01,
+      "cache": 0.201,
+      "output": 16.75,
       "source": "Google Gemini 3.5 Flash-Lite，$0.30 / 缓存 $0.03 / $2.50"
     },
     {
       "pattern": "gemini-3\\.8-flash",
-      "input": 5.04,
-      "cache": 0.504,
-      "output": 25.2,
+      "input": 5.025,
+      "cache": 0.5025,
+      "output": 25.125,
       "source": "Google Gemini 3.8 Flash 优惠价 $0.75 / 缓存 $0.075 / $3.75（至 2026-12-31，之后 $1.50 / $7.50）"
     },
     {
       "pattern": "gemini-3\\.1-pro",
-      "input": 13.44,
-      "cache": 1.344,
-      "output": 80.64,
+      "input": 13.4,
+      "cache": 1.34,
+      "output": 80.4,
       "source": "Google Gemini 3.1 Pro（20 万 token 以内），$2 / 缓存 $0.20 / $12"
     },
     {
       "pattern": "gemini-2\\.5-pro",
-      "input": 8.4,
-      "cache": 0.84,
-      "output": 67.2,
+      "input": 8.375,
+      "cache": 0.8375,
+      "output": 67.0,
       "source": "Google Gemini 2.5 Pro（20 万 token 以内），$1.25 / 缓存 $0.125 / $10"
     },
     {
       "pattern": "gemini-2\\.5-flash(?!-lite)",
-      "input": 2.016,
-      "cache": 0.2016,
-      "output": 16.8,
+      "input": 2.01,
+      "cache": 0.201,
+      "output": 16.75,
       "source": "Google Gemini 2.5 Flash，$0.30 / 缓存 $0.03 / $2.50"
     },
     {
@@ -160,6 +202,20 @@
       "source": "DeepSeek V4 Pro 高峰价 ¥9 / 缓存命中 ¥0.30 / ¥27（闲时半价），2026-08-17 起"
     },
     {
+      "pattern": "qwen4-max",
+      "input": 10,
+      "cache": 0.5,
+      "output": 30,
+      "source": "阿里云百炼 qwen4-max，¥10 / 缓存命中 ¥0.5 / ¥30，2026-11-16 上线，1M 全段单一价"
+    },
+    {
+      "pattern": "qwen4-35b-a3b",
+      "input": 0.402,
+      "cache": 0.0201,
+      "output": 2.412,
+      "source": "阿里云 Qwen4-35B-A3B，国际站 $0.06 / 缓存 $0.003 / $0.36，2026-12-03 开源"
+    },
+    {
       "pattern": "qwen3\\.8-max",
       "input": 12,
       "cache": 1.5,
@@ -172,6 +228,13 @@
       "cache": 0.1,
       "output": 2.7,
       "source": "阿里云百炼 qwen3.8-flash，¥0.8 / 缓存命中 ¥0.1 / ¥2.7（2026-08-27 下调）"
+    },
+    {
+      "pattern": "glm-5\\.4(?!-flash)",
+      "input": 8,
+      "cache": 2,
+      "output": 28,
+      "source": "智谱 GLM-5.4，¥8 / 缓存命中 ¥2 / ¥28，2026-12-02 API 上线，与上代同价"
     },
     {
       "pattern": "glm-5\\.3-flash(?!x)",
@@ -189,16 +252,16 @@
     },
     {
       "pattern": "kimi-k3\\.1",
-      "input": 13.44,
-      "cache": 1.344,
-      "output": 67.2,
+      "input": 13.4,
+      "cache": 1.34,
+      "output": 67.0,
       "source": "Moonshot Kimi K3.1 Pro，$2 / 缓存命中 $0.20 / $10，2026-10-23 起"
     },
     {
       "pattern": "kimi-k3(?![.\\d])",
-      "input": 20.16,
-      "cache": 2.016,
-      "output": 100.8,
+      "input": 20.1,
+      "cache": 2.01,
+      "output": 100.5,
       "source": "Moonshot Kimi K3，$3 / 缓存命中 $0.30 / $15"
     },
     {
@@ -209,25 +272,81 @@
       "source": "Moonshot Kimi K2.6 官方人民币价 ¥6.5 / 缓存命中 ¥1.1 / ¥27"
     },
     {
+      "pattern": "minimax-m4-highspeed",
+      "input": 10.72,
+      "cache": 0.67,
+      "output": 41.54,
+      "source": "MiniMax M4 Highspeed，$1.60 / 缓存 $0.10 / $6.20，2026-12-14 发布"
+    },
+    {
+      "pattern": "minimax-m4(?![.\\d])",
+      "input": 5.36,
+      "cache": 0.335,
+      "output": 20.77,
+      "source": "MiniMax M4，$0.80 / 缓存 $0.05 / $3.10，2026-12-03 发布"
+    },
+    {
       "pattern": "minimax-m3\\.1-flash",
-      "input": 1.008,
-      "cache": 0.1008,
-      "output": 4.032,
+      "input": 1.005,
+      "cache": 0.1005,
+      "output": 4.02,
       "source": "MiniMax M3.1 Flash，$0.15 / 缓存 $0.015 / $0.60"
     },
     {
       "pattern": "minimax-m3(?![.\\d])",
-      "input": 2.016,
-      "cache": 0.4032,
-      "output": 8.064,
+      "input": 2.01,
+      "cache": 0.402,
+      "output": 8.04,
       "source": "MiniMax M3（51.2 万 token 以内），$0.30 / 缓存 $0.06 / $1.20"
     },
     {
       "pattern": "mimo-v2\\.6-flash",
-      "input": 0.9408,
-      "cache": 0.0188,
-      "output": 1.8816,
+      "input": 0.938,
+      "cache": 0.01876,
+      "output": 1.876,
       "source": "小米 MiMo V2.6 Flash 官方价 $0.14 / 缓存 $0.0028 / $0.28"
+    },
+    {
+      "pattern": "(^|[-_\\s/])ergo(?=$|[-_\\s/])",
+      "input": 6.7,
+      "cache": 0.201,
+      "output": 20.1,
+      "source": "Amazon Ergo（Bedrock Global），$1 / 缓存 $0.03 / $3，2026-12-01 发布"
+    },
+    {
+      "pattern": "muse-ember-1[-.]1",
+      "input": 0.469,
+      "cache": 0.0134,
+      "output": 2.345,
+      "source": "Meta Muse Ember 1.1，$0.07 / 缓存 $0.002 / $0.35，2026-12-08 发布，免费期 12-15 结束"
+    },
+    {
+      "pattern": "muse-wonder",
+      "input": 26.8,
+      "cache": 1.34,
+      "output": 134.0,
+      "source": "Meta Muse Wonder，$4 / 缓存 $0.20 / $20，2026-12 官方价目表"
+    },
+    {
+      "pattern": "hydra-1-flash",
+      "input": 1.005,
+      "cache": 0.201,
+      "output": 3.35,
+      "source": "Perplexity Hydra 1 Flash，$0.15 / 缓存 $0.03 / $0.50，2026-12-16 发布"
+    },
+    {
+      "pattern": "mistral-5-flash",
+      "input": 1.407,
+      "cache": 0.1675,
+      "output": 4.02,
+      "source": "Mistral 5 Flash，$0.21 / 缓存 $0.025 / $0.60，2026-12 官方价目表"
+    },
+    {
+      "pattern": "mistral-5-nano",
+      "input": 0.7035,
+      "cache": 0.08375,
+      "output": 2.01,
+      "source": "Mistral 5 Nano，$0.105 / 缓存 $0.0125 / $0.30，2026-12 官方价目表"
     },
     {
       "pattern": "doubao-seed-2[.-]1-pro",
@@ -265,17 +384,24 @@
       "source": "腾讯混元 Hy4，¥6 / 缓存命中 ¥0.3 / ¥18"
     },
     {
+      "pattern": "grok-4\\.5",
+      "input": 13.4,
+      "cache": 2.01,
+      "output": 40.2,
+      "source": "xAI Grok 4.5，$2 / 缓存 $0.30 / $6，2026-12 官方价目表"
+    },
+    {
       "pattern": "grok-4\\.[67]",
-      "input": 13.44,
-      "cache": 3.36,
-      "output": 40.32,
+      "input": 13.4,
+      "cache": 3.35,
+      "output": 40.2,
       "source": "xAI Grok 4.6 / 4.7（20 万 token 以内），$2 / 缓存 $0.50 / $6"
     },
     {
       "pattern": "grok-4\\.3",
-      "input": 8.4,
-      "cache": 1.344,
-      "output": 16.8,
+      "input": 8.375,
+      "cache": 1.34,
+      "output": 16.75,
       "source": "xAI Grok 4.3，$1.25 / 缓存 $0.20 / $2.50"
     }
   ]

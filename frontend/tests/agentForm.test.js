@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  AGENT_KEYS, agentCardRows, agentStatus, catalogOptions, clampByKey, configToolCount, detailKeyRows,
+  AGENT_KEYS, EDIT_GROUPS, agentCardRows, agentStatus, catalogOptions, clampByKey, configToolCount, detailKeyRows,
   displayValue, filterAgentRows, filterCatalog, foldConfigRows, keyRows, modelText, moveItem, rowSource, rowsToYaml,
   selectedChars, selectedItems, systemValues, toggleSelected, usedParts, usedSummary,
 } from '../src/agentForm.js'
@@ -48,6 +48,13 @@ test('keyRows: checked rows use the definition, unchecked rows show the system v
   assert.deepEqual(by.model.value, { sort: 'low' })
   assert.match(by.model.system, /对话设置/)
   assert.equal(rows.length, AGENT_KEYS.length)
+})
+
+test('EDIT_GROUPS: name and icon are combined into the editor first row, not listed separately', () => {
+  const head = EDIT_GROUPS.find((g) => g.title === 'agentSettings.group.head')
+  assert.equal(head.keys.includes('name'), false)
+  assert.equal(head.keys.includes('icon'), false)
+  assert.ok(AGENT_KEYS.includes('name') && AGENT_KEYS.includes('icon'))
 })
 
 test('name: the edit form has a name row and search also matches display_name', () => {

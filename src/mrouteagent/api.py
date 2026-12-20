@@ -1792,13 +1792,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/sessions/{session_id}/team-messages/{message_id}/withdraw")
     async def withdraw_team_message(session_id: str, message_id: int):
-        """撤回一条群消息：停掉它派出的轮、删它的 job，时间线行标 withdrawn。"""
+        """撤回一条群消息：删掉它及直接派生的群行、停掉它派出的轮、删它的 job。"""
         _team_session(session_id)
         result = state.tasks.team_withdraw_message(session_id, message_id)
         if result is None:
             raise HTTPException(404, "team message not found")
-        if result["already"]:
-            raise HTTPException(409, "this message was already withdrawn")
         return result
 
     @api.post("/sessions/{session_id}/team-messages/{message_id}/interject")
@@ -2255,8 +2253,47 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         state.tasks.cancel(task_id)
         return {"ok": True}
 
+    def _live_receipts(key: str) -> list[tuple[str, str]]:
+        """这个流键下正在 running 的任务（任务 id, 会话 id）：任务流看自己，
+        会话流看该会话的在跑轮，全局流（'*'）不带快照。"""
+        if key == "*":
+            return []
+        task = db.get_task(key)
+        if task is not None:
+            return [(key, task["session_id"])] if task["status"] == "running" else []
+        rows = db.all("SELECT id, session_id FROM tasks WHERE session_id = ? AND status = 'running'",
+                      (key,))
+        return [(r["id"], r["session_id"]) for r in rows]
+
+    def _team_live_receipts(group_id: str) -> list[tuple[str, str]]:
+        rows = db.all(
+            "SELECT t.id, t.session_id FROM tasks t JOIN sessions s ON s.id = t.session_id "
+            "WHERE s.team_id = ? AND s.deleted_at IS NULL AND t.status = 'running' "
+            "ORDER BY t.created_at, t.rowid", (group_id,))
+        return [(r["id"], r["session_id"]) for r in rows]
+
+    def _live_delta_events(receipts: list[tuple[str, str]]) -> list[dict]:
+        """把正在跑的轮的流式尾巴（思考/回复文字）编成 delta 事件，在 caught_up
+        之后补发给新连上的流。先 reset 再全文，重连时替换而不是追加两份。"""
+        out = []
+        for receipt, session_id in receipts:
+            tail = state.tasks.live_stream(receipt)
+            if tail is None:
+                continue
+            base = {"id": None, "task_id": receipt, "session_id": session_id,
+                    "ts": time.time(), "type": "delta"}
+            out.append({**base, "data": {"kind": "reset", "text": ""}})
+            if tail["content"]:
+                out.append({**base, "data": {"kind": "content", "text": tail["content"]}})
+            if tail["reasoning"]:
+                out.append({**base, "data": {"kind": "reasoning", "text": tail["reasoning"]}})
+        return out
+
     def _sse(key: str, backlog: list[dict]) -> StreamingResponse:
         async def gen():
+            # 流式尾巴快照要在订阅前同步取：之后到达的 delta 进队列 q，
+            # 顺序排在快照之后，不会重复。
+            live = _live_delta_events(_live_receipts(key))
             q = state.tasks.subscribe(key)
             try:
                 last = 0
@@ -2267,6 +2304,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 # history on screen at once (the chat hides it behind a
                 # loading state) waits for this before showing anything.
                 yield 'data: {"type": "caught_up"}\n\n'
+                for ev in live:
+                    yield _sse_data(ev)
                 while True:
                     try:
                         ev = await asyncio.wait_for(q.get(), 15)
@@ -2330,6 +2369,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         async def gen():
             # 先订阅再读 backlog：窗口里写入的行两边都会出现，事件带行 id，客户端
             # 按 id 去重（followTrace 的 after 语义），既不画两张也不丢。
+            # 成员在跑轮的流式尾巴（delta 不落库）在订阅前同步取快照，
+            # caught_up 后补发，打开群/重连时已思考出的内容不丢。
+            live = _live_delta_events(_team_live_receipts(group_id))
             q = state.tasks.subscribe("*")
             try:
                 for row in db.list_team_messages(group_id, after=after, limit=limit):
@@ -2339,6 +2381,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 # Marker after the replay (the same contract as `_sse`): the view
                 # waits for it before showing the history it just received.
                 yield 'data: {"type": "caught_up"}\n\n'
+                for ev in live:
+                    yield _sse_data(ev)
                 member_ids = {m["session_id"] for m in snapshot["members"]}
                 while True:
                     try:

@@ -52,11 +52,6 @@ function modelCell(row) {
   return modelText(row.model, { random: t('chat.agentModelRandom'), autoOrder: (mode) => t('chat.autoOrder_' + mode) })
     || t('agentSettings.followSystem')
 }
-function delegateCell(row) {
-  if (row.subagents === true) return t('agentSettings.delegateYes')
-  if (row.subagents === false) return t('agentSettings.delegateNo')
-  return t('agentSettings.followSystem')
-}
 function usedLabel(part) {
   if (part.key === 'integration') return t('agentSettings.usedIntegration')
   if (part.key === 'assistant') return t('agentSettings.usedAssistant')
@@ -162,7 +157,8 @@ async function doCreate() {
   busy.value = true
   error.value = ''
   try {
-    await api.post('/agents/system', { name, yaml: `description: ${t('agentSettings.newDescription')}\n` })
+    // 新建的 agent 默认关掉子智能体（委派）；需要时在编辑弹窗里勾选子智能体打开。
+    await api.post('/agents/system', { name, yaml: `description: ${t('agentSettings.newDescription')}\nsubagents: false\n` })
     newName.value = ''
     creating.value = false
     await load()
@@ -263,8 +259,6 @@ function copyProject(row) {
         </span></div>
       <div class="kv-row"><span class="kv-key">{{ t('agentSettings.modelCol') }}</span>
         <span class="kv-val">{{ modelCell(detail) }}</span></div>
-      <div class="kv-row"><span class="kv-key">{{ t('agentSettings.delegateCol') }}</span>
-        <span class="kv-val">{{ delegateCell(detail) }}</span></div>
     </div>
 
     <template v-if="detailIssues.length">
@@ -367,7 +361,7 @@ function copyProject(row) {
         <thead>
           <tr><th>{{ t('common.name') }}</th><th>{{ t('agentSettings.source') }}</th>
             <th>{{ t('agentSettings.description') }}</th><th>{{ t('agentSettings.modelCol') }}</th>
-            <th>{{ t('agentSettings.delegateCol') }}</th><th>{{ t('agentSettings.statusTitle') }}</th>
+            <th>{{ t('agentSettings.statusTitle') }}</th>
             <th>{{ t('agentSettings.usedBy') }}</th><th></th></tr>
         </thead>
         <tbody>
@@ -379,7 +373,6 @@ function copyProject(row) {
               :title="rowSource(row) === 'shadowed' ? t('agentSettings.shadowedHint') : ''">{{ sourceLabel(row) }}</span></td>
             <td>{{ row.description || (row.errors || []).join('；') || '—' }}</td>
             <td class="small">{{ modelCell(row) }}</td>
-            <td class="small">{{ delegateCell(row) }}</td>
             <td class="nowrap">
               <span class="tag" :class="agentStatus(row)">{{ statusLabel(row) }}</span>
               <span v-if="statusTitle(row)" class="small muted" :title="statusTitle(row)"> ⓘ</span>
