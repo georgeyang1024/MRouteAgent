@@ -31,6 +31,7 @@
   --err: #dc2626; --err-bg: #fef2f2;
   --warn: #b45309; --warn-bg: #fffbeb;
   --info: #1d4ed8; --info-bg: #eff6ff;
+  --cache-input: #166534;
   --idle: #52525b; --idle-bg: #f4f4f5;
   /* the mark statuses of a session (ADR 0056): done green, follow-up light purple, in progress light yellow */
   --done: #15803d; --done-bg: #dcfce7;
@@ -72,6 +73,7 @@
     --err: #df8080; --err-bg: rgba(223, 128, 128, 0.14);
     --warn: #d9ad62; --warn-bg: rgba(217, 173, 98, 0.14);
     --info: #7aa2e3; --info-bg: rgba(122, 162, 227, 0.15);
+    --cache-input: #2f9f62;
     --idle: #8e95a2; --idle-bg: #282c34;
     --done: #6ec494; --done-bg: rgba(110, 196, 148, 0.15);
     --follow: #b29ee0; --follow-bg: rgba(178, 158, 224, 0.16);
@@ -110,6 +112,7 @@
   --err: #df8080; --err-bg: rgba(223, 128, 128, 0.14);
   --warn: #d9ad62; --warn-bg: rgba(217, 173, 98, 0.14);
   --info: #7aa2e3; --info-bg: rgba(122, 162, 227, 0.15);
+  --cache-input: #2f9f62;
   --idle: #8e95a2; --idle-bg: #282c34;
   --done: #6ec494; --done-bg: rgba(110, 196, 148, 0.15);
   --follow: #b29ee0; --follow-bg: rgba(178, 158, 224, 0.16);
@@ -981,6 +984,8 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .cache-hit { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: help; }
 /* agent 胶囊（ADR 0116）：composer 行内可点的切换胶囊（agent-slot 内，弹层仿 plus-menu）。
    会话列表行、标题旁与轮次头里是同一颗的只读用例；agent 坏了（文件没了或定义有误）整颗转红。 */
+.model-switch-pick { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.model-switch-pick select { width: auto; max-width: 240px; }
 .agent-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 12px; background: var(--info-bg); color: var(--info); font-size: 12.5px; cursor: pointer; border: 1px solid transparent; max-width: 200px; min-width: 0; vertical-align: middle; }
 .agent-chip .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-chip:hover { border-color: var(--info); text-decoration: none; }

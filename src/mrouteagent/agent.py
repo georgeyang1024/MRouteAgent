@@ -61,6 +61,11 @@ class OverLimit(Exception):
         self.reason = reason
 
 
+class _ManualModelSwitch(Exception):
+    """A manual model switch (ADR 0132) interrupted a wait or a call; the
+    main loop applies the new model at its next iteration."""
+
+
 def over_limit_reason(kind: str, limit: float) -> str:
     """The failure reason of a turn over its limit, as the caller sees it."""
     if kind == "steps":
@@ -793,6 +798,45 @@ class Agent:
         self.assistant: Any = None
         self.store = attachments.Store(db)  # the image files and rows (ADR 0053)
         self.memory = memory.Memory(db.path)  # memory entries (ADR 0054)
+        # Manual model switches for running tasks (ADR 0132): task id ->
+        # {"event": asyncio.Event, "model_id": int | None}.
+        self._model_switches: dict[str, dict] = {}
+
+    def request_model_switch(self, task_id: str, model_id: int) -> None:
+        """Ask a running turn to switch to `model_id` now (ADR 0132). The loop
+        takes it at the next safe point, waking any slot wait, retry sleep or
+        active model call."""
+        ch = self._model_switches.get(task_id)
+        if ch is None:
+            ch = {"event": asyncio.Event(), "model_id": None}
+            self._model_switches[task_id] = ch
+        ch["model_id"] = int(model_id)
+        ch["event"].set()
+
+    def clear_model_switch(self, task_id: str | None) -> None:
+        if task_id:
+            self._model_switches.pop(task_id, None)
+
+    def _model_switch_channel(self, task_id: str) -> dict:
+        ch = self._model_switches.get(task_id)
+        if ch is None:
+            ch = {"event": asyncio.Event(), "model_id": None}
+            self._model_switches[task_id] = ch
+        return ch
+
+    def _take_requested_model(self, task_id: str) -> dict | None:
+        """A model the person asked this task to switch to, consumed once."""
+        ch = self._model_switches.get(task_id)
+        if not ch or ch.get("model_id") is None:
+            return None
+        model_id = int(ch["model_id"])
+        ch["model_id"] = None
+        ch["event"].clear()
+        return self.db.get_model(model_id)
+
+    def _switch_pending(self, task_id: str) -> bool:
+        ch = self._model_switches.get(task_id)
+        return bool(ch and ch.get("model_id") is not None)
 
     def _note_pool_wedge(self, e: llm.LLMError) -> None:
         """A call ended in httpx.PoolTimeout: the shared client's pool never
@@ -807,9 +851,9 @@ class Agent:
     @staticmethod
     def _selected_agent(session: dict | None, task: dict | None) -> tuple[str, str]:
         """The position and name of the agent this turn runs under (ADR 0116):
-        a conversation's turn uses the session's agent, an AgentTask uses the
-        agent captured on its task row (falling back to the session's). An
-        empty name means the main agent."""
+        a conversation's turn uses the session's agent; an AgentTask always
+        runs under the General agent (ADR 0130), even when an old task row
+        still carries an agent name. An empty name means the General agent."""
         if session is None:
             return "", ""
         name = session.get("agent") or ""
@@ -821,15 +865,16 @@ class Agent:
             return "assistant", name
         if task is None or (task.get("mode") or "task") in ("chat", "compact"):
             return "chat", name
-        return "task", task.get("agent") or name
+        return "", ""  # AgentTask：只用通用 agent（ADR 0130）
 
     def agent_config(self, session: dict | None, settings: dict, cwd: str | None = None,
                      task: dict | None = None) -> dict | None:
         """The agent selected for this turn, assembled for its position (ADR
-        0116): the chat position for a conversation, the task position for an
-        AgentTask. None means the main agent. Raises agents.AgentError when
-        the selected agent is missing or invalid: the turn then fails instead
-        of quietly falling back to the main agent."""
+        0116): the chat, integration or assistant position for a conversation.
+        An AgentTask never selects an agent (ADR 0130), so it is None there.
+        None means the General agent. Raises agents.AgentError when the
+        selected agent is missing or invalid: the turn then fails instead of
+        quietly falling back to the General agent."""
         slot, name = self._selected_agent(session, task)
         if not name:
             return None
@@ -967,16 +1012,10 @@ class Agent:
             for tool in memory.memory_tools(self.memory):
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
-        # The task tools go to turns whose sub-agents switch (`tasks`) is on.
-        # For chat sessions, this is the session's own switch.
-        # For task sessions (delegated tasks), the switch comes from the agent's
-        # assembled configuration (ADR 0116): if the agent has `subagents: true`,
-        # it gets the task tools and can continue delegating.
-        # ADR 0035 originally said tasks cannot recurse, but ADR 0116 revises this:
-        # delegation is controlled solely by the agent's `subagents` switch.
-        # A switch inherited from a chat session only applies to that
-        # conversation's own turns; an AgentTask in the same session needs its
-        # own agent with `subagents: true` to get the tools (ADR 0116).
+        # The task tools go to top-level conversation turns whose sub-agents
+        # switch (`tasks`) is on; an AgentTask never gets them (ADR 0035,
+        # ADR 0130: task sub-agents always use the General agent and do not
+        # delegate further).
         mode = (ctx.task or {}).get("mode") or ("chat" if session and session["source"] == "chat" else "task")
         top_level_turn = mode in ("chat", "compact")
         # 成员模式（ADR 0124）：不能用子智能体，哪怕会话/agent 配置开了 tasks。
@@ -1308,6 +1347,7 @@ class Agent:
                 raise OverLimit(over.get("text", ""), f"{over['reason']} The wrap-up call failed: {e}") from None
             raise
         finally:
+            self.clear_model_switch(task.get("id"))
             if session:
                 self.db.update_session(
                     session["id"], messages=json.dumps(close_open_tool_calls(box[0][1:]), ensure_ascii=False)
@@ -1459,7 +1499,13 @@ class Agent:
         # the regular tier selection. A chat turn also stays on the model the
         # previous turn used, within the tier being drawn from, to keep the
         # prompt cache warm.
+        switch_ch = self._model_switch_channel(task["id"])
+        wake = switch_ch["event"]
         choice = self._session_choice(task, session, settings)
+        requested = self._take_requested_model(task["id"])
+        if requested is not None:
+            choice = {"pinned": requested["id"], "order": None}
+        manual_first = requested is not None
         pinned_id = choice["pinned"]
         chat_session = session if (task.get("mode") or "task") == "chat" else None
         last_id = int(chat_session["last_model_id"] or 0) if chat_session else 0
@@ -1479,7 +1525,11 @@ class Agent:
             labels = json.loads(task.get("models") or "[]")
             resume_last = labels[-1] if isinstance(labels, list) and labels else ""
         model = None
-        if pinned_id:
+        if manual_first:
+            model = requested
+            emit("model_selected", {"model": model_label(model), "tier": model["tier"], "pinned": True,
+                                    "manual": True})
+        elif pinned_id:
             model = self._pinned_model(pinned_id)
             if model is None:
                 if not resume:
@@ -1566,6 +1616,18 @@ class Agent:
                 stats["models"].append(model_label(new))
                 self._save_stats(task["id"], stats)
 
+        def apply_manual_switch(new: dict) -> None:
+            """Switch to a model the person picked (ADR 0132): pin it for this
+            turn, reset this turn's retry history so the chosen model gets a
+            fresh start, and record a manual model_selected event."""
+            nonlocal pinned_id
+            pinned_id = new["id"]
+            retry.clear()
+            retry["used"] = 0
+            switch(new)
+            emit("model_selected", {"model": model_label(new), "tier": new["tier"],
+                                    "pinned": True, "manual": True})
+
         def drain_messages() -> bool:
             """Take every queued caller message at this step boundary: each becomes
             its own user message after the fixed marker, the step and time budgets
@@ -1592,15 +1654,21 @@ class Agent:
             return True
 
         while True:
+            requested = self._take_requested_model(task["id"])
+            if requested is not None:
+                apply_manual_switch(requested)
             drain_messages()  # a step boundary: read messages that arrived meanwhile
             used = base_tokens + llm.estimate_message_tokens(messages[base_index:], images, images.sees(model))
             limit = model["context_window"] * threshold
             if used >= limit and not just_compacted:
                 # No escalation: automatic turns compact in place with the
                 # current model, the same as pinned turns (ADR 0102).
-                summary, summarizer = await self._compact(messages, model, settings, emit, stats, task["id"],
-                                                          pinned_id, retry, order=order, images=images,
-                                                          vision=vision, team_fb=team_fb)
+                try:
+                    summary, summarizer = await self._compact(messages, model, settings, emit, stats, task["id"],
+                                                              pinned_id, retry, order=order, images=images,
+                                                              vision=vision, team_fb=team_fb, wake=wake)
+                except _ManualModelSwitch:
+                    continue  # the next iteration applies the manually chosen model
                 switch(summarizer)
                 # The history swap breaks the prompt cache anyway, so the system
                 # prompt is refreshed around the newest configuration (ADR 0110).
@@ -1646,7 +1714,9 @@ class Agent:
             # nothing failed, so no cooldown — and waits in place only when no
             # model has a slot left; the task's time limit still applies.
             slot_model = await self._take_call_slot(model, emit, pinned_id, order=order, vision=vision,
-                                                    team_fb=team_fb)
+                                                    team_fb=team_fb, wake=wake)
+            if slot_model is None:
+                continue  # a manual switch woke the slot wait; the next iteration applies it
             if slot_model is not model:
                 if team_fb.used and pinned_id:
                     retry["pinned_used"] = 0  # the fallback model gets its own pinned retry budget
@@ -1659,8 +1729,10 @@ class Agent:
                 drain_messages()
                 continue
             call_model = model
+            switched = False
             try:
-                resp = await llm.chat(
+                resp, switched = await self._chat_or_switch(
+                    wake,
                     call_model, messages, schemas, idle_timeout=float(settings["idle_timeout_s"]),
                     first_token_timeout=float(settings["first_token_timeout_s"]),
                     client=self.http,
@@ -1673,9 +1745,14 @@ class Agent:
                 emit("delta", {"kind": "reset", "text": ""})  # drop whatever was streamed from the failed call
                 retry.setdefault("tried", set()).add(call_model["id"])
                 if pinned_id:  # no failover on a pinned model: retry it alone
-                    model = await self._retry_pinned(call_model, str(e), emit, retry, timeout=e.timeout,
-                                                     status=e.status)
+                    try:
+                        model = await self._retry_pinned(call_model, str(e), emit, retry, timeout=e.timeout,
+                                                         status=e.status, wake=wake)
+                    except _ManualModelSwitch:
+                        continue  # release the slot in finally, apply the switch at the top
                     if model is None:
+                        if self._switch_pending(task["id"]):
+                            continue
                         failed = set(retry.get("tried") or ()) | set(retry.get("rotated") or ())
                         nxt = team_fb.take(vision=vision, exclude_ids=failed)
                         if nxt is None:
@@ -1688,13 +1765,19 @@ class Agent:
                         switch(nxt)
                     continue
                 needed = math.ceil(used / threshold) if used and threshold > 0 else 0
-                model = await self._fail_over(model, str(e), emit, retry, order=order, vision=vision,
-                                              timeout=e.timeout, context_needed=needed, status=e.status,
-                                              team_fb=team_fb)
+                try:
+                    model = await self._fail_over(model, str(e), emit, retry, order=order, vision=vision,
+                                                  timeout=e.timeout, context_needed=needed, status=e.status,
+                                                  team_fb=team_fb, wake=wake)
+                except _ManualModelSwitch:
+                    continue
                 switch(model)
                 continue
             finally:
                 self.scheduler.release(call_model)
+            if switched:
+                emit("delta", {"kind": "reset", "text": ""})  # a manual switch dropped this call's stream
+                continue
             self._call_succeeded(call_model, retry)
             if chat_session and call_model["id"] != last_id and not team_fb.used:  # what the next turn stays on
                 last_id = call_model["id"]
@@ -1856,8 +1939,45 @@ class Agent:
         (see `log_delivery` for which turns count)."""
         self.log_delivery(task, session, stats["models"], int(stats["tool_calls"]), ms)
 
+    async def _chat_or_switch(self, wake: asyncio.Event | None, *args: Any, **kwargs: Any) -> tuple[Any, bool]:
+        """Call `llm.chat`, racing it against a manual model switch (ADR 0132).
+        Returns (response, False), or (None, True) when a switch cancelled the
+        call; the caller releases the concurrency slot in its own finally."""
+        if wake is None:
+            return await llm.chat(*args, **kwargs), False
+        call_task = asyncio.create_task(llm.chat(*args, **kwargs))
+        wake_task = asyncio.create_task(wake.wait())
+        try:
+            done, _ = await asyncio.wait({call_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+            if call_task in done:
+                return call_task.result(), False
+            call_task.cancel()
+            return None, True
+        finally:
+            for t in (call_task, wake_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(call_task, wake_task, return_exceptions=True)
+
+    async def _sleep_or_switch(self, seconds: float, wake: asyncio.Event | None) -> bool:
+        """Wait `seconds`, returning True early when a manual switch arrived (ADR 0132)."""
+        if wake is None:
+            await asyncio.sleep(seconds)
+            return False
+        sleep_task = asyncio.create_task(asyncio.sleep(seconds))
+        wake_task = asyncio.create_task(wake.wait())
+        try:
+            done, _ = await asyncio.wait({sleep_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+            return wake_task in done and sleep_task not in done
+        finally:
+            for t in (sleep_task, wake_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+
     async def _take_call_slot(self, model: dict, emit: Emit, pinned_id: int = 0, order: str | None = None,
-                              vision: bool = False, team_fb: TeamModelFallback | None = None) -> dict:
+                              vision: bool = False, team_fb: TeamModelFallback | None = None,
+                              wake: asyncio.Event | None = None) -> dict | None:
         """Reserve a concurrency slot for one model call.
 
         Returns the model the call should use: the same one, with its slot
@@ -1867,19 +1987,35 @@ class Agent:
         A pinned session never switches away here: its model is the only one,
         so a full one is waited for in place — except a team member turn, which
         may fall back once to the team (parent) group's model when it has a
-        free slot (ADR 0128).
+        free slot (ADR 0128). With `wake`, a manual model switch (ADR 0132)
+        cancels the wait and returns None.
         """
         if self.scheduler.take(model):
             return model
+
+        async def wait_in_place() -> bool:
+            emit("model_wait", {"model": model_label(model), "limit": self.scheduler.limit(model)})
+            if wake is None:
+                await self.scheduler.wait_slot(model)
+                return True
+            wait_task = asyncio.create_task(self.scheduler.wait_slot(model))
+            wake_task = asyncio.create_task(wake.wait())
+            try:
+                done, _ = await asyncio.wait({wait_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+                return wait_task in done  # True: slot taken (or finished); False: manual switch
+            finally:
+                for t in (wait_task, wake_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(wait_task, wake_task, return_exceptions=True)
+
         if pinned_id:
             nxt = team_fb.take(vision=vision) if team_fb is not None else None
             if nxt is not None:
                 emit("model_busy", {"from": model_label(model), "to": model_label(nxt),
                                     "team_fallback": True, "team": team_fb.group_id})
                 return nxt
-            emit("model_wait", {"model": model_label(model), "limit": self.scheduler.limit(model)})
-            await self.scheduler.wait_slot(model)
-            return model
+            return model if await wait_in_place() else None
         free = self.scheduler.pick_free(order=order, vision=vision)
         if free is not None and free["id"] != model["id"]:
             emit("model_busy", {"from": model_label(model), "to": model_label(free)})
@@ -1889,12 +2025,11 @@ class Agent:
             emit("model_busy", {"from": model_label(model), "to": model_label(nxt),
                                 "team_fallback": True, "team": team_fb.group_id})
             return nxt
-        emit("model_wait", {"model": model_label(model), "limit": self.scheduler.limit(model)})
-        await self.scheduler.wait_slot(model)
-        return model
+        return model if await wait_in_place() else None
 
     async def _retry_pinned(self, model: dict, error: str, emit: Emit, retry: dict,
-                            timeout: bool = False, status: int | None = None) -> dict | None:
+                            timeout: bool = False, status: int | None = None,
+                            wake: asyncio.Event | None = None) -> dict | None:
         """A pinned model's call failed: retry it alone, as many times as the
         setting says. No failover, and no cooldown while retries remain — the
         choice is the session's. Only when a 4xx/5xx ends the run of retries does
@@ -1915,14 +2050,16 @@ class Agent:
         wait_s = RETRY_DELAY_S * attempt
         emit("retry", {"model": model_label(model), "attempt": attempt, "max": limit,
                        "wait_s": wait_s})
-        await asyncio.sleep(wait_s)
+        if await self._sleep_or_switch(wait_s, wake):
+            raise _ManualModelSwitch()
         return model
 
     async def _fail_over(self, model: dict, error: str, emit: Emit,
                          retry: dict | None = None, order: str | None = None, vision: bool = False,
                          timeout: bool = False, context_needed: int = 0,
                          compacting: bool = False, status: int | None = None,
-                         team_fb: TeamModelFallback | None = None) -> dict:
+                         team_fb: TeamModelFallback | None = None,
+                         wake: asyncio.Event | None = None) -> dict:
         """An automatic call failed. A 4xx/5xx cools the model down at once and
         rotates; any other failure retries the same model after a short wait, as
         many times as `auto_model_retries` says, and the failure after the last
@@ -1948,7 +2085,8 @@ class Agent:
         if not fatal and n < failures_before_cooldown:
             emit("retry", {"model": model_label(model), "attempt": n,
                            "max": retries, "wait_s": RETRY_DELAY_S})
-            await asyncio.sleep(RETRY_DELAY_S)
+            if await self._sleep_or_switch(RETRY_DELAY_S, wake):
+                raise _ManualModelSwitch()
             return model
         limit = max(1, int(self.db.get_setting("auto_failover_models") or 5))
         needed = 0 if compacting else context_needed
@@ -1964,6 +2102,8 @@ class Agent:
                 emit("failover", {"from": model_label(model), "to": model_label(cand),
                                   "team_fallback": True, "team": team_fb.group_id})
                 return cand
+            if wake is not None and wake.is_set():
+                raise _ManualModelSwitch()
             note = team_fb.note() if team_fb is not None else ""
             raise TaskFailed(
                 f"No further model is available for this turn ({1 + len(rotated)}/{limit} tried).{note} "
@@ -1985,7 +2125,8 @@ class Agent:
                        stats: dict, task_id: str, pinned_id: int = 0,
                        retry: dict | None = None, reason: str = COMPACTION_REASON_FULL,
                        focus: str = "", order: str | None = None, images: Any = None,
-                       vision: bool = False, team_fb: TeamModelFallback | None = None) -> tuple[str, dict]:
+                       vision: bool = False, team_fb: TeamModelFallback | None = None,
+                       wake: asyncio.Event | None = None) -> tuple[str, dict]:
         """Have a model write the progress summary. Returns (summary, model that wrote it).
         `focus` is what the user asked the summary to pay attention to, for a manual compaction.
         `team_fb` is the turn's one team-model fallback (ADR 0128), shared with the
@@ -2011,7 +2152,9 @@ class Agent:
             # Same concurrency rule as the main loop: switch away from a full
             # model, wait only when nothing has a slot left.
             slot_model = await self._take_call_slot(model, emit, pinned_id, order=order, vision=vision,
-                                                    team_fb=team_fb)
+                                                    team_fb=team_fb, wake=wake)
+            if slot_model is None:
+                raise _ManualModelSwitch()
             if slot_model is not model:
                 if team_fb is not None and team_fb.used and pinned_id and retry is not None:
                     retry["pinned_used"] = 0  # the fallback model gets its own pinned retry budget
@@ -2019,18 +2162,27 @@ class Agent:
                 continue
             call_model = model
             try:
-                resp = await llm.chat(call_model, request, None, idle_timeout=float(settings["idle_timeout_s"]),
-                                      first_token_timeout=float(settings["first_token_timeout_s"]),
-                                      max_tokens=max_tokens, client=self.http,
-                                      session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id)
+                resp, switched = await self._chat_or_switch(
+                    wake,
+                    call_model, request, None, idle_timeout=float(settings["idle_timeout_s"]),
+                    first_token_timeout=float(settings["first_token_timeout_s"]),
+                    max_tokens=max_tokens, client=self.http,
+                    session_id=(self.db.get_task(task_id) or {}).get("session_id") or task_id)
+                if switched:
+                    raise _ManualModelSwitch()
             except llm.LLMError as e:
                 self._note_pool_wedge(e)
                 if retry is not None:
                     retry.setdefault("tried", set()).add(call_model["id"])
                 if pinned_id:  # a pinned model is retried alone, like the main loop
-                    nxt = await self._retry_pinned(call_model, str(e), emit, retry or {}, timeout=e.timeout,
-                                                   status=e.status)
+                    try:
+                        nxt = await self._retry_pinned(call_model, str(e), emit, retry or {}, timeout=e.timeout,
+                                                       status=e.status, wake=wake)
+                    except _ManualModelSwitch:
+                        raise
                     if nxt is None:
+                        if wake is not None and wake.is_set():
+                            raise _ManualModelSwitch()
                         failed = (set((retry or {}).get("tried") or ())
                                   | set((retry or {}).get("rotated") or ()))
                         cand = (team_fb.take(vision=vision, exclude_ids=failed)
@@ -2052,7 +2204,7 @@ class Agent:
                 # whole point of this step (ADR 0102).
                 model = await self._fail_over(model, str(e), emit, retry, order=order, vision=vision,
                                               timeout=e.timeout, compacting=True, status=e.status,
-                                              team_fb=team_fb)
+                                              team_fb=team_fb, wake=wake)
                 continue
             finally:
                 self.scheduler.release(call_model)
