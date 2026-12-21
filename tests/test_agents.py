@@ -11,7 +11,7 @@ import pytest
 from mrouteagent import agents, skills
 from mrouteagent.agent import load_settings
 from mrouteagent.app import State
-from mrouteagent.defaults import DEFAULT_SYSTEM_PROMPT, TASK_COMPACTION_THRESHOLD
+from mrouteagent.defaults import DEFAULT_SYSTEM_PROMPT
 
 
 @pytest.fixture
@@ -249,34 +249,28 @@ def test_undefined_limits_follow_slot_system_config(layout, settings):
     assert chat["compaction_threshold"] == settings["compaction_threshold_chat"]
     assert chat["model"] == {"sort": settings["model_sort_chat"]}
     assert chat["keys"]["skills"]["source"] == "system" and chat["keys"]["skills"]["value"] is None
-    task = agents.resolve("task", "plain", str(layout["proj"]), settings)
-    assert task["max_steps"] == settings["max_steps_task"]
-    assert task["timeout_s"] == settings["task_timeout_s"]
-    assert task["compaction_threshold"] == TASK_COMPACTION_THRESHOLD  # 任务固定 0.85
-    assert task["model"] == {"sort": settings["model_sort_task"]}
-    assert task["switches"]["project_mcp"] is False  # ADR 0035：任务不加载项目配置
-    assert task["switches"]["system_mcp"] == settings["task_system_mcp"]
+    # ADR 0130：任务不再是 agent 位置，任务一律用通用 agent
+    with pytest.raises(ValueError, match="位置"):
+        agents.resolve("task", "plain", str(layout["proj"]), settings)
 
 
-def test_task_slot_clamps_schedules_and_subagents(layout, settings):
+def test_task_slot_is_gone_and_assistant_clamps_schedules(layout, settings):
     make_agent(layout, "runner", "description: 干活\nschedules: true\nsubagents: true\n")
-    out = agents.resolve("task", "runner", str(layout["proj"]), settings)
-    assert out["keys"]["schedules"]["active"] is False  # 任务场景无定时任务工具
-    assert out["keys"]["subagents"]["active"] is False  # 任务场景不支持子智能体
+    with pytest.raises(ValueError, match="位置"):
+        agents.resolve("task", "runner", str(layout["proj"]), settings)
+    out = agents.resolve("assistant", "runner", str(layout["proj"]), settings)
+    assert out["keys"]["schedules"]["active"] is False  # 值守没有定时任务工具
     assert any("定时任务" in w for w in out["warnings"])
-    assert any("子智能体" in w and "不适用" in w for w in out["warnings"])
     assert out["switches"]["schedules"] is False
-    assert out["switches"]["tasks"] is False  # 委派能力只由 subagents 决定，任务里被钳掉
-    make_agent(layout, "leaf", "description: 终点\nsubagents: false\n")
-    leaf = agents.resolve("task", "leaf", str(layout["proj"]), settings)
-    assert leaf["switches"]["tasks"] is False and not leaf["warnings"]
+    # subagents 在对话/接入/值守都不钳制（ADR 0130）
+    assert out["keys"]["subagents"]["active"] is True and out["switches"]["tasks"] is True
 
 
 def test_scenario_limits_table():
     limits = {item["key"]: item for item in agents.scenario_limits()}
-    assert limits["schedules"]["scenarios"] == ["task", "assistant"]
-    assert limits["subagents"]["scenarios"] == ["task"]
+    assert limits["schedules"]["scenarios"] == ["assistant"]
     assert limits["vision"]["scenarios"] == ["integration"]
+    assert "subagents" not in limits and "task" not in limits["schedules"]["scenarios"]
     assert all(item["reason"] for item in limits.values())
 
 
@@ -460,14 +454,13 @@ def test_agent_mcp_with_project_server_opens_project_mcp(layout, settings):
         json.dumps({"mcpServers": {"repo-dev": {"command": "true"}, "other": {"command": "true"}}}),
         encoding="utf-8")
     make_agent(layout, "withproj", "description: 用项目工具\nmcp: [repo-dev]\n")
-    out = agents.resolve("task", "withproj", str(layout["proj"]), settings)
+    out = agents.resolve("integration", "withproj", str(layout["proj"]), settings)
     assert out["switches"]["project_mcp"] is True
     assert [s["name"] for s in out["mcp"] if s["source"] == "project"] == ["repo-dev"]
 
 
 def test_agent_mcp_without_project_server_keeps_project_mcp_closed(layout, settings):
     """agent 只列系统 MCP 服务器时不开 project_mcp：不替它启动没点名的命令。"""
-    settings["task_system_mcp"] = True
     make_agent(layout, "sysonly", "description: 只用系统的\nmcp: [core]\n")
-    out = agents.resolve("task", "sysonly", str(layout["proj"]), settings, system_mcp=("core",))
+    out = agents.resolve("integration", "sysonly", str(layout["proj"]), settings, system_mcp=("core",))
     assert out["switches"]["project_mcp"] is False

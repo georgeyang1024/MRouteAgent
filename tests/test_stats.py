@@ -12,7 +12,7 @@ from mrouteagent.app import State, create_app
 from mrouteagent.db import Database
 
 NUMBERS = ("prompt_tokens", "completion_tokens", "total_tokens", "calls", "gen_ms", "timed_tokens",
-           "delivery_ms", "exchanges", "cost")
+           "delivery_ms", "exchanges", "cost", "cached_tokens")
 
 
 def test_cached_token_columns_migrate_without_changing_old_rows(tmp_path):
@@ -63,19 +63,39 @@ def test_stats_group_by_date_and_model(db):
     assert db.stats() == [
         {"date": day, "model": "fake/m", "prompt_tokens": 1500, "completion_tokens": 150,
          "total_tokens": 1650, "calls": 2, "gen_ms": 5000, "timed_tokens": 150, "delivery_ms": None,
-         "exchanges": 0, "cost": None},
+         "exchanges": 0, "cost": None, "cached_tokens": 0},
         {"date": day, "model": "fake/n", "prompt_tokens": 700, "completion_tokens": 70,
          "total_tokens": 770, "calls": 1, "gen_ms": 0, "timed_tokens": 0, "delivery_ms": None,
-         "exchanges": 0, "cost": None},
+         "exchanges": 0, "cost": None, "cached_tokens": 0},
     ]
     # each group on its own carries only its key and the numbers
     assert db.stats(("date",)) == [{"date": day, "prompt_tokens": 2200, "completion_tokens": 220,
                                     "total_tokens": 2420, "calls": 3, "gen_ms": 5000,
                                     "timed_tokens": 150, "delivery_ms": None, "exchanges": 0,
-                                    "cost": None}]
+                                    "cost": None, "cached_tokens": 0}]
     assert [r["model"] for r in db.stats(("model",))] == ["fake/m", "fake/n"]
     assert all(set(r) == {*group, *NUMBERS} for group in [("date",), ("model",), ("date", "model")]
                for r in [db.stats(group)[0]])
+
+
+def test_cached_input_tokens_are_aggregated_and_clamped(db):
+    """ADR 0131: stats rows and totals carry cached_tokens; each call is
+    clamped to its prompt, and folded old task rows are clamped too."""
+    day = time.strftime("%Y-%m-%d")
+    ts = time.time()
+    db.log_model_usage(ts, "rcpt_1", None, "fake/m", 1000, 100, cached_tokens=400)
+    db.log_model_usage(ts, "rcpt_2", None, "fake/m", 500, 50, cached_tokens=900)  # clamped to 500
+    db.execute(
+        "INSERT INTO tasks(id, instruction, cwd, status, created_at, models, rounds, "
+        "prompt_tokens, completion_tokens, cached_tokens) VALUES('rcpt_old', 'old', '/x', 'succeeded', ?, ?, 2, 300, 30, 120)",
+        (ts, '["fake/m"]'),
+    )
+    row = db.stats(("model",))[0]
+    assert row["prompt_tokens"] == 1800 and row["cached_tokens"] == 1020
+    assert row["total_tokens"] == 1980  # prompt+completion stays unchanged
+    by_date = db.stats(("date",))[0]
+    assert by_date["cached_tokens"] == 1020
+    assert db.stats()[0]["cached_tokens"] == 1020
 
 
 def test_stats_filter_by_model_and_date_range(db):
@@ -102,7 +122,7 @@ def test_tasks_without_logged_calls_are_folded_in(db):
     assert db.stats() == [{"date": today, "model": "fake/m", "prompt_tokens": 900,
                            "completion_tokens": 90, "total_tokens": 990, "calls": 3,
                            "gen_ms": 0, "timed_tokens": 0, "delivery_ms": None, "exchanges": 0,
-                           "cost": None}]
+                           "cost": None, "cached_tokens": 0}]
 
 
 def test_speed_ignores_tokens_without_a_logged_time(db):
@@ -176,11 +196,12 @@ def test_api_stats_after_a_chat_turn(client, tmp_path):
     # 面板发的一条消息、一个模型答完：算一次沟通（ADR 0063）
     assert {k: v for k, v in stats["total"].items() if k not in ("gen_ms", "timed_tokens")} == {
         "prompt_tokens": 300, "completion_tokens": 40, "total_tokens": 340, "calls": 1, "exchanges": 1,
-        "cost": None}  # the fake model has no price
+        "cost": None, "cached_tokens": 0}  # the fake model has no price
     assert [{k: v for k, v in r.items() if k not in ("gen_ms", "timed_tokens", "delivery_ms")}
             for r in stats["items"]] == [
         {"date": today, "model": "fake/m", "prompt_tokens": 300,
-         "completion_tokens": 40, "total_tokens": 340, "calls": 1, "exchanges": 1, "cost": None}]
+         "completion_tokens": 40, "total_tokens": 340, "calls": 1, "exchanges": 1, "cost": None,
+         "cached_tokens": 0}]
     assert stats["items"][0]["gen_ms"] == stats["total"]["gen_ms"]
     # the turn answered directly, with no tool call: no delivery is recorded (ADR 0052)
     assert stats["items"][0]["delivery_ms"] is None
@@ -200,7 +221,7 @@ def test_api_stats_filters(client):
     assert client.get("/api/stats/2020-01-01").json()["total"]["calls"] == 0
     assert client.get("/api/stats?start=1999-01-01&end=1999-01-02").json()["total"] == {
         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0,
-        "gen_ms": 0, "timed_tokens": 0, "exchanges": 0, "cost": None}
+        "gen_ms": 0, "timed_tokens": 0, "exchanges": 0, "cost": None, "cached_tokens": 0}
     assert client.get("/api/stats?start=nonsense").status_code == 400
 
 

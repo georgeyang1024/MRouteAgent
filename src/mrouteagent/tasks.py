@@ -525,12 +525,11 @@ class TaskManager:
 
     # -- caller-facing operations --------------------------------------------
     def submit(self, instruction: str, cwd: str, caller: str = "", timeout_s: float | None = None,
-               source: str = "mcp", agent: str | None = None, model_id: int | None = None,
+               source: str = "mcp", model_id: int | None = None,
                max_steps: int | None = None, compaction_threshold: float | None = None) -> str:
         """A stand-alone task, from MCP or from the panel: a new session with this one turn.
-        `timeout_s` overrides the default time limit for this task only. An
-        `agent` names the agent this turn runs under (ADR 0116): a selected
-        agent owns the time limit, so callers pass no `timeout_s` with it.
+        `timeout_s` overrides the default time limit for this task only.
+        Every AgentTask runs under the General agent (ADR 0130).
         The panel's new-task dialog can also pin a model and set the step
         limit and the compaction threshold (spec 0118, ADR 0120): the model
         lands on the task session, the two limits in its options; a field
@@ -544,7 +543,7 @@ class TaskManager:
                                          options=json.dumps(overrides) if overrides else None)
         if model_id:
             self.db.update_session(session_id, model_id=model_id)
-        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s, agent=agent)
+        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s)
 
     def new_session_switches(self, cwd: str = "", source: str = "chat") -> dict:
         """The switches a new conversation starts with: the panel's system
@@ -774,10 +773,10 @@ class TaskManager:
 
     def _enqueue(self, session_id: str, instruction: str, cwd: str, caller: str, mode: str,
                  timeout_s: float | None = None, attachments: list[str] | None = None, on_created=None,
-                 meta: dict | None = None, agent: str | None = None) -> str:
+                 meta: dict | None = None) -> str:
         receipt = "rcpt_" + secrets.token_hex(8)
         self.db.insert_task(receipt, instruction, cwd, caller, session_id, mode, timeout_s,
-                            attachments=attachments, meta=meta, agent=agent)
+                            attachments=attachments, meta=meta)
         if on_created is not None:
             on_created(receipt)
         self._session_of[receipt] = session_id
@@ -1087,8 +1086,8 @@ class TaskManager:
         receipts in batch order.
 
         `parent` is the turn that started the batch, absent for an MCP caller.
-        The tasks run in task mode in a delegated session. Delegation can
-        continue if the selected agent has `subagents: true` (ADR 0116)."""
+        The tasks run in task mode in a delegated session, always under the
+        General agent (ADR 0130)."""
         receipts = ["rcpt_" + secrets.token_hex(8) for _ in specs]
         source = "subtask" if parent else "mcp"
         # ADR 0122：群成员委派出去的子任务带上群归属，结束时结论回流群时间线。
@@ -1103,9 +1102,9 @@ class TaskManager:
             session_id = self.create_session(cwd, source=source, caller=caller,
                                              title=_title(spec["description"] or spec["prompt"]))
             depends_on = [{"index": d, "id": receipts[d]} for d in spec["depends_on"]]
-            agent = spec.get("agent", "")  # empty string = main agent (not inherited from parent)
+            # Every AgentTask runs under the General agent (ADR 0130): no agent on the row.
             self.db.insert_task(receipt, spec["prompt"], cwd, caller, session_id, "task",
-                                None, depends_on, meta=child_meta, agent=agent)
+                                None, depends_on, meta=child_meta, agent="")
             self._session_of[receipt] = session_id
             self._publish(self.db.add_event(receipt, "status", {"status": "queued"}))
             if parent:
@@ -1671,6 +1670,9 @@ class TaskManager:
         task = self.db.get_task(receipt)
         if task is None:
             return
+        clear_switch = getattr(self.agent, "clear_model_switch", None)
+        if clear_switch is not None:
+            clear_switch(receipt)
         if status == "cancelled":
             # Cancelling still ends at once: unread messages are dropped (ADR 0126).
             self.db.discard_queued_messages(receipt)

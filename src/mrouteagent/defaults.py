@@ -359,11 +359,8 @@ DEFAULT_TOOL_DESCRIPTIONS = {
         "itself: use paths relative to that `cwd` for files inside it and absolute paths for files "
         "outside it, not file contents; a line reference is a hint for where to start, not extracted "
         "text. A succeeded child's final "
-        "message uses only ## Conclusion and ## Evidence — no To do. Each task may optionally specify "
-        "an `agent` parameter (name) to choose which agent runs it; the name is resolved against the "
-        "task's working directory (project agents first, then system agents). If omitted, the task runs "
-        "with the General agent. If the agent is not found or invalid, the entire batch is rejected with "
-        "a list of available agents."
+        "message uses only ## Conclusion and ## Evidence — no To do. Every task runs with the "
+        "General agent (no agent parameter)."
     ),
     "wait": (
         "Wait for all named AgentTasks and return each final result or failure. Pass the whole batch in one "
@@ -431,11 +428,6 @@ TOOL_PARAM_DESCRIPTIONS = {
     ),
     "ids": "AgentTask ids returned by `submit_tasks`; pass all the ids you care about in one call.",
     "timeout_s": WAIT_TIMEOUT_NOTE,
-    "agent": (
-        "Optional agent name for this task. When omitted or empty, the task runs with the General agent. "
-        "The name is resolved against the task's working directory: project agents first, then system agents. "
-        "If the agent is not found or invalid, the entire batch is rejected with a list of available agents."
-    ),
     "id": "One AgentTask id (receipt) returned by `submit_tasks`.",
     "message": (
         "The additional message for the AgentTask, in natural language. It is delivered as a user message "

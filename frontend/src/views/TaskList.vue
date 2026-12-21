@@ -3,9 +3,8 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, listen } from '../api'
 import { t } from '../i18n'
 import { fmtSpeed, fmtTime, promptSectionsText, taskDuration } from '../util'
-import { agentOptions, taskCreateBody, taskFilterQuery } from '../taskAgent'
+import { taskCreateBody, taskFilterQuery } from '../taskAgent'
 import DirPicker from '../components/DirPicker.vue'
-import AgentConfigCard from '../components/AgentConfigCard.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import UiSelect from '../components/UiSelect.vue'
@@ -27,32 +26,15 @@ const size = ref(storedSize())
 const statuses = ['queued', 'running', 'succeeded', 'failed', 'over_limit', 'cancelled']
 const status = ref('')
 const q = ref('')
-const agent = ref('')  // ADR 0116: '', 'main' (the sentinel), or an agent name
 const page = ref(0)
 const data = ref({ total: 0, items: [], counts: {}, default_timeout_s: 1800 })
 const error = ref('')
 const now = ref(Date.now())
 
-// The filter dropdown shares the GET /agents list with the new-task picker.
-const agentItems = ref([])
-const agentChoices = computed(() => agentOptions(agentItems.value, {
-  all: t('tasks.agentAll'), main: t('tasks.agentMain'), mainHint: t('tasks.agentMainHint'),
-  project: t('agentSrcProject'), system: t('agentSrcSystem'), broken: '⚠',
-}))
-async function loadAgents() {
-  try {
-    const cwd = localStorage.getItem('taskCwd') || ''
-    const out = await api.get('/agents' + (cwd ? '?cwd=' + encodeURIComponent(cwd) : ''))
-    agentItems.value = out.items || []
-  } catch {
-    agentItems.value = []
-  }
-}
-
 async function load() {
   try {
     data.value = await api.get('/tasks?' + taskFilterQuery({
-      status: status.value, q: q.value, agent: agent.value, limit: size.value, offset: page.value * size.value,
+      status: status.value, q: q.value, limit: size.value, offset: page.value * size.value,
     }))
     error.value = ''
     // The list shrank under this page (a filter, expired tasks): fall back to the last one.
@@ -67,7 +49,7 @@ function soon(delay = 250) {
   clearTimeout(debounce)
   debounce = setTimeout(load, delay)
 }
-watch([status, q, agent], () => {
+watch([status, q], () => {
   page.value = 0
   soon()
 })
@@ -92,7 +74,6 @@ function goto(n) {
 let stop, tick
 onMounted(() => {
   load()
-  loadAgents()
   stop = listen('/stream', (ev) => ev.type === 'status' && soon(150))
   tick = setInterval(() => (now.value = Date.now()), 1000)
 })
@@ -108,12 +89,6 @@ const allCount = () => Object.values(data.value.counts).reduce((a, b) => a + b, 
 // -- creating a task by hand ---------------------------------------------------
 const form = ref(null)
 const picking = ref(false)
-const formAgents = ref([])
-const formChoices = computed(() => agentOptions(formAgents.value, {
-  all: t('tasks.agentAll'), main: t('tasks.agentMain'), mainHint: t('tasks.agentMainHint'),
-  project: t('agentSrcProject'), system: t('agentSrcSystem'), broken: '⚠',
-}))
-const formConfig = ref(null)  // GET /agents/{name}?slot=task for the chosen agent
 // 四项各自跟随默认：字段一直可编辑，动了哪一项就清掉它的 Follow 标记，
 // 「跟随默认」勾选框只是在四项全跟默认时才勾上（照新建对话弹窗）。
 const formAllFollow = computed(() => {
@@ -134,35 +109,14 @@ function followTaskLimits(on) {
   f.timeoutFollow = on
   f.pctFollow = on
 }
-async function loadFormAgents(cwd) {
-  try {
-    const out = await api.get('/agents' + (cwd ? '?cwd=' + encodeURIComponent(cwd) : ''))
-    formAgents.value = out.items || []
-  } catch {
-    formAgents.value = []
-  }
-}
-watch(() => form.value?.cwd, (cwd) => { if (form.value) loadFormAgents(cwd) })
-watch(() => form.value?.agent, async (name) => {
-  formConfig.value = null
-  if (!form.value || !name || name === 'main') return
-  try {
-    const query = `?cwd=${encodeURIComponent(form.value.cwd)}&slot=task`
-    formConfig.value = await api.get('/agents/' + encodeURIComponent(name) + query)
-  } catch (e) {
-    formConfig.value = { brief: { error: e.message }, config: null }
-  }
-})
 function startNew() {
   let cwd = ''
   try {
     cwd = localStorage.getItem('taskCwd') || ''
   } catch {}
   // 初次打开四项都跟默认，但字段照新建对话弹窗保持可编辑（spec 0118，ADR 0120）。
-  form.value = { instruction: '', cwd, minutes: '', agent: '', model_id: '', steps: '', pct: 85,
+  form.value = { instruction: '', cwd, minutes: '', model_id: '', steps: '', pct: 85,
                  modelFollow: true, stepsFollow: true, timeoutFollow: true, pctFollow: true }
-  formConfig.value = null
-  loadFormAgents(cwd)
   loadFormModels()
 }
 
@@ -235,9 +189,6 @@ async function copyPreview() {
   <div class="card">
     <div class="row" style="margin-bottom: 12px">
       <input v-model="q" :placeholder="t('tasks.search')" style="max-width: 420px" />
-      <select v-model="agent" :title="t('tasks.agentFilter')" style="max-width: 220px">
-        <option v-for="option in agentChoices" :key="option.value" :value="option.value" :title="option.title">{{ option.label }}</option>
-      </select>
       <span class="spacer"></span>
       <button class="ghost" @click="openPreview">{{ t('tasks.promptPreview') }}</button>
       <button @click="startNew">＋ {{ t('tasks.new') }}</button>
@@ -324,55 +275,37 @@ async function copyPreview() {
           <button type="button" class="ghost" @click="picking = true">{{ t('tasks.browse') }}</button>
         </div>
       </label>
-      <!-- 五项一次性配置照新建对话弹窗排：agent 与模型同一行，agent 占 1/3；
-           选了 agent 后四项归它装配，只显示配置卡（spec 0118，ADR 0120）。 -->
-      <div class="row" style="margin-bottom: 14px; align-items: flex-start">
-        <label class="field" :title="t('tasks.agentPickHint')" style="flex: 0 1 33.33%; min-width: 0; margin: 0">
-          <span>{{ t('tasks.agent') }}</span>
-          <select v-model="form.agent">
-            <option v-for="option in formChoices" :key="option.value" :value="option.value" :title="option.title">{{ option.label }}</option>
-          </select>
+      <!-- 一次性配置照新建对话弹窗：模型一行，工具次数、时限、压缩阈值一行（spec 0118，ADR 0120）。
+           任务一律用通用 agent（ADR 0130），不再有 agent 下拉与配置卡。 -->
+      <label class="field" style="margin-bottom: 14px">
+        <span>{{ t('tasks.model') }}</span>
+        <select v-model="form.model_id" @change="form.modelFollow = false">
+          <option value="">{{ t('tasks.modelAuto') }}</option>
+          <option v-for="m in formModels" :key="m.id" :value="m.id">{{ m.label || m.model }}</option>
+        </select>
+      </label>
+      <!-- 工具次数、时限、压缩阈值一行，1:1:2，跟新建对话弹窗同一控件 -->
+      <div class="row limits-row">
+        <label class="field" :title="t('tasks.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('tasks.steps') }}</span>
+          <input type="number" min="0" step="1" v-model.number="form.steps" @input="form.stepsFollow = false" />
         </label>
-        <label v-if="!form.agent || form.agent === 'main'" class="field" style="flex: 1; min-width: 0; margin: 0">
-          <span>{{ t('tasks.model') }}</span>
-          <select v-model="form.model_id" @change="form.modelFollow = false">
-            <option value="">{{ t('tasks.modelAuto') }}</option>
-            <option v-for="m in formModels" :key="m.id" :value="m.id">{{ m.label || m.model }}</option>
-          </select>
+        <label class="field" :title="t('tasks.timeoutHint', { n: Math.round(data.default_timeout_s / 60) })" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('tasks.timeout') }}</span>
+          <input type="number" min="0.1" step="any" v-model.number="form.minutes"
+                 :placeholder="String(Math.round(data.default_timeout_s / 60))" @input="form.timeoutFollow = false" />
+        </label>
+        <label class="field" :title="t('tasks.compactionHint')" style="flex: 2; min-width: 0; margin: 0">
+          <span>{{ t('tasks.compaction') }}</span>
+          <div class="row" style="flex-wrap: nowrap; gap: 8px">
+            <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0" v-model.number="form.pct" @input="form.pctFollow = false" />
+            <output class="limits-pct">{{ form.pct }}%</output>
+          </div>
         </label>
       </div>
-      <template v-if="!form.agent || form.agent === 'main'">
-        <!-- 工具次数、时限、压缩阈值一行，1:1:2，跟新建对话弹窗同一控件 -->
-        <div class="row limits-row">
-          <label class="field" :title="t('tasks.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
-            <span>{{ t('tasks.steps') }}</span>
-            <input type="number" min="0" step="1" v-model.number="form.steps" @input="form.stepsFollow = false" />
-          </label>
-          <label class="field" :title="t('tasks.timeoutHint', { n: Math.round(data.default_timeout_s / 60) })" style="flex: 1; min-width: 0; margin: 0">
-            <span>{{ t('tasks.timeout') }}</span>
-            <input type="number" min="0.1" step="any" v-model.number="form.minutes"
-                   :placeholder="String(Math.round(data.default_timeout_s / 60))" @input="form.timeoutFollow = false" />
-          </label>
-          <label class="field" :title="t('tasks.compactionHint')" style="flex: 2; min-width: 0; margin: 0">
-            <span>{{ t('tasks.compaction') }}</span>
-            <div class="row" style="flex-wrap: nowrap; gap: 8px">
-              <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0" v-model.number="form.pct" @input="form.pctFollow = false" />
-              <output class="limits-pct">{{ form.pct }}%</output>
-            </div>
-          </label>
-        </div>
-        <label class="row limits-follow">
-          <input type="checkbox" :checked="formAllFollow" @change="followTaskLimits($event.target.checked)" />{{ t('tasks.followDefault') }}
-        </label>
-      </template>
-      <template v-else>
-        <p v-if="!formConfig" class="muted small" style="margin: 0 0 8px">{{ t('tasks.agentLoading') }}</p>
-        <template v-else>
-          <p v-if="formConfig.brief?.error" class="error-text small" style="margin: 0 0 8px">{{ formConfig.brief.error }}</p>
-          <AgentConfigCard v-else :config="formConfig.config" />
-        </template>
-        <p class="hint" style="margin: 8px 0 12px">{{ t('tasks.agentConfigHint') }}</p>
-      </template>
+      <label class="row limits-follow">
+        <input type="checkbox" :checked="formAllFollow" @change="followTaskLimits($event.target.checked)" />{{ t('tasks.followDefault') }}
+      </label>
       <p v-if="error" class="error-text">{{ error }}</p>
       <div class="row">
         <span class="spacer"></span>

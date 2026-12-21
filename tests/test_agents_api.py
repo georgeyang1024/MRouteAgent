@@ -122,20 +122,21 @@ def test_agent_name_key_is_a_display_name_and_editable_through_the_api(client):
 
 def test_detail_returns_every_key_with_source_and_inactive_marks(client):
     sys_file(client, "reviewer", "description: 只读评审者\nschedules: true\nmcp: []\n")
-    out = client.get("/api/agents/reviewer", params={"slot": "task"}).json()
-    assert out["name"] == "reviewer" and out["slot"] == "task"
+    out = client.get("/api/agents/reviewer", params={"slot": "assistant"}).json()
+    assert out["name"] == "reviewer" and out["slot"] == "assistant"
     keys = out["config"]["keys"]
     assert keys["description"] == {"value": "只读评审者", "source": "agent", "active": True}
     assert keys["skills"]["source"] == "system"  # not defined by the agent
     assert keys["mcp"]["value"] == [] and keys["mcp"]["source"] == "agent"
-    assert keys["schedules"]["active"] is False  # 任务位置硬限制
+    assert keys["schedules"]["active"] is False  # 值守位置硬限制
     assert out["config"]["warnings"]
-    assert out["system_config"]["page"] == agents.SLOT_PAGES["task"]
+    assert out["system_config"]["page"] == agents.SLOT_PAGES["assistant"]
     assert out["system_config"]["prompt"]  # 未定义 prompt 的行要显示系统模板前段
-    assert {item["key"] for item in out["scenario_limits"]} == {"schedules", "subagents", "vision"}
+    assert {item["key"] for item in out["scenario_limits"]} == {"schedules", "vision"}
     assert out["brief"]["status"] == "ok"
     assert client.get("/api/agents/ghost").status_code == 404
     assert client.get("/api/agents/reviewer", params={"slot": "nope"}).status_code == 400
+    assert client.get("/api/agents/reviewer", params={"slot": "task"}).status_code == 400  # ADR 0130
 
 
 def test_detail_of_prompt_file_agent_reports_error(client):

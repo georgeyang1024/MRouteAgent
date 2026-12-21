@@ -467,12 +467,16 @@ class TaskIn(BaseModel):
     instruction: str
     cwd: str
     timeout_s: float | None = None
-    agent: str = ""  # ADR 0116: empty = main agent; a name overrides the task's settings
+    # Every AgentTask uses the General agent (ADR 0130): no agent field.
     # The panel's new-task dialog one-off overrides (spec 0118, ADR 0120):
     # a field left out follows the task defaults. The MCP path passes none.
     model_id: int | None = None
     max_steps: int | None = None
     compaction_threshold: float | None = None
+
+
+class TaskModelIn(BaseModel):
+    model_id: int
 
 
 class MessageIn(BaseModel):
@@ -925,7 +929,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     def _agent_session(slot: str, name: str, here: str) -> dict:
         session = {"cwd": here, "agent": name, "source": "chat", "caller": "", "ext_source": "",
-                   "mode": "task" if slot == "task" else "chat"}
+                   "mode": "chat"}
         if slot == "integration":
             session["ext_source"] = "api"  # 只用于选位置，不发消息
         elif slot == "assistant":
@@ -1099,7 +1103,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # A preview composes without touching a session's stored snapshot:
         # the panel is showing what would be sent, not changing a conversation.
         prompt = state.agent.session_system_prompt(
-            None, "task" if slot == "task" else "chat", here, [],
+            None, "chat", here, [],
             turn_options(db, session, settings, cfg), assembled=cfg)
         return {"name": name, "slot": slot, "cwd": here,
                 "system_prompt": prompt, "tools": [], "tool_definitions": "[]",
@@ -2073,30 +2077,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     # conclusion never changes it and has no status of its own (ADR 0101, 0103).
 
     @api.get("/tasks")
-    def list_tasks(status: str = "", q: str = "", agent: str = "", limit: int = 50, offset: int = 0):
+    def list_tasks(status: str = "", q: str = "", limit: int = 50, offset: int = 0):
         """Tasks submitted over MCP. Chat turns are tasks too, but they are shown in their sessions.
 
-        `agent` filters by the agent recorded on the turn (ADR 0116 §6): empty
-        is every task, ``main`` means the main agent (empty ``tasks.agent``),
-        any other value matches that name exactly. An unknown or deleted agent
-        name simply matches nothing; a syntactically illegal name is a 400.
-        The filter is echoed in the response so the caller can see what was
-        applied even when nothing matched.
-        """
-        agent = (agent or "").strip()
-        if agent and agent != "main":
-            problem = agents.name_problem(agent)
-            if problem:
-                raise HTTPException(400, f"agent <{agent}> 不合规：{problem}")
+        Every AgentTask runs under the General agent (ADR 0130): there is no
+        agent filter or agent column on this list."""
         where, params = ["mode = 'task'"], []
         if status:
             where.append("status = ?")
             params.append(status)
-        if agent == "main":
-            where.append("agent = ''")
-        elif agent:
-            where.append("agent = ?")
-            params.append(agent)
         for word in q.split():  # every word must appear somewhere in the task
             where.append("(instruction LIKE ? OR id LIKE ? OR caller LIKE ? OR cwd LIKE ? "
                          "OR IFNULL(result, '') LIKE ? OR IFNULL(error, '') LIKE ?)")
@@ -2104,7 +2093,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         clause = "WHERE " + " AND ".join(where)
         total = db.one(f"SELECT COUNT(*) AS n FROM tasks {clause}", params)["n"]
         rows = db.all(
-            f"SELECT id, substr(instruction, 1, 300) AS instruction, cwd, caller, agent, status, created_at, "
+            f"SELECT id, substr(instruction, 1, 300) AS instruction, cwd, caller, status, created_at, "
             f"started_at, finished_at, models, rounds, tool_calls, prompt_tokens, completion_tokens, timeout_s, gen_ms, context_tokens, context_window "
             f"FROM tasks {clause} ORDER BY created_at DESC LIMIT ? OFFSET ?",
             [*params, max(1, min(limit, 200)), max(0, offset)],
@@ -2113,7 +2102,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             r["models"] = json.loads(r["models"])
         counts = {r["status"]: r["n"] for r in db.all(
             "SELECT status, COUNT(*) AS n FROM tasks WHERE mode = 'task' GROUP BY status")}
-        return {"total": total, "items": rows, "counts": counts, "agent_filter": agent,
+        return {"total": total, "items": rows, "counts": counts,
                 "default_timeout_s": db.get_setting("task_timeout_s")}
 
     def _stats_payload(start: str = "", end: str = "", model: str = "", date: str = "") -> dict:
@@ -2131,7 +2120,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         items = views["items"]
         total = {key: sum(r[key] for r in items)
                  for key in ("prompt_tokens", "completion_tokens", "total_tokens", "calls",
-                             "gen_ms", "timed_tokens", "exchanges")}
+                             "gen_ms", "timed_tokens", "exchanges", "cached_tokens")}
         # the estimated bill: None when nothing in range has a price
         costs = [r["cost"] for r in items if r["cost"] is not None]
         total["cost"] = sum(costs) if costs else None
@@ -2173,23 +2162,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     @api.post("/tasks")
     async def create_task(body: TaskIn):
         """A task created in the panel: same thing as an MCP submit, by a person.
-
-        A selected agent is resolved against the task's working directory here,
-        before anything is created: a missing or invalid one is a 400 listing
-        the available agents (ADR 0116 §6/§7) instead of a task that fails on
-        its first turn. An agent owns the task's time limit, so `timeout_s` is
-        ignored (not stored) whenever an agent is selected.
-        """
+        Every AgentTask uses the General agent (ADR 0130), so `timeout_s` is
+        always applied (never ignored for an agent)."""
         instruction = body.instruction.strip()
         cwd = os.path.abspath(os.path.expanduser(local_cwd(body.cwd.strip()))) if body.cwd.strip() else ""
         if not instruction:
             raise HTTPException(400, "the instruction is empty")
         if not os.path.isdir(cwd):
             raise HTTPException(400, f"not a directory: {cwd or '(empty)'}")
-        agent = (body.agent or "").strip()[:64]
-        if agent:
-            _agent_definition(cwd, agent)  # 400 with the available names when unusable
-        timeout_s = None if agent else body.timeout_s
+        timeout_s = body.timeout_s
         if timeout_s is not None and timeout_s <= 0:
             raise HTTPException(400, "the time limit must be greater than 0")
         if body.model_id is not None and (body.model_id <= 0 or not db.get_model(body.model_id)):
@@ -2200,7 +2181,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if threshold is not None and not COMPACTION_THRESHOLD_MIN <= threshold <= COMPACTION_THRESHOLD_MAX:
             raise HTTPException(400, f"the compaction threshold must be between "
                                      f"{COMPACTION_THRESHOLD_MIN} and {COMPACTION_THRESHOLD_MAX}")
-        return {"id": state.tasks.submit(instruction, cwd, "panel", timeout_s, source="panel", agent=agent,
+        return {"id": state.tasks.submit(instruction, cwd, "panel", timeout_s, source="panel",
                                         model_id=body.model_id, max_steps=body.max_steps,
                                         compaction_threshold=threshold)}
 
@@ -2211,11 +2192,6 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         task["models"] = json.loads(task["models"])
         task["attachments"] = _attachments_out(task.get("attachments"))  # as the session detail gives them
         task["agent"] = task.get("agent") or ""
-        # The agent this turn actually ran under, as the detail table shows it
-        # (ADR 0116 §6): icon, status and the reason when its file is gone.
-        # General agent has no brief at all, so it can never be mistaken for a
-        # broken one.
-        task["agent_brief"] = _agent_brief(task["cwd"], task["agent"]) if task["agent"] else None
         return task
 
     @api.get("/tasks/{task_id}")
@@ -2252,6 +2228,24 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         _task(task_id)
         state.tasks.cancel(task_id)
         return {"ok": True}
+
+    @api.post("/tasks/{task_id}/model")
+    async def switch_task_model(task_id: str, body: TaskModelIn):
+        """Switch a queued or running AgentTask to another model (ADR 0132)."""
+        task = _task(task_id)
+        if (task.get("mode") or "task") != "task":
+            raise HTTPException(409, "only an AgentTask can switch its model")
+        if task["status"] not in ("queued", "running"):
+            raise HTTPException(409, "only a queued or running AgentTask can switch its model")
+        model = db.get_model(body.model_id)
+        if model is None:
+            raise HTTPException(404, "model not found")
+        if not model["enabled"] or not model["provider_enabled"]:
+            raise HTTPException(400, "the model is disabled")
+        db.update_session(task["session_id"], model_id=model["id"], auto_order=None)
+        if task["status"] == "running":
+            state.agent.request_model_switch(task_id, model["id"])
+        return {"ok": True, "model_id": model["id"], "model": model_label(model)}
 
     def _live_receipts(key: str) -> list[tuple[str, str]]:
         """这个流键下正在 running 的任务（任务 id, 会话 id）：任务流看自己，
