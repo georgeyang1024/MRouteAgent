@@ -20,6 +20,7 @@ from .assistant import ASSISTANT_CALLER
 from .defaults import CONCLUSION_PROMPT, MAIN_AGENT_NAME, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
 from . import files, skills, project_mcp, scratch
 from . import agents, computers, computer_transport
+
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
 from . import activity, runclock
@@ -541,12 +542,12 @@ class TaskManager:
 
     # -- caller-facing operations --------------------------------------------
     def submit(self, instruction: str, cwd: str, caller: str = "", timeout_s: float | None = None,
-               source: str = "mcp", agent: str | None = None, model_id: int | None = None,
-               max_steps: int | None = None, compaction_threshold: float | None = None) -> str:
+               source: str = "mcp", model_id: int | None = None,
+               max_steps: int | None = None, compaction_threshold: float | None = None,
+               computer: str = "") -> str:
         """A stand-alone task, from MCP or from the panel: a new session with this one turn.
-        `timeout_s` overrides the default time limit for this task only. An
-        `agent` names the agent this turn runs under (ADR 0116): a selected
-        agent owns the time limit, so callers pass no `timeout_s` with it.
+        `timeout_s` overrides the default time limit for this task only.
+        Every AgentTask runs under the General agent (ADR 0133).
         The panel's new-task dialog can also pin a model and set the step
         limit and the compaction threshold (spec 0118, ADR 0120): the model
         lands on the task session, the two limits in its options; a field
@@ -560,7 +561,8 @@ class TaskManager:
                                          options=json.dumps(overrides) if overrides else None)
         if model_id:
             self.db.update_session(session_id, model_id=model_id)
-        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s, agent=agent)
+        meta = {"computer_id": computer} if computer else None
+        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s, meta=meta)
 
     def new_session_switches(self, cwd: str = "", source: str = "chat") -> dict:
         """The switches a new conversation starts with: the panel's system
@@ -790,10 +792,10 @@ class TaskManager:
 
     def _enqueue(self, session_id: str, instruction: str, cwd: str, caller: str, mode: str,
                  timeout_s: float | None = None, attachments: list[str] | None = None, on_created=None,
-                 meta: dict | None = None, agent: str | None = None) -> str:
+                 meta: dict | None = None) -> str:
         receipt = "rcpt_" + secrets.token_hex(8)
         self.db.insert_task(receipt, instruction, cwd, caller, session_id, mode, timeout_s,
-                            attachments=attachments, meta=meta, agent=agent)
+                            attachments=attachments, meta=meta)
         if on_created is not None:
             on_created(receipt)
         self._session_of[receipt] = session_id
@@ -1103,8 +1105,8 @@ class TaskManager:
         receipts in batch order.
 
         `parent` is the turn that started the batch, absent for an MCP caller.
-        The tasks run in task mode in a delegated session. Delegation can
-        continue if the selected agent has `subagents: true` (ADR 0116)."""
+        The tasks run in task mode in a delegated session, always under the
+        General agent (ADR 0133)."""
         receipts = ["rcpt_" + secrets.token_hex(8) for _ in specs]
         source = "subtask" if parent else "mcp"
         # ADR 0122：群成员委派出去的子任务带上群归属，结束时结论回流群时间线。
@@ -1119,9 +1121,9 @@ class TaskManager:
             session_id = self.create_session(cwd, source=source, caller=caller,
                                              title=_title(spec["description"] or spec["prompt"]))
             depends_on = [{"index": d, "id": receipts[d]} for d in spec["depends_on"]]
-            agent = spec.get("agent", "")  # empty string = main agent (not inherited from parent)
+            # Every AgentTask runs under the General agent (ADR 0133): no agent on the row.
             self.db.insert_task(receipt, spec["prompt"], cwd, caller, session_id, "task",
-                                None, depends_on, meta=child_meta, agent=agent)
+                                None, depends_on, meta=child_meta, agent="")
             self._session_of[receipt] = session_id
             self._publish(self.db.add_event(receipt, "status", {"status": "queued"}))
             if parent:
@@ -1638,6 +1640,10 @@ class TaskManager:
             meta = {}
         if isinstance(meta, dict) and meta.get("computer_remote"):
             return ""
+        if (task.get("mode") or "task") == "task":
+            # Task-level binding (ADR 0134 revision): AgentTasks always run under
+            # the General agent, so their computer comes from the task itself.
+            return str((meta.get("computer_id") if isinstance(meta, dict) else "") or "")
         selected = getattr(self.agent, "_selected_agent", None)
         if callable(selected):
             slot, name = selected(session, task)
@@ -1733,6 +1739,16 @@ class TaskManager:
                              reopen_unread=False)
             return
         try:
+            meta = json.loads(task.get("meta") or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        if isinstance(meta, dict) and meta.get("computer_remote"):
+            payload = meta.get("computer_payload") if isinstance(meta.get("computer_payload"), dict) else {}
+            backend = str(payload.get("backend") or "mrouteagent")
+            if backend != "mrouteagent":
+                await self._run_computer_backend(receipt, task, meta, payload, backend, limit)
+                return
+        try:
             coro = self.agent.run(task, lambda type_, data: self.emit(receipt, type_, data),
                                   time_limit=limit, clock=clock, resume=reopened)
             if clock is not None:
@@ -1761,6 +1777,52 @@ class TaskManager:
             self._finish(receipt, "failed", error=f"Internal error: {type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
         else:
             self._finish(receipt, "succeeded", result=result)
+
+    async def _run_computer_backend(self, receipt: str, task: dict, meta: dict, payload: dict,
+                                    backend: str, limit: float) -> None:
+        """Run a remote computer turn through a node-local CLI backend (ADR 0134)."""
+        from . import computer_backends, computer_transport
+        ws = meta.get("computer_workspace") if isinstance(meta.get("computer_workspace"), dict) else {}
+        context = payload.get("context") if isinstance(payload.get("context"), list) else []
+        agent_def = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
+        spec = computer_backends.BackendSpec(
+            backend=backend, cwd=str(ws.get("cwd") or task.get("cwd") or ""),
+            inputs_dir=str(ws.get("inputs_dir") or ""), outputs_dir=str(ws.get("outputs_dir") or ""),
+            instruction=task.get("instruction") or "", context=context,
+            extra_system=str(payload.get("extra_system") or ""), agent_def=agent_def,
+            deadline_s=limit if limit > 0 else None, task_id=receipt)
+
+        def merge_meta(**updates) -> None:
+            try:
+                current = json.loads(self.db.get_task(receipt).get("meta") or "{}")
+            except (TypeError, ValueError):
+                current = {}
+            if not isinstance(current, dict):
+                current = {}
+            current.update(updates)
+            self.db.update_task(receipt, meta=json.dumps(current, ensure_ascii=False))
+
+        try:
+            res = await computer_backends.run(spec, computer_transport.BACKEND_PROCS)
+        except asyncio.CancelledError:
+            computer_backends.cancel(receipt, computer_transport.BACKEND_PROCS)
+            merge_meta(computer_error_code="cancelled")
+            self.emit(receipt, "status", {"status": "cancelled"})
+            raise
+        status = ("succeeded" if res.ok else
+                  "over_limit" if res.error_code == "timeout" else
+                  "cancelled" if res.error_code == "cancelled" else "failed")
+        stats = {k: int(res.stats.get(k) or 0) for k in
+                 ("rounds", "tool_calls", "prompt_tokens", "completion_tokens")}
+        self.db.update_task(
+            receipt, status=status, result=res.result if res.ok else None,
+            error=res.error or None, finished_at=time.time(),
+            rounds=stats["rounds"], tool_calls=stats["tool_calls"],
+            prompt_tokens=stats["prompt_tokens"], completion_tokens=stats["completion_tokens"])
+        merge_meta(computer_error_code="" if res.ok else res.error_code,
+                   computer_stats=stats, computer_warnings=res.warnings,
+                   computer_backend=backend)
+        self.emit(receipt, "status", {"status": status})
 
     def _wrap_up_grace(self) -> float:
         """How long after its time limit a turn may still run before the hard
@@ -1811,6 +1873,9 @@ class TaskManager:
         task = self.db.get_task(receipt)
         if task is None:
             return
+        clear_switch = getattr(self.agent, "clear_model_switch", None)
+        if clear_switch is not None:
+            clear_switch(receipt)
         if status == "cancelled":
             # Cancelling still ends at once: unread messages are dropped (ADR 0126).
             self.db.discard_queued_messages(receipt)

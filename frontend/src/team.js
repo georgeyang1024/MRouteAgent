@@ -137,6 +137,7 @@ export function teamRunByMessage(state, members, labels) {
     const info = bySid.get(m.session_id)
     return { name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.display_name || m.agent || general),
       icon: info?.icon || '🤖', computer: info?.computer || m.computer || null }
+
   }
   const out = new Map()
   for (const item of s.queue || []) {
@@ -200,6 +201,7 @@ export function teamRunningMembers(state, members, labels) {
       name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.agent ? (m.display_name || m.name || m.agent) : general),
       icon: info?.icon || m.icon || '🤖',
       computer: info?.computer || m.computer || null,
+
       tail: tails[m.session_id] || { content: '', reasoning: '' },
     })
   }

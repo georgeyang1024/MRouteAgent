@@ -1,7 +1,6 @@
 // 多电脑（ADR 0130 / 规格 0130 票 08）表单与展示的纯函数；node --test 直接测。
 
-export const P0_BACKENDS = ['mrouteagent']
-export const ALL_BACKENDS = ['mrouteagent', 'codex', 'claude', 'dsh', 'pi']
+export const ALL_BACKENDS = ['mrouteagent', 'dsh', 'pi', 'opencode', 'claude', 'codex']
 export const COMPUTER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
 
 /** 令牌输入为空或带掩码（• / …）表示不改已保存的令牌（规格 AC2）。 */
@@ -19,7 +18,7 @@ export function validateComputerForm(form, editing = false) {
   if (!String(f.name || '').trim()) return 'computers.errors.name'
   if (String(f.name || '').trim().length > 64) return 'computers.errors.name'
   const backend = String(f.backend || 'mrouteagent')
-  if (!P0_BACKENDS.includes(backend)) return 'computers.errors.backend'
+  if (!ALL_BACKENDS.includes(backend)) return 'computers.errors.backend'
   const rawUrl = String(f.url || '').trim()
   let url
   try {
@@ -95,6 +94,12 @@ export function outputUrl(taskId, name) {
 }
 
 export function backendLabel(backend, labels = {}) {
-  if (P0_BACKENDS.includes(backend)) return labels.mrouteagent || 'mrouteagent'
-  return (labels[backend] || backend) + (labels.later ? `（${labels.later}）` : '')
+  return labels[backend] || backend
+}
+
+/** Why a backend cannot be selected on this node / connected computer. */
+export function backendUnavailableReason(backend, supported = ALL_BACKENDS) {
+  if (supported.includes(backend)) return ''
+  if (backend === 'claude') return 'notInstalled'
+  return 'notDetected'
 }

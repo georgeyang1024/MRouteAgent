@@ -54,6 +54,12 @@ function money(v) {
   return sym.value + v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 const total = computed(() => data.value.total || {})
+// Cached prompt tokens are split out of the input tokens (ADR 0131): the
+// input figure is the uncached part, cached input is shown separately.
+const cachedOf = (r) => Math.min(Number(r?.cached_tokens) || 0, Number(r?.prompt_tokens) || 0)
+const uncachedOf = (r) => Math.max(0, (Number(r?.prompt_tokens) || 0) - cachedOf(r))
+const totalCached = computed(() => Number(total.value.cached_tokens) || 0)
+const totalUncached = computed(() => Math.max(0, (Number(total.value.prompt_tokens) || 0) - totalCached.value))
 
 // -- daily chart geometry ----------------------------------------------------
 const PLOT = { w: 900, h: 168, left: 54, right: 8, top: 10, bottom: 22 }
@@ -73,7 +79,7 @@ const days = computed(() => {
   const d = new Date(rows[0].date + 'T00:00:00')
   while (d <= last) {
     const key = dayKey(d)
-    out.push(at.get(key) || { date: key, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, calls: 0, cost: null })
+    out.push(at.get(key) || { date: key, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, total_tokens: 0, calls: 0, cost: null })
     d.setDate(d.getDate() + 1)
   }
   return out
@@ -119,9 +125,13 @@ const tokenChart = computed(() => {
   const ax = axis(Math.max(0, ...rows.map((r) => r.total_tokens || 0)))
   const bars = rows.map((r) => {
     const { x, w } = column(r)
-    const inH = ((r.prompt_tokens || 0) / ax.top) * inner.h
+    const base = PLOT.top + inner.h
+    const cacheH = (cachedOf(r) / ax.top) * inner.h
+    const inH = ((uncachedOf(r)) / ax.top) * inner.h
     const outH = ((r.completion_tokens || 0) / ax.top) * inner.h
-    return { date: r.date, x, w, inY: PLOT.top + inner.h - inH, inH, outY: PLOT.top + inner.h - inH - outH, outH, r }
+    // Bottom to top: input (blue), cached input (dark green), output.
+    return { date: r.date, x, w, inY: base - inH, inH, cacheY: base - inH - cacheH, cacheH,
+             outY: base - inH - cacheH - outH, outH, r }
   })
   return { ax, bars, ticks: ax.ticks.map((v) => ({ v, y: PLOT.top + inner.h - (v / ax.top) * inner.h })) }
 })
@@ -173,7 +183,10 @@ const modelRows = computed(() => {
   const max = Math.max(0, ...rows.map((r) => r.total_tokens || 0))
   return rows.map((r) => ({
     ...r,
-    inPct: max ? ((r.prompt_tokens || 0) / max) * 100 : 0,
+    cached_tokens: cachedOf(r),
+    uncached_tokens: uncachedOf(r),
+    cachePct: max ? (cachedOf(r) / max) * 100 : 0,
+    inPct: max ? (uncachedOf(r) / max) * 100 : 0,
     outPct: max ? ((r.completion_tokens || 0) / max) * 100 : 0,
   }))
 })
@@ -198,7 +211,8 @@ const arrow = (key) => (modelSort.value.key === key ? (modelSort.value.dir === '
 // flips the direction, another column starts numbers descending, and missing
 // values stay last whichever way the column is sorted.
 const DATE_COLUMNS = [['date', 'stats.date'], ['calls', 'stats.calls'], ['exchanges', 'stats.exchanges'],
-  ['prompt_tokens', 'stats.tokIn'], ['completion_tokens', 'stats.tokOut'], ['cost', 'stats.cost'],
+  ['uncached_tokens', 'stats.tokIn'], ['cached_tokens', 'stats.tokCached'],
+  ['completion_tokens', 'stats.tokOut'], ['cost', 'stats.cost'],
   ['total_tokens', 'stats.tokTotal']]
 const dateSort = ref({ key: 'date', dir: 'desc' })
 function setDateSort(key) {
@@ -219,6 +233,8 @@ const modelTable = computed(() => {
   // no number and sort last, whichever way the table is sorted.
   const rows = (data.value.by_model || []).map((r) => ({
     ...r,
+    cached_tokens: cachedOf(r),
+    uncached_tokens: uncachedOf(r),
     // 沟通次数（ADR 0063）：没有就是 0，照常参与排序。
     exchanges: r.exchanges || 0,
     tps: (r.timed_tokens || 0) > 0 && (r.gen_ms || 0) > 0
@@ -257,7 +273,8 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 
     <div class="row stats-totals">
       <span class="total"><i><UiIcon name="repeat" :size="14" /></i><span>{{ t('stats.calls') }}</span><b>{{ num(total.calls) }}</b></span>
-      <span class="total"><i><UiIcon name="arrow-down" :size="14" /></i><span>{{ t('stats.tokIn') }}</span><b>{{ num(total.prompt_tokens) }}</b></span>
+      <span class="total"><i><UiIcon name="arrow-down" :size="14" /></i><span>{{ t('stats.tokIn') }}</span><b>{{ num(totalUncached) }}</b></span>
+      <span class="total"><i><UiIcon name="arrow-down" :size="14" /></i><span>{{ t('stats.tokCached') }}</span><b>{{ num(totalCached) }}</b></span>
       <span class="total"><i><UiIcon name="arrow-up" :size="14" /></i><span>{{ t('stats.tokOut') }}</span><b>{{ num(total.completion_tokens) }}</b></span>
       <span class="total"><i><UiIcon name="coins" :size="14" /></i><span>{{ t('stats.cost') }}</span><b>{{ money(total.cost) }}</b></span>
       <span class="total"><i><UiIcon name="chart" :size="14" /></i><span>{{ t('stats.tokTotal') }}</span><b>{{ num(total.total_tokens) }}</b></span>
@@ -274,10 +291,13 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
       </g>
       <g v-for="b in tokenChart.bars" :key="b.date">
         <rect class="tok-in" :x="b.x" :y="b.inY" :width="b.w" :height="b.inH">
-          <title>{{ b.date }} · {{ t('stats.tokIn') }} {{ num(b.r.prompt_tokens) }} / {{ t('stats.tokOut') }} {{ num(b.r.completion_tokens) }} tok</title>
+          <title>{{ b.date }} · {{ t('stats.tokIn') }} {{ num(uncachedOf(b.r)) }} / {{ t('stats.tokCached') }} {{ num(cachedOf(b.r)) }} / {{ t('stats.tokOut') }} {{ num(b.r.completion_tokens) }} tok</title>
+        </rect>
+        <rect class="tok-cache" :x="b.x" :y="b.cacheY" :width="b.w" :height="b.cacheH">
+          <title>{{ b.date }} · {{ t('stats.tokIn') }} {{ num(uncachedOf(b.r)) }} / {{ t('stats.tokCached') }} {{ num(cachedOf(b.r)) }} / {{ t('stats.tokOut') }} {{ num(b.r.completion_tokens) }} tok</title>
         </rect>
         <rect class="tok-out" :x="b.x" :y="b.outY" :width="b.w" :height="b.outH">
-          <title>{{ b.date }} · {{ t('stats.tokIn') }} {{ num(b.r.prompt_tokens) }} / {{ t('stats.tokOut') }} {{ num(b.r.completion_tokens) }} tok</title>
+          <title>{{ b.date }} · {{ t('stats.tokIn') }} {{ num(uncachedOf(b.r)) }} / {{ t('stats.tokCached') }} {{ num(cachedOf(b.r)) }} / {{ t('stats.tokOut') }} {{ num(b.r.completion_tokens) }} tok</title>
         </rect>
       </g>
       <line class="axis" :x1="PLOT.left" :x2="PLOT.w - PLOT.right" :y1="PLOT.top + inner.h" :y2="PLOT.top + inner.h" />
@@ -285,6 +305,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
     </svg>
     <p v-if="days.length" class="hint stats-legend">
       <span class="key"><i class="sw sw-in"></i><UiIcon name="arrow-down" :size="12" /> {{ t('stats.tokIn') }}</span>
+      <span class="key"><i class="sw sw-cache"></i><UiIcon name="arrow-down" :size="12" /> {{ t('stats.tokCached') }}</span>
       <span class="key"><i class="sw sw-out"></i><UiIcon name="arrow-up" :size="12" /> {{ t('stats.tokOut') }}</span>
       <span class="muted small">· {{ t('stats.days', { n: days.length }) }}</span>
     </p>
@@ -329,7 +350,8 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
       <div v-for="r in modelRows" :key="r.model" class="mb-row">
         <span class="mb-name mono" :title="r.model">{{ r.model }}</span>
         <span class="mb-bar">
-          <span class="mb-in" :style="{ width: r.inPct + '%' }" :title="`${t('stats.tokIn')} ${num(r.prompt_tokens)}`"></span>
+          <span class="mb-in" :style="{ width: r.inPct + '%' }" :title="`${t('stats.tokIn')} ${num(r.uncached_tokens)}`"></span>
+          <span class="mb-cache" :style="{ width: r.cachePct + '%' }" :title="`${t('stats.tokCached')} ${num(r.cached_tokens)}`"></span>
           <span class="mb-out" :style="{ width: r.outPct + '%' }" :title="`${t('stats.tokOut')} ${num(r.completion_tokens)}`"></span>
         </span>
         <span class="mb-num">{{ fmtK(r.total_tokens) }} tok · <UiIcon name="repeat" :size="12" /> {{ num(r.calls) }}</span>
@@ -359,7 +381,8 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
             </td>
             <td>{{ num(r.calls) }}</td>
             <td>{{ num(r.exchanges) }}</td>
-            <td>{{ num(r.prompt_tokens) }}</td>
+            <td>{{ num(r.uncached_tokens) }}</td>
+            <td>{{ num(r.cached_tokens) }}</td>
             <td>{{ num(r.completion_tokens) }}</td>
             <td class="cost-cell nowrap">
               <span class="cost-meter">
@@ -368,8 +391,9 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
               </span>
             </td>
             <td class="date-token-cell">
-              <span class="date-token-bar" :title="`${t('stats.tokIn')} ${num(r.prompt_tokens)} · ${t('stats.tokOut')} ${num(r.completion_tokens)}`">
+              <span class="date-token-bar" :title="`${t('stats.tokIn')} ${num(r.uncached_tokens)} · ${t('stats.tokCached')} ${num(r.cached_tokens)} · ${t('stats.tokOut')} ${num(r.completion_tokens)}`">
                 <span class="mb-in" :style="{ width: r.inPct + '%' }"></span>
+                <span class="mb-cache" :style="{ width: r.cachePct + '%' }"></span>
                 <span class="mb-out" :style="{ width: r.outPct + '%' }"></span>
               </span>
               <span class="date-token-num">{{ num(r.total_tokens) }}</span>
@@ -392,7 +416,8 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
             <th class="sortable" :class="{ on: modelSort.key === 'exchanges' }" @click="setModelSort('exchanges')">{{ t('stats.exchanges') + arrow('exchanges') }}</th>
             <th class="sortable" :class="{ on: modelSort.key === 'delivery_ms' }" @click="setModelSort('delivery_ms')">{{ t('stats.deliveryAvg') + arrow('delivery_ms') }}</th>
             <th class="sortable" :class="{ on: modelSort.key === 'tps' }" @click="setModelSort('tps')">{{ t('stats.tokSpeed') + arrow('tps') }}</th>
-            <th class="sortable" :class="{ on: modelSort.key === 'prompt_tokens' }" @click="setModelSort('prompt_tokens')">{{ t('stats.tokIn') + arrow('prompt_tokens') }}</th>
+            <th class="sortable" :class="{ on: modelSort.key === 'uncached_tokens' }" @click="setModelSort('uncached_tokens')">{{ t('stats.tokIn') + arrow('uncached_tokens') }}</th>
+            <th class="sortable" :class="{ on: modelSort.key === 'cached_tokens' }" @click="setModelSort('cached_tokens')">{{ t('stats.tokCached') + arrow('cached_tokens') }}</th>
             <th class="sortable" :class="{ on: modelSort.key === 'completion_tokens' }" @click="setModelSort('completion_tokens')">{{ t('stats.tokOut') + arrow('completion_tokens') }}</th>
             <th class="sortable" :class="{ on: modelSort.key === 'cost' }" @click="setModelSort('cost')">{{ t('stats.cost') + arrow('cost') }}</th>
             <th class="sortable" :class="{ on: modelSort.key === 'total_tokens' }" @click="setModelSort('total_tokens')">{{ t('stats.tokTotal') + arrow('total_tokens') }}</th>
@@ -405,7 +430,8 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
             <td>{{ num(r.exchanges) }}</td>
             <td class="nowrap">{{ delivery(r) }}</td>
             <td class="nowrap">{{ speed(r) }}</td>
-            <td>{{ num(r.prompt_tokens) }}</td>
+            <td>{{ num(r.uncached_tokens) }}</td>
+            <td>{{ num(r.cached_tokens) }}</td>
             <td>{{ num(r.completion_tokens) }}</td>
             <td class="nowrap">{{ money(r.cost) }}</td>
             <td>{{ num(r.total_tokens) }}</td>
@@ -435,6 +461,7 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 .chart .axis { stroke: var(--border); stroke-width: 1.5; }
 .chart .ylab { fill: var(--muted); font-size: 11px; text-anchor: end; }
 .chart .xlab { fill: var(--muted); font-size: 11px; text-anchor: middle; }
+.tok-cache { fill: var(--cache-input); }
 .tok-in { fill: var(--info); }
 .tok-out { fill: var(--ok); }
 .calls { fill: var(--accent); }
@@ -445,12 +472,14 @@ const delivery = (r) => (r.delivery_ms == null ? '—'
 .hint .key { display: inline-flex; align-items: center; gap: 5px; }
 .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
 .sw-in { background: var(--info); }
+.sw-cache { background: var(--cache-input); }
 .sw-out { background: var(--ok); }
 
 .modelbars { display: flex; flex-direction: column; gap: 8px; }
 .mb-row { display: grid; grid-template-columns: minmax(120px, 24%) 1fr max-content; gap: 10px; align-items: center; }
 .mb-name { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mb-bar { display: flex; height: 14px; border-radius: 3px; background: var(--code-bg); overflow: hidden; }
+.mb-cache { background: var(--cache-input); }
 .mb-in { background: var(--info); }
 .mb-out { background: var(--ok); }
 .mb-num { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }

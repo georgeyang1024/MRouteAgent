@@ -24,8 +24,7 @@ from . import agents, skills
 from .defaults import DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, TASK_COMPACTION_THRESHOLD
 from . import llm  # noqa: F401  (kept for callers that patch module constants in tests)
 
-BACKENDS = ("mrouteagent", "codex", "claude", "dsh", "pi")
-P0_BACKENDS = ("mrouteagent",)
+BACKENDS = ("mrouteagent", "dsh", "pi", "opencode", "claude", "codex")
 ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}\Z")
 RESERVED_IDS = {"local"}
 STATUSES = ("unknown", "online", "offline", "unauthorized", "incompatible", "error", "disabled")
@@ -34,6 +33,12 @@ OUTPUT_RETENTION_DAYS = 7
 
 class ComputerConflict(ValueError):
     """A duplicate computer id or normalized URL."""
+
+
+def P0_BACKENDS(db=None) -> list[str]:
+    """Backends declared by this node (ADR 0134); lazy import avoids a cycle."""
+    from . import computer_backends
+    return computer_backends.node_backends(db)
 
 
 def instance_id(db) -> str:
@@ -157,10 +162,8 @@ def _clean_name(value: Any) -> str:
 
 def _clean_backend(value: Any) -> str:
     backend = "mrouteagent" if value in (None, "") else str(value).strip().lower()
-    if backend not in P0_BACKENDS:
-        if backend in BACKENDS:
-            raise ValueError(f"后端 {backend} 后续支持（当前仅支持 mrouteagent）")
-        raise ValueError(f"不支持的后端：{backend}（当前仅支持 mrouteagent）")
+    if backend not in BACKENDS:
+        raise ValueError(f"不支持的后端：{backend}（可选：{'/'.join(BACKENDS)}）")
     return backend
 
 

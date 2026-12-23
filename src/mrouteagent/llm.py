@@ -14,11 +14,13 @@ from dataclasses import dataclass, field
 import json
 import os
 import platform
+import ssl
 import time
 from urllib.parse import urlsplit
 import uuid
 from typing import Any, Callable, NamedTuple
 
+import certifi
 import httpx
 
 from . import __version__
@@ -102,6 +104,28 @@ def build_endpoint_url(base_url: str, protocol: str) -> str:
     return base + suffix
 
 
+def strict_ssl_context() -> ssl.SSLContext:
+    """The TLS context for model calls: re-enable detection of an unexpected
+    EOF from the peer.
+
+    OpenSSL 3 turns `UNEXPECTED_EOF_WHILE_READING` off by default in
+    `create_default_context()`, so when the proxy or the upstream drops a TLS
+    connection mid-call, the handshake does not always raise — the call can
+    instead fail later with an opaque `ConnectError` or hang until the stream
+    times out. Turning the option back on makes the disconnect surface right
+    away as `ssl.SSLEOFError`, which `chat()` converts into a retryable
+    `LLMError` (like any other network error)."""
+    if os.environ.get("SSL_CERT_FILE"):
+        ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    elif os.environ.get("SSL_CERT_DIR"):
+        ctx = ssl.create_default_context(capath=os.environ["SSL_CERT_DIR"])
+    else:
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+        ctx.options &= ~ssl.OP_IGNORE_UNEXPECTED_EOF
+    return ctx
+
+
 def make_http_client() -> httpx.AsyncClient:
     """The client a model call goes out on: keepalive connections are not
     pooled, so every call opens its tunnel through the proxy exit that is
@@ -111,10 +135,13 @@ def make_http_client() -> httpx.AsyncClient:
     exports but httpx only accepts as socks5://) would otherwise make every
     client — and with it the whole service — fail to start: go out without
     the environment's proxies instead."""
+    ssl_context = strict_ssl_context()
     try:
-        return httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=0))
+        return httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=0),
+                                 verify=ssl_context)
     except ValueError:
-        return httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=0), trust_env=False)
+        return httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=0),
+                                 verify=ssl_context, trust_env=False)
 
 
 class LLMError(Exception):
@@ -764,7 +791,12 @@ async def chat(
             # client so the next attempt starts on a fresh pool.
             raise LLMError("connection pool exhausted (httpx.PoolTimeout)", timeout=True, pool=True) from e
         raise LLMError(f"no response within {first_timeout:g}s ({type(e).__name__})", timeout=True) from e
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, ssl.SSLError, OSError) as e:
+        # httpcore maps TLS failures into httpx.ConnectError/ReadError, but a
+        # bare ssl.SSLError (or an OSError escaped from the transport) must
+        # not break out of chat() as an unhandled exception: the agent retries
+        # only LLMError, so anything else would kill the turn with no retry and
+        # no failover.
         raise LLMError(f"network error: {type(e).__name__}: {e}") from e
     finally:
         if own_client:

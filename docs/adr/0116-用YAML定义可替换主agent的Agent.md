@@ -1,5 +1,7 @@
 # 用 YAML 定义可替换主 agent 的 Agent
 
+> **修订（2026-12-21，ADR 0130）**：砍掉任务子 agent 使用 agent 角色——智能体任务一律用通用 agent；agent 位置收窄为对话、接入、值守，`submit_tasks` 的 `agent` 参数、面板新建任务的 agent 下拉、任务列表 agent 过滤、任务详情 agent 项与 `POST/GET /api/tasks` 的 agent 传参一并砍掉；`scenario_limits` 去掉 `task` 场景与 `subagents` 钳制。正文中关于「智能体任务位置选 agent」「委派每项可用 `agent` 点名」「任务列表/详情/新建弹窗 agent 界面」的约定作废，以 ADR 0130 为准；对话、接入、值守的 agent 规则不变。
+
 日期：2026-12-08（2026-12-09 评审通过；2026-12-11 修订：多 agent 委派与界面细节、设置页弹窗化与胶囊弹层定位；2026-12-11 二次修订：列表重做、详情页内整页、文件不存在的 agent 可删除、编辑弹窗按钮位置；2026-12-12 三次修订：设置页不再区分四个场景、场景钳制与警告、砍掉 prompt_file、提示词预览改弹窗、新建与导入弹窗重做）· 状态：已定
 
 - 原型：[docs/prototypes/0116-agents/index.html](../prototypes/0116-agents/index.html)（2026-12-11 版，含委派与设置页调整）
@@ -254,8 +256,8 @@ timeout_s: 900                             # 对话、任务、接入、值守�
 | `POST /api/agents/system`，`PUT`/`DELETE /api/agents/system/{名}`，`POST /api/agents/import` | 管理系统 agent（新建不带名、重名拒收；项目同名只读 409）。`DELETE` 遇到文件已不存在的 agent 时不再 404，改为清掉 `sessions.agent`、`tasks.agent` 里的同名引用，返回 `missing: true` 与清掉的会话数、任务数（2026-12-11 二次修订） |
 | `GET /api/agents/{名}/raw?cwd=`、`POST /api/agents/render` | 原始 YAML（YAML 页签、复制为系统 agent）与表单行写回 YAML |
 | `PUT /api/sessions/{id}` 的 `agent` | 切换会话的 agent，同时按第 6 节改会话模型；选了 agent 的会话不再接受会话开关和会话限额的修改 |
-| 面板建任务、`submit_tasks` 的 `agent` | 指定任务的 agent；带了 `agent` 时忽略 `timeout_s` |
-| `GET /api/tasks` 的 `agent` 过滤参数 | 任务列表按 `tasks.agent` 筛选（2026-12-11） |
+| 面板建任务、`submit_tasks` 的 `agent` | ~~指定任务的 agent~~（ADR 0130 砍掉，任务一律通用 agent） |
+| `GET /api/tasks` 的 `agent` 过滤参数 | ~~任务列表按 `tasks.agent` 筛选~~（ADR 0130 砍掉） |
 
 ### 流程
 

@@ -20,13 +20,14 @@ import secrets
 import shutil
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import SERVER_NAME, __version__, agents, computers, files
+from . import SERVER_NAME, __version__, agents, computer_backends, computers, files
 from .agent import (OverLimit, TaskFailed, is_team_member_session, load_settings,
                     over_limit_reason, team_member_prompt_section)
 from .auth import (computer_only, extract_token, has_computer)
@@ -50,6 +51,9 @@ CONTEXT_CHAR_BUDGET = 60_000
 WORKSPACE_SWEEP_DAYS = 7
 SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
 FILE_REF_RE = re.compile(r"\[文件 ([^\]]+)\]")
+# Process groups of CLI backends running on this node, keyed by remote task id.
+BACKEND_PROCS: dict[str, Any] = {}
+
 KNOWN_CODES = {
     "bad_request", "unauthorized", "forbidden", "self", "loop", "incompatible",
     "not_found", "conflict", "too_large", "bad_path", "checksum", "workdir",
@@ -423,9 +427,11 @@ def _payload_model(db, assembled: dict, settings: dict, mode: str) -> dict:
     return {"auto": str(settings.get(key) or "speed")}
 
 
-def build_payload(db, task: dict, session: dict, assembled: dict, computer: dict,
+def build_payload(db, task: dict, session: dict, assembled: dict | None, computer: dict,
                   paths: dict, manifest: list[dict], instruction: str,
                   extra_system: str, time_limit: float = 0) -> dict:
+    """``assembled`` is None for General-agent AgentTasks (ADR 0133/0134)."""
+    assembled = assembled or {}
     settings = load_settings(db)
     mode = task.get("mode") or "task"
     if mode not in ("task", "chat"):
@@ -571,7 +577,7 @@ async def _fetch_outputs(client: ComputerClient, db, computer_id: str, local_tas
     return fetched, None
 
 
-async def run_remote_turn(manager, task: dict, session: dict | None, assembled: dict,
+async def run_remote_turn(manager, task: dict, session: dict | None, assembled: dict | None,
                           time_limit: float = 0, grace: float = 0) -> dict:
     """Dispatch one turn to the computer bound to the selected agent.
 
@@ -582,10 +588,16 @@ async def run_remote_turn(manager, task: dict, session: dict | None, assembled: 
     """
     db = manager.db
     task_id = task["id"]
-    target_id = str((assembled.get("computer") or "") or "")
+    assembled = assembled or {}
+    mode = task.get("mode") or "task"
+    if mode not in ("task", "chat"):
+        mode = "chat"
+    target_id = str(_task_meta(task).get("computer_id") or "") if mode == "task" else ""
     if not target_id:
-        keys = assembled.get("keys") or {}
-        target_id = str((keys.get("computer") or {}).get("value") or "")
+        target_id = str(assembled.get("computer") or "")
+        if not target_id:
+            keys = assembled.get("keys") or {}
+            target_id = str((keys.get("computer") or {}).get("value") or "")
     row = db.get_computer(target_id) if target_id else None
     computer_view = {"id": target_id, "name": row["name"] if row else target_id}
     _merge_meta(db, task_id, computer_id=target_id, computer_name=computer_view["name"], computer_hop=0)
@@ -607,9 +619,6 @@ async def run_remote_turn(manager, task: dict, session: dict | None, assembled: 
     if not row["token"]:
         return fail("unauthorized", computers.error_text(row, "unauthorized"), record=True)
 
-    mode = task.get("mode") or "task"
-    if mode not in ("task", "chat"):
-        mode = "chat"
     try:
         paths = workspace_paths(row["workdir"], mode, computers.instance_id(db),
                                 (session or {}).get("id") or "", task_id)
@@ -954,7 +963,7 @@ def register(api, state) -> None:
         guard(request)
         return {"name": SERVER_NAME, "version": __version__,
                 "instance_id": computers.instance_id(db),
-                "backends": list(computers.P0_BACKENDS),
+                "backends": computers.P0_BACKENDS(db),
                 "capabilities": ["tasks", "cancel", "files", "probe"]}
 
     @api.post("/computer/probe")
@@ -973,7 +982,8 @@ def register(api, state) -> None:
         payload = await body_json(request)
         local_instance = computers.instance_id(db)
         backend = str(payload.get("backend") or "mrouteagent")
-        if backend not in computers.P0_BACKENDS:
+        available = computers.P0_BACKENDS(db)
+        if backend not in available:
             raise _HttpError(400, "incompatible", f"本节点不支持后端 {backend}")
         origin_instance = str(payload.get("origin_instance_id") or "")
         if origin_instance == local_instance:
@@ -1138,6 +1148,7 @@ def register(api, state) -> None:
         guard(request)
         task = remote_task(remote_task_id)
         if task["status"] not in FINAL_STATUSES:
+            computer_backends.cancel(remote_task_id, BACKEND_PROCS)
             state.tasks.cancel(remote_task_id)
         fresh = db.get_task(remote_task_id) or task
         return {"remote_task_id": remote_task_id, "status": fresh["status"]}

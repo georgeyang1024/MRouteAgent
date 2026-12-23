@@ -3104,6 +3104,7 @@ async function confirmPurge() {
                   :title="t('chat.computer') + '：' + m.computer.name + '（' + m.computer.id + '）'">
               <UiIcon name="monitor" :size="11" /> {{ m.computer.name }}
             </span>
+
           </a>
         </div>
 

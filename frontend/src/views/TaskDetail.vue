@@ -6,7 +6,6 @@ import { findCall } from '../turnRows'
 import { t } from '../i18n'
 import { FINAL, fmtContext, fmtDuration, fmtSpeed, fmtTime, groupModelEvents, hasDiff, modelSwitchSummary, prettyArgs, taskDuration } from '../util'
 import { taskImages } from '../images'
-import { taskAgentView } from '../taskAgent'
 import DiffModal from '../components/DiffModal.vue'
 import ImageThumb from '../components/ImageThumb.vue'
 import MarkdownView from '../components/MarkdownView.vue'
@@ -33,11 +32,61 @@ const events = ref([])
 const error = ref('')
 const now = ref(Date.now())
 
+// Manual model switch for a live AgentTask (ADR 0132).
+const models = ref([])
+const modelPick = ref('')
+const modelBusy = ref(false)
+const modelNotice = ref('')
+const modelError = ref('')
+const modelChoices = computed(() => models.value.filter((m) => m.enabled && m.provider_enabled))
+const modelLabel = (m) => {
+  const base = m.provider_name + '/' + m.model
+  return (m.label ? m.label + ' · ' : '') + base
+}
+const showModelSwitch = computed(() => !!live.value && task.value?.mode === 'task' && modelChoices.value.length > 0)
+
 async function loadTask() {
   try {
     task.value = await api.get('/tasks/' + props.id)
+    if (!modelPick.value) syncModelPick()
   } catch (e) {
     error.value = e.message
+  }
+}
+
+function syncModelPick() {
+  const labels = task.value?.models || []
+  const last = labels.length ? labels[labels.length - 1] : ''
+  const found = modelChoices.value.find((m) => m.provider_name + '/' + m.model === last)
+  modelPick.value = found ? String(found.id) : ''
+}
+
+async function loadModels() {
+  try {
+    models.value = await api.get('/models')
+    if (!modelPick.value) syncModelPick()
+  } catch {
+    models.value = []
+  }
+}
+
+async function switchModel(event) {
+  const id = Number(event.target.value)
+  const prev = modelPick.value
+  if (!id || String(id) === prev) return
+  modelBusy.value = true
+  modelNotice.value = ''
+  modelError.value = ''
+  try {
+    const out = await api.post(`/tasks/${props.id}/model`, { model_id: id })
+    modelPick.value = String(id)
+    modelNotice.value = t('detail.switchModelDone', { model: out.model || modelLabel(modelChoices.value.find((m) => m.id === id) || {}) })
+    await loadTask()
+  } catch (e) {
+    modelError.value = e.message
+    event.target.value = prev
+  } finally {
+    modelBusy.value = false
   }
 }
 
@@ -50,7 +99,7 @@ const streamDown = ref(false)
 
 let trace, tick
 onMounted(async () => {
-  await loadTask()
+  await Promise.all([loadTask(), loadModels()])
   if (!task.value) return
   let caughtUp = false
   // traceStream.js resumes from the last stored event after a drop and drops
@@ -77,10 +126,6 @@ onUnmounted(() => {
 })
 
 const live = computed(() => task.value && !FINAL.includes(task.value.status))
-// ADR 0116: the agent the turn actually used, after 「调用方」 in the facts table.
-const taskAgent = computed(() => taskAgentView(task.value, {
-  main: t('tasks.agentMain'), mainHint: t('tasks.agentMainHint'), broken: t('tasks.agentBroken'),
-}))
 // A result is the answer of a succeeded task, the conclusion of one over its
 // limit, or else a conclusion generated for it afterwards (ADR 0103).
 const resultTitle = computed(() => {
@@ -129,6 +174,15 @@ async function cancel() {
         <span class="mono">{{ task.id }}</span>
         <span v-if="task.queue_position" class="muted small">{{ t('detail.queuePosition', { n: task.queue_position }) }}</span>
         <span class="spacer"></span>
+        <label v-if="showModelSwitch" class="small muted model-switch-pick">
+          {{ t('detail.switchModel') }}
+          <select :value="modelPick" :disabled="modelBusy" @change="switchModel">
+            <option value="" disabled>{{ t('detail.switchModelPick') }}</option>
+            <option v-for="m in modelChoices" :key="m.id" :value="String(m.id)">{{ modelLabel(m) }}</option>
+          </select>
+        </label>
+        <span v-if="modelNotice" class="small ok-text">{{ modelNotice }}</span>
+        <span v-if="modelError" class="small error-text">{{ modelError }}</span>
         <button v-if="live" class="danger" @click="cancel">{{ t('detail.cancelTask') }}</button>
       </div>
       <div class="table-wrap">
@@ -137,7 +191,6 @@ async function cancel() {
             <tr>
               <th>{{ t('tasks.created') }}</th>
               <th>{{ t('tasks.caller') }}</th>
-              <th>{{ t('tasks.agent') }}</th>
               <th>{{ t('detail.computer') }}</th>
               <th>{{ t('detail.remoteTaskId') }}</th>
               <th>{{ t('tasks.model') }}</th>
@@ -154,7 +207,6 @@ async function cancel() {
             <tr>
               <td class="nowrap">{{ fmtTime(task.created_at) }}</td>
               <td>{{ task.caller || '—' }}</td>
-              <td :class="taskAgent.cls" :title="taskAgent.title">{{ taskAgent.text }}</td>
               <td class="nowrap">
                 <span v-if="task.computer" class="pc-cell" :title="task.computer.name + ' (' + task.computer.id + ')'">
                   <UiIcon name="monitor" :size="12" /> {{ task.computer.name }}
@@ -242,7 +294,7 @@ async function cancel() {
               <summary>{{ modelSwitchSummary(ev.events) }}</summary>
               <div v-for="e in ev.events" :key="e.id" class="switch-step">
                 <span class="when">{{ fmtTime(e.ts) }}</span>
-                <template v-if="e.type === 'model_selected'">{{ t('detail.modelSelected', e.data) }}</template>
+                <template v-if="e.type === 'model_selected'">{{ e.data.manual ? t('detail.modelSwitched', e.data) : t('detail.modelSelected', e.data) }}</template>
                 <template v-else-if="e.type === 'model_unavailable'">
                   {{ t('detail.modelUnavailable', { model: e.data.model, reason: t('detail.unavail_' + e.data.reason) }) }}
                   <template v-if="e.data.cooldown_until">（{{ t('detail.cooldownUntil', { time: fmtTime(e.data.cooldown_until) }) }}）</template>
@@ -257,7 +309,7 @@ async function cancel() {
             </details>
             <div v-else :class="['ev', { info: ev.events[0].type === 'model_selected', bad: ev.events[0].type === 'model_failed', warn: !['model_selected', 'model_failed'].includes(ev.events[0].type) }]">
               <span class="when">{{ fmtTime(ev.events[0].ts) }}</span>
-              <template v-if="ev.events[0].type === 'model_selected'">{{ t('detail.modelSelected', ev.events[0].data) }}</template>
+              <template v-if="ev.events[0].type === 'model_selected'">{{ ev.events[0].data.manual ? t('detail.modelSwitched', ev.events[0].data) : t('detail.modelSelected', ev.events[0].data) }}</template>
               <template v-else-if="ev.events[0].type === 'model_unavailable'">
                 {{ t('detail.modelUnavailable', { model: ev.events[0].data.model, reason: t('detail.unavail_' + ev.events[0].data.reason) }) }}
                 <template v-if="ev.events[0].data.cooldown_until">（{{ t('detail.cooldownUntil', { time: fmtTime(ev.events[0].data.cooldown_until) }) }}）</template>

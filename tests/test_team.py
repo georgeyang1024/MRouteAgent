@@ -1401,7 +1401,7 @@ def test_delegated_subtask_start_and_result_flow_back_to_the_group(client, work)
     client.state.tasks.emit(child, "status", {"status": "succeeded"})
     wait_for(lambda: len([r for r in timeline(client, gid) if r["task_id"] == child]) == 2)
     done = [r for r in timeline(client, gid) if r["task_id"] == child][-1]
-    assert done["kind"] == "reply" and done["speaker"] == "子任务 developer"
+    assert done["kind"] == "reply" and done["speaker"] == "子任务 开发工程师"
     assert "地面已无限延伸" in done["text"]
     wait_for(lambda: any("地面已无限延伸" in m["content"]
                          for m in json.loads(db.get_session(members[""]["session_id"])["messages"])

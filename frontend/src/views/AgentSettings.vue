@@ -276,6 +276,7 @@ function copyProject(row) {
           </span>
           <span v-else class="muted">{{ t('agentSettings.computerLocal') }}</span>
         </span></div>
+
     </div>
 
     <template v-if="detailIssues.length">
@@ -379,6 +380,7 @@ function copyProject(row) {
           <tr><th>{{ t('common.name') }}</th><th>{{ t('agentSettings.source') }}</th>
             <th>{{ t('agentSettings.description') }}</th><th>{{ t('agentSettings.modelCol') }}</th>
             <th>{{ t('agentKeys.computer') }}</th>
+
             <th>{{ t('agentSettings.statusTitle') }}</th>
             <th>{{ t('agentSettings.usedBy') }}</th><th></th></tr>
         </thead>
@@ -398,6 +400,7 @@ function copyProject(row) {
               </span>
               <span v-else class="muted">—</span>
             </td>
+
             <td class="nowrap">
               <span class="tag" :class="agentStatus(row)">{{ statusLabel(row) }}</span>
               <span v-if="statusTitle(row)" class="small muted" :title="statusTitle(row)"> ⓘ</span>

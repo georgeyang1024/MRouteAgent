@@ -11,6 +11,9 @@
   --ring: #18181b;
   --ring-soft: rgba(24, 24, 27, 0.14);
   --radius: 8px;
+  /* 成对胶囊（agent-chip + pc-chip）统一高度与间距，保证并排时中心线一致 */
+  --chip-height: 24px;
+  --chip-gap: 8px;
   --shadow-xs: 0 1px 2px 0 rgba(0, 0, 0, 0.04);
   --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.06), 0 1px 2px -1px rgba(0, 0, 0, 0.04);
   --shadow-md: 0 12px 32px -8px rgba(0, 0, 0, 0.14), 0 4px 12px -4px rgba(0, 0, 0, 0.06);
@@ -31,6 +34,7 @@
   --err: #dc2626; --err-bg: #fef2f2;
   --warn: #b45309; --warn-bg: #fffbeb;
   --info: #1d4ed8; --info-bg: #eff6ff;
+  --cache-input: #166534;
   --idle: #52525b; --idle-bg: #f4f4f5;
   /* the mark statuses of a session (ADR 0056): done green, follow-up light purple, in progress light yellow */
   --done: #15803d; --done-bg: #dcfce7;
@@ -72,6 +76,7 @@
     --err: #df8080; --err-bg: rgba(223, 128, 128, 0.14);
     --warn: #d9ad62; --warn-bg: rgba(217, 173, 98, 0.14);
     --info: #7aa2e3; --info-bg: rgba(122, 162, 227, 0.15);
+    --cache-input: #2f9f62;
     --idle: #8e95a2; --idle-bg: #282c34;
     --done: #6ec494; --done-bg: rgba(110, 196, 148, 0.15);
     --follow: #b29ee0; --follow-bg: rgba(178, 158, 224, 0.16);
@@ -110,6 +115,7 @@
   --err: #df8080; --err-bg: rgba(223, 128, 128, 0.14);
   --warn: #d9ad62; --warn-bg: rgba(217, 173, 98, 0.14);
   --info: #7aa2e3; --info-bg: rgba(122, 162, 227, 0.15);
+  --cache-input: #2f9f62;
   --idle: #8e95a2; --idle-bg: #282c34;
   --done: #6ec494; --done-bg: rgba(110, 196, 148, 0.15);
   --follow: #b29ee0; --follow-bg: rgba(178, 158, 224, 0.16);
@@ -981,7 +987,9 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .cache-hit { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: help; }
 /* agent 胶囊（ADR 0116）：composer 行内可点的切换胶囊（agent-slot 内，弹层仿 plus-menu）。
    会话列表行、标题旁与轮次头里是同一颗的只读用例；agent 坏了（文件没了或定义有误）整颗转红。 */
-.agent-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 12px; background: var(--info-bg); color: var(--info); font-size: 12.5px; cursor: pointer; border: 1px solid transparent; max-width: 200px; min-width: 0; vertical-align: middle; }
+.model-switch-pick { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.model-switch-pick select { width: auto; max-width: 240px; }
+.agent-chip { display: inline-flex; align-items: center; gap: 4px; height: var(--chip-height); padding: 0 10px; border-radius: 12px; background: var(--info-bg); color: var(--info); font-size: 12.5px; line-height: 1; cursor: pointer; border: 1px solid transparent; max-width: 200px; min-width: 0; vertical-align: middle; }
 .agent-chip .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-chip:hover { border-color: var(--info); text-decoration: none; }
 .agent-chip.main { background: var(--idle-bg); color: var(--idle); }
@@ -989,7 +997,7 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .agent-chip.err:hover { border-color: var(--err); }
 /* 只读用例（列表行/标题旁/轮次头）不可点：光标跟所在元素走 */
 .session .agent-chip, .conv-head .agent-chip, .turn-agent .agent-chip { cursor: inherit; }
-.agent-slot { position: relative; flex: none; }
+.agent-slot { position: relative; flex: none; display: inline-flex; align-items: center; gap: var(--chip-gap); }
 /* 胶囊弹层（ADR 0116 §6，2026-12-11 补）：位置由 popupPos.placePopup 算好后内联
    fixed 定位，不参与文档布局、不再把页面撑长；箭头指向胶囊，水平位置跟 --agent-caret-x 走 */
 .plus-menu.agent-menu { position: fixed; bottom: auto; }
@@ -1008,7 +1016,7 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 /* 配置卡里可点的折叠行（AgentConfigCard 与 Agent 设置页详情共用） */
 .kv-row.rest-row { width: 100%; background: transparent; cursor: pointer; text-align: left; border: 0; border-bottom: 1px solid var(--border); font: inherit; color: inherit; }
 /* 轮次头：本轮跑在哪个 agent 下（主 agent 是空串，不渲染） */
-.turn-agent { font-size: 12px; margin: 2px 0; }
+.turn-agent { display: flex; flex-wrap: wrap; align-items: center; gap: var(--chip-gap); font-size: 12px; margin: 2px 0; }
 /* 实际配置卡的简版（ADR 0116 §6）：逐 key 一行，来源用文字标注；
    .kv 是别的 dt/dd 网格，这里只用 .kv-row 系列类名 */
 .kv-row { display: flex; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--border); align-items: baseline; }
@@ -1445,7 +1453,7 @@ button.thumb:hover { filter: brightness(0.94); }
 /* 群聊摘要（票 09）：时间线边界提示条，不替代旧消息气泡 */
 .team-summary { margin: 0 0 18px; padding: 8px 12px; border: 1px dashed var(--accent); border-radius: 8px; text-align: center; color: var(--muted); font-size: 0.9em; }
 .team-row.team-reply .bubble.assistant { max-width: 85%; }
-.team-speaker { margin-bottom: 4px; }
+.team-speaker { display: flex; flex-wrap: wrap; align-items: center; gap: var(--chip-gap); margin-bottom: 4px; }
 .team-notice { text-align: left; margin: 8px 0; }
 /* 提示行统一卡片（ADR 0125）：左对齐署名 + 状态徽标；失败带错误色，进度为中性信息 */
 .team-row.team-cancelled { text-align: left; }
@@ -1463,7 +1471,7 @@ button.thumb:hover { filter: brightness(0.94); }
    在跑的成员转圈点、排队的成员灰点，不再有「打开对话」文字 */
 .team-head-members { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; max-width: 900px; width: 100%; margin: 0 auto; padding: 8px 0; border-bottom: 1px solid var(--border); }
 .team-member, .team-member-link { text-decoration: none; }
-.team-member { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.team-member { display: inline-flex; align-items: center; gap: var(--chip-gap); color: var(--muted); }
 .team-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--border); }
 .team-dot.run { width: 10px; height: 10px; border: 2px solid var(--accent); border-top-color: transparent; background: transparent; animation: ui-spin 0.8s linear infinite; }
 .team-meta .spacer { flex: 1 1 auto; }
@@ -1471,7 +1479,7 @@ button.thumb:hover { filter: brightness(0.94); }
 /* 进行中的成员（票 05 改版）：时间线底部左侧一条像还没落定的回复，
    成员署名＋三点动画，气泡里是尾巴/思考中打字机；不再是带框的运行卡 */
 .team-run-row .bubble.assistant { max-width: 85%; opacity: 0.92; }
-.team-run-row .team-speaker { display: flex; align-items: center; gap: 8px; }
+.team-run-row .team-speaker { gap: var(--chip-gap); }
 .team-run-row .badge.working { color: var(--muted); height: 16px; padding: 0; background: none; border: none; }
 .team-run-tail { color: var(--text); font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .team-run-tail .cursor { display: inline-block; margin-left: 1px; animation: blink 1s steps(2) infinite; }

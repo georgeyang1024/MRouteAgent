@@ -22,6 +22,13 @@ def add_computer(client, base, token, workdir, cid="office-pc", name="办公室�
     assert r.status_code == 200, r.text
 
 
+def chat_dispatch(c, proj, agent, text):
+    """ADR 0133: computer binding is selected via a chat/integration/assistant agent."""
+    sid = c.post("/api/sessions", json={"cwd": str(proj), "agent": agent}).json()["id"]
+    tid = c.post(f"/api/sessions/{sid}/messages", json={"text": text}).json()["task_id"]
+    return sid, tid, wait_task(c, tid)
+
+
 def make_pair(tmp_path, monkeypatch, remote_scripts=None, local_scripts=None):
     isolate_dirs(monkeypatch, tmp_path)
     rdir = tmp_path / "remote"
@@ -52,10 +59,8 @@ def test_remote_agenttask_end_to_end_isolation_models_and_warnings(tmp_path, mon
         with TestClient(create_app(local), headers=admin) as c:
             add_computer(c, base, rtoken, rwork)
             local_usage_before = local.db.one("SELECT COUNT(*) AS n FROM model_usage")["n"]
-            # bound AgentTask runs remotely
-            r = c.post("/api/tasks", json={"instruction": "do it", "cwd": str(proj), "agent": "worker"})
-            tid = r.json()["id"]
-            task = wait_task(c, tid)
+            # bound turn runs remotely
+            _sid, tid, task = chat_dispatch(c, proj, "worker", "do it")
             assert task["status"] == "succeeded" and task["result"] == "remote answer", task
             meta = json.loads(local.db.get_task(tid)["meta"])
             assert meta["computer_id"] == "office-pc" and meta["computer_hop"] == 0
@@ -81,14 +86,12 @@ def test_remote_agenttask_end_to_end_isolation_models_and_warnings(tmp_path, mon
             assert ltask["computer"] is None and ltask["remote_task_id"] == ""
             assert local.db.one("SELECT COUNT(*) AS n FROM model_usage")["n"] > local_usage_before
             # pinned model missing on remote -> explicit failure naming model + computer
-            r = c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj), "agent": "pinned"})
-            ptask = wait_task(c, r.json()["id"])
+            _s, _t, ptask = chat_dispatch(c, proj, "pinned", "x")
             assert ptask["status"] == "failed"
             assert "missing-model" in (ptask["error"] or "") and "办公室主机" in (ptask["error"] or "")
             assert ptask["computer_error_code"] == "remote_error"
             # missing skills/MCP do not fail; they come back as warnings
-            r = c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj), "agent": "warned"})
-            wtask = wait_task(c, r.json()["id"])
+            _s, _t, wtask = chat_dispatch(c, proj, "warned", "x")
             assert wtask["status"] == "succeeded", wtask
             joined = " ".join(wtask["computer_warnings"])
             assert "no-such-skill" in joined and "no-such-mcp" in joined
@@ -111,8 +114,7 @@ def test_remote_sessions_hidden_and_tasks_visible(tmp_path, monkeypatch):
         admin = {"Authorization": f"Bearer {local.db.new_default_token}"}
         with TestClient(create_app(local), headers=admin) as c:
             add_computer(c, base, rtoken, rwork)
-            r = c.post("/api/tasks", json={"instruction": "hello", "cwd": str(proj), "agent": "worker"})
-            wait_task(c, r.json()["id"])
+            chat_dispatch(c, proj, "worker", "hello")
         with httpx.Client(base_url=base, timeout=10, trust_env=False) as h:
             sessions = h.get("/api/sessions").json()["items"]
             hidden = remote.db.one("SELECT id FROM sessions WHERE source = 'computer'")
@@ -121,6 +123,37 @@ def test_remote_sessions_hidden_and_tasks_visible(tmp_path, monkeypatch):
             assert tasks and tasks[0]["computer_remote"] is True
             assert tasks[0]["computer"] and tasks[0]["computer"]["source"] == "remote"
             assert tasks[0]["computer"]["origin_instance_id"] == local_instance
+        local.db.close()
+    remote.db.close()
+
+
+def test_task_level_computer_binding_and_general_agent_payload(tmp_path, monkeypatch):
+    """ADR 0134 revision: AgentTask binds a computer via TaskIn.computer, not an agent YAML."""
+    remote, local = make_pair(tmp_path, monkeypatch)
+    rtoken = remote.db.create_token("pc", computer=True)["token"]
+    rwork = tmp_path / "remote-work"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    with live_server(remote) as base:
+        admin = {"Authorization": f"Bearer {local.db.new_default_token}"}
+        with TestClient(create_app(local), headers=admin) as c:
+            add_computer(c, base, rtoken, rwork)
+            assert c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj),
+                                              "computer": "bad/id"}).status_code == 400
+            assert c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj),
+                                              "computer": "local"}).status_code == 400
+            missing = wait_task(c, c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj),
+                                                               "computer": "ghost-pc"}).json()["id"])
+            assert missing["status"] == "failed" and missing["computer_error_code"] == "not_found"
+            task = wait_task(c, c.post("/api/tasks", json={"instruction": "do it", "cwd": str(proj),
+                                                            "computer": "office-pc"}).json()["id"])
+            assert task["status"] == "succeeded" and task["result"] == "remote answer", task
+            assert task["computer"]["id"] == "office-pc"
+            assert local.db.get_task(task["id"])["agent"] == ""
+            rt = remote.db.get_task(task["remote_task_id"])
+            payload = json.loads(rt["meta"])["computer_payload"]
+            assert payload["agent"]["name"] == "" and payload["agent"]["model"]
+            assert remote.fake.requests and local.fake.requests == []
         local.db.close()
     remote.db.close()
 
@@ -175,23 +208,19 @@ def test_failures_no_fallback_and_status_writeback(tmp_path, monkeypatch):
             add_computer(c, "http://127.0.0.1:2", "x", rwork, cid="offline-pc", name="离线机")
             add_computer(c, base, "nat_bad_token_value_123456", rwork, cid="badtoken-pc", name="错令牌机")
             # missing computer
-            r = c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj), "agent": "ghost"})
-            t = wait_task(c, r.json()["id"])
+            _s, _t, t = chat_dispatch(c, proj, "ghost", "x")
             assert t["status"] == "failed" and "不存在" in t["error"] and t["computer_error_code"] == "not_found"
             # disabled computer: no network request, error names it
-            r = c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj), "agent": "disabled-agent"})
-            t = wait_task(c, r.json()["id"])
+            _s, _t, t = chat_dispatch(c, proj, "disabled-agent", "x")
             assert t["status"] == "failed" and "已停用" in t["error"] and t["computer_error_code"] == "disabled"
             # unreachable: error names the computer; status is written back to offline
-            r = c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj), "agent": "offline-agent"})
-            t = wait_task(c, r.json()["id"])
+            _s, _t, t = chat_dispatch(c, proj, "offline-agent", "x")
             assert t["status"] == "failed" and "离线机" in t["error"]
             assert t["computer_error_code"] in ("unreachable", "timeout")
             items = {i["id"]: i for i in c.get("/api/computers").json()["items"]}
             assert items["offline-pc"]["status"] == "offline"; assert items["offline-pc"]["latency_ms"] is None
             # invalid token: error says auth failed and status unauthorized
-            r = c.post("/api/tasks", json={"instruction": "x", "cwd": str(proj), "agent": "badtoken"})
-            t = wait_task(c, r.json()["id"])
+            _s, _t, t = chat_dispatch(c, proj, "badtoken", "x")
             assert t["status"] == "failed" and "认证失败" in t["error"]
             items = {i["id"]: i for i in c.get("/api/computers").json()["items"]}
             assert items["badtoken-pc"]["status"] == "unauthorized"
@@ -302,8 +331,8 @@ def test_remote_timeout_zero_is_unlimited_not_remote_default(tmp_path, monkeypat
         admin = {"Authorization": f"Bearer {local.db.new_default_token}"}
         with TestClient(create_app(local), headers=admin) as c:
             add_computer(c, base, rtoken, rwork)
-            r = c.post("/api/tasks", json={"instruction": "wait", "cwd": str(proj), "agent": "unlimited"})
-            tid = r.json()["id"]
+            sid = c.post("/api/sessions", json={"cwd": str(proj), "agent": "unlimited"}).json()["id"]
+            tid = c.post(f"/api/sessions/{sid}/messages", json={"text": "wait"}).json()["task_id"]
             task = wait_task(c, tid, timeout=15)
             assert task["status"] == "succeeded" and task["result"] == "slow but done", task
             rt = remote.db.get_task(task["remote_task_id"])
@@ -325,13 +354,16 @@ def test_appending_messages_to_remote_task_is_refused(tmp_path, monkeypatch):
         admin = {"Authorization": f"Bearer {local.db.new_default_token}"}
         with TestClient(create_app(local), headers=admin) as c:
             add_computer(c, base, rtoken, rwork)
-            r = c.post("/api/tasks", json={"instruction": "one", "cwd": str(proj), "agent": "worker"})
-            tid = r.json()["id"]
-            wait_task(c, tid)
+            # ADR 0133: AgentTasks no longer select an agent; create one directly
+            # and exercise the bind/computer guard on send_message.
+            sid = local.tasks.create_session(str(proj), "panel", "one", "one")
+            tid = "rcpt_guard1"
             before = len(remote.db.all("SELECT id FROM tasks"))
+            local.db.insert_task(tid, "one", str(proj), "panel", sid, "task",
+                                 meta={"computer_id": "office-pc"})
             with pytest.raises(TaskMessageError) as exc:
                 local.tasks.send_message(tid, "append me", "panel")
-            assert "remote" in str(exc.value).lower()
+            assert "remote computer" in str(exc.value).lower()
             assert local.db.count_queued_messages(tid) == 0
             time.sleep(0.2)
             assert len(remote.db.all("SELECT id FROM tasks")) == before

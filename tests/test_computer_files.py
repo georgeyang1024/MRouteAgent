@@ -56,15 +56,12 @@ def test_input_upload_output_fetch_and_local_rewrite(tmp_path, monkeypatch):
     proj.mkdir()
     with live_server(remote) as base:
         state = make_state(tmp_path / "local")
-        agents_dir = tmp_path / "system-agents"
-        from mrouteagent import agents as agents_mod
-        monkeypatch.setattr(agents_mod, "SYSTEM_AGENTS_ROOT", str(agents_dir))
-        write_agent(agents_dir, "worker", "description: w\ncomputer: office-pc\n")
         admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
         with TestClient(create_app(state), headers=admin) as c:
             _add_computer(c, base, rtoken, workdir)
             instruction = f"read [文件 {local_in}]"
-            r = c.post("/api/tasks", json={"instruction": instruction, "cwd": str(proj), "agent": "worker"})
+            r = c.post("/api/tasks", json={"instruction": instruction, "cwd": str(proj),
+                                           "computer": "office-pc"})
             assert r.status_code == 200, r.text
             tid = r.json()["id"]
             task = wait_task(c, tid)
@@ -86,7 +83,7 @@ def test_input_upload_output_fetch_and_local_rewrite(tmp_path, monkeypatch):
             # missing input file fails before any remote task is created
             before = len(remote.db.all("SELECT id FROM tasks"))
             r = c.post("/api/tasks", json={"instruction": "read [文件 /no/such/file.txt]",
-                                           "cwd": str(proj), "agent": "worker"})
+                                           "cwd": str(proj), "computer": "office-pc"})
             bad = wait_task(c, r.json()["id"])
             assert bad["status"] == "failed" and "file.txt" in (bad["error"] or "")
             assert len(remote.db.all("SELECT id FROM tasks")) == before
@@ -315,7 +312,6 @@ def test_output_fetch_failure_keeps_remote_workspace(tmp_path, monkeypatch):
     proj = tmp_path / "proj"; proj.mkdir()
     from mrouteagent import agents as agents_mod, computer_transport
     monkeypatch.setattr(agents_mod, "SYSTEM_AGENTS_ROOT", str(tmp_path / "system-agents"))
-    write_agent(tmp_path / "system-agents", "worker", "description: w\ncomputer: office-pc\n")
 
     async def corrupt_download(self, remote_task_id, name):
         return b"corrupt"
@@ -326,7 +322,8 @@ def test_output_fetch_failure_keeps_remote_workspace(tmp_path, monkeypatch):
         admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
         with TestClient(create_app(state), headers=admin) as c:
             _add_computer(c, base, rtoken, workdir)
-            r = c.post("/api/tasks", json={"instruction": "write out", "cwd": str(proj), "agent": "worker"})
+            r = c.post("/api/tasks", json={"instruction": "write out", "cwd": str(proj),
+                                           "computer": "office-pc"})
             tid = r.json()["id"]
             task = wait_task(c, tid)
             assert task["status"] == "failed"

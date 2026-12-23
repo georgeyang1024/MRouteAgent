@@ -1,4 +1,4 @@
-# MRouteAgent 0.6.1
+# MRouteAgent 0.6.2
 
 English | [简体中文](README.zh-CN.md)
 
@@ -31,7 +31,7 @@ The server runs on your own machine by default, next to the agent that calls it,
 - **Terminal chat.** The same chat in the shape of pi: `mrouteagent tui` scrolls the transcript above a fixed editor, collapses each tool call into one line, lets a message sent while a turn runs cut in: the turn is stopped and the message starts at once. See [Terminal chat](#terminal-chat).
 - **The same tools inside and outside, each with a switch.** The panel's **MCP service** page turns off the MCP endpoint for other agents; whether a conversation gets the task tools is up to that conversation's "Sub-agents" switch alone, not its MCP switches. The model of a chat message gets these five tools too, under the names an agent sees after connecting this service over MCP (`mcp__mrouteagent__submit_tasks`, `mcp__mrouteagent__wait`, `mcp__mrouteagent__status`, `mcp__mrouteagent__cancel`, `mcp__mrouteagent__generate_conclusion`), with the same definitions and descriptions as on the MCP endpoint. No task gets them — not the ones started by `submit_tasks`, nor the ones created in the panel — so delegation is one level deep and starts in a conversation only; a turn blocked in `wait` does not occupy a concurrency slot; and when a turn ends, the tasks it started that are still unfinished are cancelled.
 - **Full trace.** Every session shows each model call, each tool call and its output, failovers, retries and compactions, live while it runs. Reopening an old session replays the history in pages, so the latest turns are never lost to the per-batch cap; see [ADR 0019](docs/adr/0019-对话历史回放按批翻页.md).
-- **Usage statistics.** Every successful model call logs the model, input/output tokens and the time; the panel's **Stats** page draws the usage as charts - tokens per day (stacked input and output), model calls per day, and tokens per model - filterable by date range and model, with the exact numbers in tooltips and the per-date and per-model summary tables (the per-model one sorts when you click a column header). Both tables also count exchanges: a message a person sent in a chat that one model took from start to end and that finished or was stopped; the "most used" automatic order ranks models by them (see [ADR 0063](docs/adr/0063-按常用自动改按沟通次数.md)). The same data is served at `GET /api/stats` (also `/api/usage`) with `start`, `end`, `model` and `date` parameters. The statistics cover the sessions that exist, the recycle bin included: when a session is removed for good or expires, its usage goes with it. Every call also logs the prompt tokens the provider served from its prompt cache (cache-hit tokens): no token chart aggregates it and no model order uses it — the estimated bill prices them at the cache-hit rate — while the chat shows the conversation's cumulative **prompt cache hit rate** (hit ÷ prompt tokens, one decimal) next to the model picker, `—` when there is no data; history is rebuilt from the retained traces by the one-shot script `python -m mrouteagent.backfill` (read-only dry run unless `--write`). See [ADR 0097](docs/adr/0097-提示词命中率.md).
+- **Usage statistics.** Every successful model call logs the model, input/output tokens and the time; the panel's **Stats** page draws the usage as charts - tokens per day (stacked input and output), model calls per day, and tokens per model - filterable by date range and model, with the exact numbers in tooltips and the per-date and per-model summary tables (the per-model one sorts when you click a column header). Both tables also count exchanges: a message a person sent in a chat that one model took from start to end and that finished or was stopped; the "most used" automatic order ranks models by them (see [ADR 0063](docs/adr/0063-按常用自动改按沟通次数.md)). The same data is served at `GET /api/stats` (also `/api/usage`) with `start`, `end`, `model` and `date` parameters. The statistics cover the sessions that exist, the recycle bin included: when a session is removed for good or expires, its usage goes with it. Every call also logs the prompt tokens the provider served from its prompt cache (cache-hit tokens): the Stats page splits them out of the input tokens as **cached input** — in the totals, the daily token and per-model charts, and the summary tables, with chart bars in dark green and the numbers styled like the other token figures — and `GET /api/stats` carries `cached_tokens` on every row and the total; no model order uses it, and the estimated bill prices cached tokens at the cache-hit rate. The chat shows the conversation's cumulative **prompt cache hit rate** (hit ÷ prompt tokens, one decimal) next to the model picker, `—` when there is no data; history is rebuilt from the retained traces by the one-shot script `python -m mrouteagent.backfill` (read-only dry run unless `--write`). See [ADR 0097](docs/adr/0097-提示词命中率.md) and [ADR 0131](docs/adr/0131-统计页单列缓存输入token.md).
 - **Estimated bill.** Each model carries three prices in yuan per million tokens — input (cache missed), output and cache hit — set in its dialog on the **Models** page and pre-filled from a built-in default price table that matches the model ID with regular expressions (`src/mrouteagent/model_prices.json`, maintained in the repository; US-dollar list prices converted at a fixed rate, free and local GGUF models at zero). A price change counts from that local day on and earlier days keep the price they had; usage from before a model's first price is billed at that first price. The **Stats** page shows the estimated cost in the totals, a **Daily bill** chart and an *Est. cost* column in both summary tables; `GET /api/stats` carries it as `cost` (`null` when nothing in the group has a price). Amounts are shown and typed in the currency chosen under System settings (yuan by default, or US dollars). The dollar rate is the price table's `usd_cny`, never fetched online, and is recorded by day like the prices: a release that changes it applies from that day on, and earlier days keep the rate they had. A provider named **Magpie** is taken for the [Magpie](https://github.com/yetone/magpie) gateway: its models take no price, and each call is billed at the cost Magpie's own request log (`/v1/magpie/usage/requests`) gives it, matched by the completion id and read every five minutes or when the Stats page is refreshed. It is an estimate, not the provider's invoice. See [ADR 0105](docs/adr/0105-模型价格与账单估算.md).
 
 ## Install and run
@@ -260,7 +260,7 @@ A new conversation is configured before it exists: **New chat** at the top of th
 
 ## Agents
 
-An agent is a YAML file defining a set of configuration keys. Select one at a position — chat, AgentTask, integration or sentinel — and it replaces the main agent there: defined keys override that position's system settings and are locked; undefined keys follow the system settings, showing the current system value greyed out. `main` is reserved for the built-in main agent; with no agent selected, behaviour is unchanged. See [ADR 0116](docs/adr/0116-用YAML定义可替换主agent的Agent.md).
+An agent is a YAML file defining a set of configuration keys. Select one at a position — chat, integration or sentinel — and it replaces the General agent there: defined keys override that position's system settings and are locked; undefined keys follow the system settings, showing the current system value greyed out. AgentTasks always run under the General agent (ADR 0130). `main` is reserved for the built-in main agent; with no agent selected, behaviour is unchanged. See [ADR 0116](docs/adr/0116-用YAML定义可替换主agent的Agent.md).
 
 ### Define an agent
 
@@ -295,25 +295,24 @@ For a read-only reviewer, do not turn `modify_exec` off: that also removes `bash
 ### Pick a position
 
 - **Chat** — type `@` at the start of a message (or after whitespace), or open the agent chip to the left of the model dropdown in the composer; both use the same list, starting with the General agent. **New chat** and a conversation's **Settings** show the chosen agent's effective configuration read-only. In the terminal, `/agent` lists and switches (`/agent main` goes back). The choice is stored on the session (`sessions.agent`) and applies from the next turn; switching silently sets the model to the agent's (you can still change it from the composer dropdown), and the history is untouched.
-- **AgentTask** — the new-task dialog has an Agent dropdown; selecting one replaces the time-limit field with the agent's effective limit. Over MCP, each item of `submit_tasks` takes an optional `agent`; leaving it out uses the General agent, never the agent of the turn that submitted the batch. The name is resolved against the task's `cwd`, project agents first; an unknown or broken name rejects the whole batch.
 - **Integration and sentinel** — choose an agent in **Integration settings** (`integration_agent`) or **Sentinel settings** (`assistant_agent`). The list covers system agents plus project agents under each fixed working directory; the change applies from the next turn.
+- **AgentTasks** — not an agent position: every AgentTask runs under the General agent with the Sub-agent settings and the one-off options in the new-task dialog. `submit_tasks` has no `agent` parameter; the task list has no agent filter and the task detail no agent column (ADR 0130).
 
 ### Delegation
 
-`subagents: true` gives an agent the task tools. With the switch off (or absent while the system switch is off) the agent is the end of the chain: no task tools and no delegation prompt section. With it on, the agent can call `submit_tasks` again, with no limit on levels; each level converges on its own step and time limits, and a person can cancel a runaway batch.
+`subagents: true` gives an agent in chat, integration or sentinel the task tools. With the switch off (or absent while the system switch is off) the agent gets no task tools and no delegation prompt section. With it on, the agent can call `submit_tasks`, with no limit on levels; each level converges on its own step and time limits, and a person can cancel a runaway batch. Every task it starts runs under the General agent (ADR 0130).
 
 ```json
 {
   "cwd": "/work/repo",
   "tasks": [
-    {"prompt": "Review the diff and list findings", "agent": "code-reviewer"},
-    {"prompt": "Fix the findings", "agent": "build-fixer", "dependsOn": [0]},
+    {"prompt": "Review the diff and list findings"},
+    {"prompt": "Fix the findings", "dependsOn": [0]},
     {"prompt": "Summarise the batch"}
   ]
 }
 ```
 
-The last item has no `agent`, so it runs with the General agent. The panel records the actual agent on each turn and filters the task list by agent.
 
 ## Computers (remote execution)
 

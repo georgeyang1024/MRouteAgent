@@ -68,7 +68,9 @@ def test_crud_mask_validation_and_bound_agents(tmp_path, monkeypatch):
         assert c.post("/api/computers", json={**body, "id": "Bad"}).status_code == 400
         assert c.post("/api/computers", json={**body, "id": "x2", "url": "ftp://a"}).status_code == 400
         assert c.post("/api/computers", json={**body, "id": "x3", "workdir": "rel/path"}).status_code == 400
-        assert c.post("/api/computers", json={**body, "id": "x4", "backend": "codex"}).status_code == 400
+        assert c.post("/api/computers", json={**body, "id": "x4", "backend": "unknown"}).status_code == 400
+        assert c.post("/api/computers", json={**body, "id": "x5", "url": "http://pi-node",
+                                               "backend": "pi"}).status_code == 200
         # Update: empty/masked token keeps the stored one; new token replaces it.
         r = c.put("/api/computers/office-pc", json={"name": "改名", "token": ""})
         assert r.status_code == 200 and r.json()["name"] == "改名"
@@ -87,6 +89,7 @@ def test_crud_mask_validation_and_bound_agents(tmp_path, monkeypatch):
         listed = c.get("/api/computers").json()["items"]
         assert {"name": "worker", "display_name": "worker"} in listed[0]["bound_agents"]
         # Delete.
+        assert c.delete("/api/computers/x5").status_code == 200
         assert c.delete("/api/computers/office-pc").status_code == 200
         assert c.get("/api/computers").json()["items"] == []
         assert c.delete("/api/computers/office-pc").status_code == 404

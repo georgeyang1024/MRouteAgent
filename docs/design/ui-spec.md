@@ -217,3 +217,79 @@
 2. 原型内联类 `.tag`/`.switch`/`.dot`/`.banner`/`.page-head` 与既有 `style.css` 的 `.tag`/`.switch*` 等存在命名重叠；本规范改用 `comp-`/`pc-` 前缀，避免全局污染与覆盖。
 3. 原型「值守也不跨机」在 agent 行提示中体现；brief P0-5 的「值守轮在该电脑执行」字面偏离已在决策记录 §五 Q2 与 ADR 0130 定稿为「钳制不生效 + 警告 + UI 明示」，本规范据此设计，非未决问题。
 4. 原型 `codex/claude/dsh/pi` 后端项在 P0 置灰标「后续支持」，与 ADR「P0 仅 mrouteagent、API 对其余值 400」一致，界面不暗示已可用。
+
+---
+
+## 12. 2026-12-23 视觉精修（电脑设置页）
+
+**风格定位一句话**：沿用 `style.css` 的 zinc 中性底色，把电脑设置页做成「克制的运维工作台」——概览计数 + 状态左侧色条卡片 + 语义胶囊，层级清晰、留白稳定、浅深色同一套令牌。
+
+### 12.1 设计令牌（仅 `.comp-page` 作用域，`frontend/src/computers.css`）
+
+| 令牌 | 值（浅色 / 深色） | 用途 |
+| --- | --- | --- |
+| `--comp-card-radius` | `14px` | 电脑卡片、折叠说明卡 |
+| `--comp-panel-radius` | `12px` | 概览计数卡、提示条 |
+| `--comp-control-radius` | `8px` | 按钮、输入框、select |
+| `--comp-gap` | `14px` | 卡片纵向间距 |
+| `--comp-surface` | `var(--card)` | 卡片底 |
+| `--comp-surface-subtle` | `secondary 62% + card` | 弹窗头尾、折叠头、概览条 |
+| `--comp-surface-inset` | `secondary 78% + card` | 路径/徽标/头像底 |
+| `--comp-line` / `--comp-line-strong` | `var(--border)` / `border 55% + muted` | 描边 / hover 描边 |
+| `--comp-shadow-card` / `--comp-shadow-hover` | 1px 贴地影 + 22–28px 扩散负值；深色单独加深 | 卡片默认 / hover |
+| `--comp-shadow-pop` | 28px/70px 负扩散 | 弹窗 |
+| `--comp-motion` | `160ms cubic-bezier(.2,.7,.3,1)` | hover、开关、折叠箭头 |
+| `--comp-mono` | `ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace` | id/URL/路径 |
+
+语义色全部复用既有变量：在线 `--ok/--ok-bg`、离线/错误 `--err/--err-bg`、需关注/警告 `--warn/--warn-bg`、信息/主后端 `--info/--info-bg`、停用 `--idle/--comp-surface-inset`。
+
+### 12.2 字号与层级
+
+| 层级 | 规格 |
+| --- | --- |
+| 页面标题 | 22px / 650 / -0.02em，左侧 42px 渐变图标块 |
+| 页面副标题 | 13px / 1.6 / `--muted`，最大宽 640px |
+| 概览数字 | 22px / 650 / 等宽数字 `tabular-nums` |
+| 卡片名称 | 15px / 600 / -0.01em |
+| 字段标签 / 分组标题 | 11.5px / 600 / 字距 0.02–0.04em |
+| 正文 / 输入 | 13px；hint 11.5px；路径与 URL 12px 等宽 |
+
+### 12.3 布局与组件
+
+- **页头** `.comp-head`：42px 渐变图标块 + 标题/副标题；右侧 34px 次按钮（刷新，`repeat`/`loader` 图标）与主按钮（`plus` 图标）。
+- **概览** `.comp-overview`：4 列计数卡（已登记 / 在线 / 需关注 / 已停用，左侧 3px 语义色条）；下方 `.comp-backends` 展示本机可用后端胶囊。计数均由 `items` 派生，不改数据流。
+- **提示条** `.comp-notice`：26px 圆角图标块 + 标题/正文；warn 态用于公网 `http://` 警告。
+- **电脑卡片** `.comp-item`（单列，`gap:14px`）：
+  - 左侧 3px 状态色条（`is-online/offline/warn/disabled`）+ 36px 头像块（在线染 `--ok-bg`）。
+  - 头行：名称 + slug 胶囊 + 后端胶囊（`mrouteagent` 蓝）+ http 警告胶囊；右列状态胶囊（圆点 + 文案 + 底色）与 34×20 开关。
+  - 失败明细 `.comp-status-detail.err` 红底条；主体两列：工作目录等宽路径胶囊（`folder` 图标，超长省略）、绑定 agent 胶囊。
+  - 脚行：延迟 / 版本 / 检测时间元数据 + 30px 操作按钮（测试 `repeat`、编辑、删除 `trash`）。
+  - 测试结果 `.comp-result`：图标 + 分类文案，`ok/bad/warn` 三态。
+- **空状态** `.comp-empty`：56px 图标块 + 说明 + 主按钮；加载中显示 `common.loading`。
+- **准备说明** `.comp-prep`：卡片化 `<details>`，summary 带 `folder` 图标与旋转箭头（`details[open]` 旋转 -135°），内部步骤列表 + 3 列 token 权限表。
+- **添加/编辑弹窗** `.modal.comp-form`：620px 宽、16px 圆角；头部含图标块 + 16px 标题 + 右上关闭；正文分「基本标识 / 连接与目录」两节，两列栅格、36px 输入框；测试按钮与 hint 同行，结果条 `.comp-testbox` 带图标；底部右对齐取消/保存。
+- **通用徽标** `.pc-chip` 统一胶囊描边与字重，跨任务/团队/对话保持一致。
+- **任务产物** `.comp-facts` 表头底色 + 10px 圆角描边；`.comp-file` 卡片 hover；下载按钮为 28px 描边小按钮。
+
+### 12.4 响应式与动效
+
+- `≤900px`：概览 2 列；卡片头、脚改纵向；操作区左对齐；表单两列改单列。
+- `≤640px`：页头操作按钮占满一行；提示条收紧；token 表横向滚动（行保留 340px 最小宽）。
+- `prefers-reduced-motion: reduce`：关闭卡片、开关、折叠箭头过渡。
+- 深色：`prefers-color-scheme: dark` 与 `[data-theme="dark"]` 两块阴影值保持一致；其余颜色全部由既有变量自动翻转。
+- 图标补充：`UiIcon.vue` 新增 `check` / `x` / `plus` 三个 24 格线性图标，沿用 `stroke="currentColor"` 与 1.85 线宽。
+- §11 第 4 条「非 mrouteagent 后端置灰」已被多后端 P1 取代：六后端（mrouteagent/dsh/pi/opencode/claude/codex）按节点能力动态启用。
+
+### 12.5 成对胶囊对齐（2026-12-24，`agent-chip` + `pc-chip`）
+
+**规范**：`agent-chip`（agent 署名/切换）与 `pc-chip`（执行电脑徽标）并排出现时，必须同高、垂直居中、留出明确间距，不得只靠行内空白分隔。
+
+| 令牌 / 规则 | 值 | 说明 |
+| --- | --- | --- |
+| `--chip-height` | `24px` | `.agent-chip` 与 `.pc-chip` 共用高度（`box-sizing: border-box`） |
+| `--chip-gap` | `8px` | 成对胶囊之间的水平间距 |
+
+- 两个胶囊统一 `display: inline-flex; align-items: center; line-height: 1; height: var(--chip-height);`；横向内边距保持各自体系：`agent-chip` `0 10px`、`pc-chip` `0 8px`。字号保持 `12.5px` / `11.5px`，高度一致后视觉中心线对齐。
+- **顺序**：轮次头、群成员栏、群发言人、会话头统一 `agent-chip → pc-chip`（先主体后环境）。composer 例外：`pc-chip` 在左、`agent-chip` 紧贴右侧模型下拉（`Chat.vue:3403-3406` 的既有布局，弹层锚点由 `Chat.vue:851` 按 `.agent-chip` 实时计算，不受顺序影响）；若改为全站一致，仅需对调 composer 两行模板。
+- 承载成对胶囊的容器改为 flex 居中：`.conv-head-text .row`（已有 `align-items:center`）、`.team-head-members .team-member`、`.team-speaker`、`.team-run-row .team-speaker`、`.turn-agent`、composer `.agent-slot`，间距统一 `var(--chip-gap)`，长名场景允许 `flex-wrap: wrap`。
+- 代码位置：`.agent-chip` 与容器规则在 `frontend/src/style.css`；`.pc-chip` 在 `frontend/src/computers.css`。

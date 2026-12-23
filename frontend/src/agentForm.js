@@ -3,6 +3,7 @@
 
 export const AGENT_KEYS = [
   'name', 'description', 'icon', 'prompt', 'model', 'computer',
+
   'modify_exec', 'bash_bg', 'schedules', 'subagents', 'vision',
   'image_gen', 'video_gen', 'memory', 'project_instructions', 'system_instructions',
   'skills', 'mcp', 'tools_allow', 'tools_deny',
@@ -13,6 +14,7 @@ export const AGENT_KEYS = [
 // 两个格子（图标占 1/3），不在这里单列。
 export const EDIT_GROUPS = [
   { title: 'agentSettings.group.head', keys: ['description', 'prompt', 'model', 'computer'] },
+
   { title: 'agentSettings.group.tools', keys: ['modify_exec', 'bash_bg', 'schedules', 'subagents', 'vision', 'image_gen', 'video_gen', 'tools_allow', 'tools_deny'] },
   { title: 'agentSettings.group.skills', keys: ['skills', 'mcp'] },
   { title: 'agentSettings.group.instructions', keys: ['project_instructions', 'system_instructions', 'memory'] },

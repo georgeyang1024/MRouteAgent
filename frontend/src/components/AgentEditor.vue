@@ -81,6 +81,7 @@ const computerOptions = computed(() => computers.value.map((c) => ({
   label: `${c.name}（${c.id}）· ${t('computers.status.' + (c.enabled ? c.status : 'disabled'))}`,
 })))
 const computerMissing = (row) => !!row.value && !computers.value.some((c) => c.id === row.value)
+
 const iconRow = computed(() => rowOf('icon'))
 const nameRow = computed(() => rowOf('name'))
 const label = (key) => { const v = t('agentKeys.' + key); return v === 'agentKeys.' + key ? key : v }

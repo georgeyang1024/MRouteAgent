@@ -7,7 +7,7 @@ import { fmtTime } from '../util'
 import { askConfirm } from '../confirm'
 import UiIcon from '../components/UiIcon.vue'
 import {
-  ALL_BACKENDS, P0_BACKENDS, backendLabel, createPayload, statusClass, testPayload,
+  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, statusClass, testPayload,
   testResultClass, updatePayload, validateComputerForm,
 } from '../computerForm'
 
@@ -22,6 +22,7 @@ const saving = ref(false)
 const testing = ref(false)
 const formResult = ref(null)
 const prepOpen = ref(false)
+const localBackends = ref(['mrouteagent'])
 
 function currentCwd() {
   try { return localStorage.getItem('taskCwd') || '' } catch { return '' }
@@ -34,6 +35,10 @@ async function load() {
     const query = currentCwd() ? '?cwd=' + encodeURIComponent(currentCwd()) : ''
     const out = await api.get('/computers' + query)
     items.value = out.items || []
+    try {
+      const caps = await api.get('/computer-backends')
+      if (Array.isArray(caps.backends)) localBackends.value = caps.backends
+    } catch { /* keep the base backend */ }
   } catch (e) {
     error.value = e.message
   } finally {
@@ -55,6 +60,9 @@ const codeLabel = (code) => {
 const boundText = (c) => (c.bound_agents || []).map((a) => a.display_name || a.name).join('、')
 const latencyText = (ms) => (ms == null ? '' : `${Math.round(Number(ms))} ms`)
 const empty = computed(() => !loading.value && !items.value.length)
+const onlineCount = computed(() => items.value.filter((c) => c.enabled && c.status === 'online').length)
+const attentionCount = computed(() => items.value.filter((c) => c.enabled && ['offline', 'unauthorized', 'incompatible', 'error'].includes(c.status)).length)
+const disabledCount = computed(() => items.value.filter((c) => !c.enabled).length)
 
 function openAdd() {
   formError.value = ''
@@ -77,7 +85,18 @@ const formPublicHttp = computed(() => {
   const raw = String(editing.value?.url || '').trim()
   return /^http:\/\//i.test(raw) && !/^http:\/\/(localhost|127\.|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(raw)
 })
-const p1Backends = ALL_BACKENDS.filter((b) => !P0_BACKENDS.includes(b))
+const availableBackends = computed(() => {
+  const f = editing.value
+  if (!f) return ALL_BACKENDS
+  if (formResult.value && Array.isArray(formResult.value.backends)) return formResult.value.backends
+  if (f.editing) {
+    const saved = items.value.find((c) => c.id === f.originalId)
+    if (saved && Array.isArray(saved.remote_backends) && saved.remote_backends.length) return saved.remote_backends
+  }
+  return localBackends.value
+})
+const unavailableLabel = (b) => t(backendUnavailableReason(b, availableBackends.value) === 'notInstalled'
+  ? 'computers.notInstalled' : 'computers.notDetected')
 
 async function testForm() {
   const f = editing.value
@@ -149,92 +168,153 @@ async function remove(c) {
 
 <template>
   <div class="comp-page">
-    <div class="comp-head">
-      <div>
-        <h1>{{ t('computers.title') }}</h1>
-        <p>{{ t('computers.subtitle') }}</p>
+    <header class="comp-head">
+      <div class="comp-head-main">
+        <span class="comp-head-icon"><UiIcon name="monitor" :size="20" /></span>
+        <div>
+          <h1>{{ t('computers.title') }}</h1>
+          <p>{{ t('computers.subtitle') }}</p>
+        </div>
       </div>
-      <div class="comp-actions">
-        <button class="ghost" :disabled="loading" @click="load">{{ t('computers.refresh') }}</button>
-        <button @click="openAdd">＋ {{ t('computers.add') }}</button>
+      <div class="comp-head-actions">
+        <button class="ghost comp-btn" :disabled="loading" @click="load">
+          <UiIcon :name="loading ? 'loader' : 'repeat'" :size="14" /> {{ t('computers.refresh') }}
+        </button>
+        <button class="comp-btn primary" @click="openAdd">
+          <UiIcon name="plus" :size="15" /> {{ t('computers.add') }}
+        </button>
       </div>
-    </div>
+    </header>
+
+    <section v-if="items.length" class="comp-overview">
+      <div class="comp-stats">
+        <div class="comp-stat">
+          <span class="comp-stat-label">{{ t('computers.statTotal') }}</span>
+          <strong class="comp-stat-value">{{ items.length }}</strong>
+        </div>
+        <div class="comp-stat ok">
+          <span class="comp-stat-label">{{ t('computers.statOnline') }}</span>
+          <strong class="comp-stat-value">{{ onlineCount }}</strong>
+        </div>
+        <div class="comp-stat warn">
+          <span class="comp-stat-label">{{ t('computers.statAttention') }}</span>
+          <strong class="comp-stat-value">{{ attentionCount }}</strong>
+        </div>
+        <div class="comp-stat muted">
+          <span class="comp-stat-label">{{ t('computers.statDisabled') }}</span>
+          <strong class="comp-stat-value">{{ disabledCount }}</strong>
+        </div>
+      </div>
+      <div class="comp-backends">
+        <span class="comp-backends-label">{{ t('computers.localBackends') }}</span>
+        <span v-for="b in localBackends" :key="b" class="comp-badge backend" :class="{ mra: b === 'mrouteagent' }">{{ backendLabel(b) }}</span>
+      </div>
+    </section>
 
     <div class="comp-notice">
-      <UiIcon name="monitor" :size="16" class="ico" />
-      <div>
-        <b>{{ t('computers.noticeTitle') }}</b> {{ t('computers.noticeBody') }}
+      <span class="comp-notice-icon"><UiIcon name="alert" :size="15" /></span>
+      <div class="comp-notice-text">
+        <b>{{ t('computers.noticeTitle') }}</b>
+        <span>{{ t('computers.noticeBody') }}</span>
       </div>
     </div>
-    <p v-if="error" class="error-text">{{ error }}</p>
+    <p v-if="error" class="comp-alert">
+      <UiIcon name="alert" :size="14" /> <span>{{ error }}</span>
+    </p>
 
     <div v-if="empty" class="comp-empty">
-      <UiIcon name="monitor" :size="34" />
+      <span class="comp-empty-icon"><UiIcon name="monitor" :size="28" /></span>
       <p>{{ t('computers.empty') }}</p>
-      <button @click="openAdd">＋ {{ t('computers.add') }}</button>
+      <button class="comp-btn primary" @click="openAdd"><UiIcon name="plus" :size="15" /> {{ t('computers.add') }}</button>
     </div>
 
+    <p v-else-if="loading && !items.length" class="comp-loading">{{ t('common.loading') }}</p>
+
     <div v-else class="comp-list">
-      <div v-for="c in items" :key="c.id" class="comp-item" :class="{ disabled: !c.enabled }">
-        <div>
-          <div class="comp-name">
-            <UiIcon name="monitor" :size="15" />
-            <strong>{{ c.name }}</strong>
-            <span class="comp-slug">{{ c.id }}</span>
+      <article v-for="c in items" :key="c.id" class="comp-item"
+               :class="[!c.enabled ? 'disabled' : '', 'is-' + (statusClass(c.status) || 'unknown')]">
+        <div class="comp-card-head">
+          <div class="comp-ident">
+            <span class="comp-avatar"><UiIcon name="monitor" :size="17" /></span>
+            <div class="comp-ident-text">
+              <div class="comp-name">
+                <strong>{{ c.name }}</strong>
+                <span class="comp-slug mono">{{ c.id }}</span>
+                <span class="comp-badge backend" :class="{ mra: c.backend === 'mrouteagent' }">{{ backendLabel(c.backend, { later: t('computers.later') }) }}</span>
+                <span v-if="c.public_http" class="comp-badge warnings" :title="t('computers.httpWarning')"><UiIcon name="alert" :size="11" /> http</span>
+              </div>
+              <div class="comp-url mono" :title="c.url">{{ c.url }}</div>
+            </div>
           </div>
-          <div class="comp-url mono" :title="c.url">{{ c.url }}</div>
-          <div class="comp-badges">
-            <span class="comp-badge" :class="{ mra: c.backend === 'mrouteagent' }">{{ backendLabel(c.backend, { later: t('computers.later') }) }}</span>
-            <span v-if="c.public_http" class="comp-badge warnings" :title="t('computers.httpWarning')">⚠ http</span>
-            <span class="comp-badge" :title="c.workdir">{{ c.workdir }}</span>
+          <div class="comp-card-side">
+            <span class="comp-status" :class="statusClass(c.status) || 'unknown'">
+              <span class="comp-dot" :class="statusClass(c.status)"></span>
+              <span>{{ statusLabel(c.status) }}</span>
+            </span>
+            <label class="comp-switch" :title="t('computers.enabledHint')">
+              <input type="checkbox" :checked="c.enabled" @change="toggleEnabled(c, $event.target.checked)" />
+              <span>{{ t('computers.enabled') }}</span>
+            </label>
           </div>
         </div>
-        <div>
-          <div class="comp-status">
-            <span class="comp-dot" :class="statusClass(c.status)"></span>
-            <span>{{ statusLabel(c.status) }}</span>
+
+        <div v-if="c.status_error" class="comp-status-detail err">
+          <UiIcon name="alert" :size="13" /><span>{{ c.status_error }}</span>
+        </div>
+
+        <div class="comp-card-body">
+          <div class="comp-fact">
+            <span class="comp-fact-label">{{ t('computers.fieldWorkdir') }}</span>
+            <span class="comp-path" :title="c.workdir"><UiIcon name="folder" :size="13" /><span>{{ c.workdir }}</span></span>
           </div>
-          <div v-if="c.status_error" class="comp-status-detail err">{{ c.status_error }}</div>
+          <div class="comp-fact">
+            <span class="comp-fact-label">{{ t('computers.boundAgents') }}</span>
+            <span v-if="c.bound_agents && c.bound_agents.length" class="comp-bound-list">
+              <span v-for="(a, i) in c.bound_agents" :key="a.name || a.display_name || i" class="comp-agent-chip">{{ a.display_name || a.name }}</span>
+            </span>
+            <span v-else class="comp-fact-empty">{{ t('computers.noBoundAgents') }}</span>
+          </div>
+        </div>
+
+        <div class="comp-card-foot">
           <div class="comp-meta">
-            <span v-if="c.latency_ms != null">{{ t('computers.latency') }} {{ latencyText(c.latency_ms) }}</span>
-            <span v-if="c.remote_version">v{{ c.remote_version }}</span>
-            <span v-if="c.last_checked_at">{{ t('computers.checkedAt', { time: fmtTime(c.last_checked_at) }) }}</span>
+            <span v-if="c.latency_ms != null" class="comp-meta-item"><UiIcon name="gauge" :size="12" /> {{ t('computers.latency') }} {{ latencyText(c.latency_ms) }}</span>
+            <span v-if="c.remote_version" class="comp-meta-item"><UiIcon name="layers" :size="12" /> v{{ c.remote_version }}</span>
+            <span v-if="c.last_checked_at" class="comp-meta-item"><UiIcon name="clock" :size="12" /> {{ t('computers.checkedAt', { time: fmtTime(c.last_checked_at) }) }}</span>
+          </div>
+          <div class="comp-actions">
+            <button class="ghost comp-btn sm" :disabled="busyId === c.id" @click="testSaved(c)">
+              <UiIcon :name="busyId === c.id ? 'loader' : 'repeat'" :size="13" />
+              {{ busyId === c.id ? t('computers.testing') : t('computers.test') }}
+            </button>
+            <button class="ghost comp-btn sm" @click="openEdit(c)">{{ t('common.edit') }}</button>
+            <button class="danger comp-btn sm" @click="remove(c)"><UiIcon name="trash" :size="13" /> {{ t('common.delete') }}</button>
           </div>
         </div>
-        <div>
-          <div class="comp-bound">
-            <span>{{ t('computers.boundAgents') }}</span>
-            <span v-if="c.bound_agents && c.bound_agents.length">{{ boundText(c) }}</span>
-            <span v-else class="muted">{{ t('computers.noBoundAgents') }}</span>
-          </div>
-        </div>
-        <div class="comp-actions">
-          <label class="comp-switch" :title="t('computers.enabledHint')">
-            <input type="checkbox" :checked="c.enabled" @change="toggleEnabled(c, $event.target.checked)" />
-            {{ t('computers.enabled') }}
-          </label>
-          <button class="ghost" :disabled="busyId === c.id" @click="testSaved(c)">
-            {{ busyId === c.id ? t('computers.testing') : t('computers.test') }}
-          </button>
-          <button class="ghost" @click="openEdit(c)">{{ t('common.edit') }}</button>
-          <button class="danger" @click="remove(c)">{{ t('common.delete') }}</button>
-        </div>
+
         <div v-if="results[c.id]" class="comp-result" :class="testResultClass(results[c.id].code)">
-          {{ results[c.id].ok ? results[c.id].message : codeLabel(results[c.id].code) + '：' + results[c.id].message }}
-          <template v-if="results[c.id].warning"> · ⚠ {{ results[c.id].warning }}</template>
+          <UiIcon :name="results[c.id].ok ? 'check' : 'alert'" :size="14" />
+          <span class="comp-result-text">
+            {{ results[c.id].ok ? results[c.id].message : codeLabel(results[c.id].code) + '：' + results[c.id].message }}
+            <template v-if="results[c.id].warning"> · ⚠ {{ results[c.id].warning }}</template>
+          </span>
         </div>
-      </div>
+      </article>
     </div>
 
     <details class="comp-prep" :open="prepOpen" @toggle="prepOpen = $event.target.open">
-      <summary>{{ t('computers.prepTitle') }}</summary>
+      <summary>
+        <UiIcon name="folder" :size="15" />
+        <span>{{ t('computers.prepTitle') }}</span>
+        <span class="comp-prep-chev"></span>
+      </summary>
       <div class="comp-prep-body">
-        <p class="small">{{ t('computers.prepIntro') }}</p>
-        <ul class="comp-prep-list">
+        <p class="hint">{{ t('computers.prepIntro') }}</p>
+        <ol class="comp-prep-list">
           <li>{{ t('computers.prepStep1') }}</li>
           <li>{{ t('computers.prepStep2') }}</li>
           <li>{{ t('computers.prepStep3') }}</li>
-        </ul>
+        </ol>
         <div class="comp-token-table">
           <div class="comp-token-row head">
             <span>{{ t('computers.tokenPerm') }}</span><span>{{ t('computers.tokenComputer') }}</span>
@@ -250,14 +330,19 @@ async function remove(c) {
       </div>
     </details>
 
-    <div v-if="editing" class="modal-mask fit" @click.self="closeForm">
+    <div v-if="editing" class="modal-mask fit comp-modal-mask" @click.self="closeForm">
       <form class="modal comp-form" @submit.prevent="save">
-        <div class="modal-head">
-          <h3>{{ editing.editing ? t('computers.editTitle', { name: editing.name }) : t('computers.addTitle') }}</h3>
-          <span class="spacer"></span>
-          <button type="button" class="ghost" @click="closeForm">{{ t('common.cancel') }}</button>
+        <div class="modal-head comp-form-head">
+          <span class="comp-head-icon"><UiIcon name="monitor" :size="18" /></span>
+          <div class="comp-form-title">
+            <h3>{{ editing.editing ? t('computers.editTitle', { name: editing.name }) : t('computers.addTitle') }}</h3>
+          </div>
+          <button type="button" class="comp-form-close" :aria-label="t('common.close')" :title="t('common.close')" @click="closeForm">
+            <UiIcon name="x" :size="16" />
+          </button>
         </div>
-        <div class="modal-body">
+        <div class="modal-body comp-form-body">
+          <div class="comp-form-section">{{ t('computers.formIdentity') }}</div>
           <div class="row2">
             <label class="field">
               <span>{{ t('computers.fieldId') }}</span>
@@ -269,12 +354,14 @@ async function remove(c) {
               <input v-model="editing.name" :placeholder="t('computers.fieldNamePlaceholder')" />
             </label>
           </div>
+          <div class="comp-form-section">{{ t('computers.formConnection') }}</div>
           <div class="row2">
             <label class="field">
               <span>{{ t('computers.fieldBackend') }}</span>
               <select v-model="editing.backend">
-                <option v-for="b in P0_BACKENDS" :key="b" :value="b">{{ backendLabel(b) }}</option>
-                <option v-for="b in p1Backends" :key="b" :value="b" disabled>{{ backendLabel(b, { later: t('computers.later') }) }}</option>
+                <option v-for="b in ALL_BACKENDS" :key="b" :value="b" :disabled="!availableBackends.includes(b)">
+                  {{ backendLabel(b) }}{{ availableBackends.includes(b) ? '' : `（${unavailableLabel(b)}）` }}
+                </option>
               </select>
             </label>
             <label class="field">
@@ -283,8 +370,8 @@ async function remove(c) {
             </label>
           </div>
           <div v-if="formPublicHttp" class="comp-notice warn">
-            <UiIcon name="alert" :size="15" class="ico" />
-            <span>{{ t('computers.httpWarning') }}</span>
+            <span class="comp-notice-icon"><UiIcon name="alert" :size="14" /></span>
+            <span class="comp-notice-text">{{ t('computers.httpWarning') }}</span>
           </div>
           <label class="field">
             <span>{{ t('computers.fieldToken') }}</span>
@@ -297,28 +384,29 @@ async function remove(c) {
             <input v-model="editing.workdir" class="mono" placeholder="/data/mrouteagent-work" spellcheck="false" />
           </label>
           <label class="comp-switch" :title="t('computers.enabledHint')">
-            <input v-model="editing.enabled" type="checkbox" /> {{ t('computers.enabled') }}
+            <input v-model="editing.enabled" type="checkbox" /> <span>{{ t('computers.enabled') }}</span>
           </label>
 
-          <div class="row" style="margin-top: 12px">
-            <button type="button" class="ghost" :disabled="testing" @click="testForm">
+          <div class="comp-test-row">
+            <button type="button" class="ghost comp-btn" :disabled="testing" @click="testForm">
+              <UiIcon :name="testing ? 'loader' : 'repeat'" :size="14" />
               {{ testing ? t('computers.testing') : t('computers.test') }}
             </button>
-            <span class="spacer"></span>
-            <span class="small muted">{{ t('computers.testBeforeSave') }}</span>
+            <span class="hint">{{ t('computers.testBeforeSave') }}</span>
           </div>
-          <div class="comp-testbox" :class="[formResult ? 'show' : '', formResult ? testResultClass(formResult.code) : '']">
-            <template v-if="formResult">
+          <div v-if="formResult" class="comp-testbox show" :class="testResultClass(formResult.code)">
+            <UiIcon :name="formResult.ok ? 'check' : 'alert'" :size="14" />
+            <span>
               <b>{{ formResult.ok ? t('computers.testOk') : codeLabel(formResult.code) }}</b>
               <span> {{ formResult.message }}</span>
               <template v-if="formResult.warning"> · ⚠ {{ formResult.warning }}</template>
-            </template>
+            </span>
           </div>
           <p class="comp-form-error" :class="{ show: !!formError }">{{ formError ? (t(formError) === formError ? formError : t(formError)) : '' }}</p>
         </div>
-        <div class="modal-foot">
-          <button type="button" class="ghost" @click="closeForm">{{ t('common.cancel') }}</button>
-          <button type="submit" :disabled="saving">{{ saving ? '…' : t('common.save') }}</button>
+        <div class="modal-foot comp-form-foot">
+          <button type="button" class="ghost comp-btn" @click="closeForm">{{ t('common.cancel') }}</button>
+          <button type="submit" class="comp-btn primary" :disabled="saving">{{ saving ? '…' : t('common.save') }}</button>
         </div>
       </form>
     </div>

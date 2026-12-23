@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  ALL_BACKENDS, P0_BACKENDS, backendLabel, createPayload, isUnchangedToken, outputUrl,
+  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, isUnchangedToken, outputUrl,
   statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
 } from '../src/computerForm.js'
 
@@ -20,7 +20,10 @@ test('validateComputerForm accepts a valid new form and returns an i18n key othe
   assert.equal(validateComputerForm({ ...base, workdir: '/' }, false), 'computers.errors.workdir')
   assert.equal(validateComputerForm({ ...base, workdir: 'C:\\' }, false), 'computers.errors.workdir')
   assert.equal(validateComputerForm({ ...base, token: '' }, false), 'computers.errors.token')
-  assert.equal(validateComputerForm({ ...base, backend: 'codex' }, false), 'computers.errors.backend')
+  for (const backend of ALL_BACKENDS) {
+    assert.equal(validateComputerForm({ ...base, backend }, false), '')
+  }
+  assert.equal(validateComputerForm({ ...base, backend: 'unknown' }, false), 'computers.errors.backend')
   // editing: id stays, token may be left blank
   assert.equal(validateComputerForm({ ...base, token: '' }, true), '')
 })
@@ -48,9 +51,11 @@ test('status and test-result classes follow the design mapping', () => {
   assert.equal(testResultClass('ok'), 'ok')
   assert.equal(testResultClass('unreachable'), 'bad')
   assert.equal(testResultClass('workdir'), 'warn')
-  assert.deepEqual(P0_BACKENDS, ['mrouteagent'])
-  assert.deepEqual(ALL_BACKENDS.slice(0, 2), ['mrouteagent', 'codex'])
-  assert.equal(backendLabel('codex', { later: '后续支持' }), 'codex（后续支持）')
+  assert.deepEqual(ALL_BACKENDS, ['mrouteagent', 'dsh', 'pi', 'opencode', 'claude', 'codex'])
+  assert.equal(backendLabel('codex', { codex: 'Codex' }), 'Codex')
+  assert.equal(backendUnavailableReason('claude', ['mrouteagent']), 'notInstalled')
+  assert.equal(backendUnavailableReason('dsh', ['mrouteagent']), 'notDetected')
+  assert.equal(backendUnavailableReason('pi', ['mrouteagent', 'pi']), '')
 })
 
 test('outputUrl encodes the task id and each path segment', () => {

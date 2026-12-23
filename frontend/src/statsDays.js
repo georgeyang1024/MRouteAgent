@@ -29,13 +29,19 @@ export function dateRows(byDate, { key, dir }, today) {
 
   return rows.map((r) => {
     const weekday = weekdayOf(r.date)
+    const prompt = r.prompt_tokens || 0
+    const cached = Math.min(r.cached_tokens || 0, prompt)
+    const uncached = Math.max(0, prompt - cached)
     return {
       ...r,
+      cached_tokens: cached,
+      uncached_tokens: uncached,
       exchanges: r.exchanges || 0,
       weekday,
       isToday: r.date === today,
       weekend: weekday >= 6,
-      inPct: maxTokens ? ((r.prompt_tokens || 0) / maxTokens) * 100 : 0,
+      inPct: maxTokens ? (uncached / maxTokens) * 100 : 0,
+      cachePct: maxTokens ? (cached / maxTokens) * 100 : 0,
       outPct: maxTokens ? ((r.completion_tokens || 0) / maxTokens) * 100 : 0,
       costPct: r.cost == null || maxCost == null ? null : maxCost ? (r.cost / maxCost) * 100 : 0,
     }

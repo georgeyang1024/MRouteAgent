@@ -47,7 +47,21 @@ test('token bars share the busiest-day scale and cost is null without cost', () 
   const result = dateRows(rows, { key: 'date', dir: 'asc' }, '')
   const busiest = result.find((r) => r.date === '2026-12-04')
   const half = result.find((r) => r.date === '2026-12-02')
-  assert.equal(busiest.inPct + busiest.outPct, 100)
-  assert.equal(half.inPct + half.outPct, 50)
+  assert.equal(busiest.inPct + busiest.cachePct + busiest.outPct, 100)
+  assert.equal(half.inPct + half.cachePct + half.outPct, 50)
   assert.equal(busiest.costPct, null)
+})
+
+test('cached input splits the input share from prompt tokens', () => {
+  const withCache = [
+    { date: '2026-12-02', prompt_tokens: 100, cached_tokens: 60, completion_tokens: 100,
+      total_tokens: 200, cost: null },
+  ]
+  const r = dateRows(withCache, { key: 'date', dir: 'asc' }, '')[0]
+  assert.equal(r.cached_tokens, 60)
+  assert.equal(r.uncached_tokens, 40)
+  assert.equal(r.cachePct, 30)
+  assert.equal(r.inPct, 20)
+  assert.equal(r.outPct, 50)
+  assert.equal(r.inPct + r.cachePct + r.outPct, 100)
 })

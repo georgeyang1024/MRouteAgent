@@ -2218,7 +2218,8 @@ class Database:
             return datetime.datetime.fromisoformat(text).timestamp()
         return cut(start, False), cut(end, True)
 
-    NUMBERS = ("prompt_tokens", "completion_tokens", "total_tokens", "calls", "gen_ms", "timed_tokens", "exchanges")
+    NUMBERS = ("prompt_tokens", "completion_tokens", "total_tokens", "calls", "gen_ms", "timed_tokens",
+               "exchanges", "cached_tokens")
 
     def stats(self, group: tuple[str, ...] = ("date", "model"), start: Any = None, end: Any = None,
               model: str | None = None, currency: str = "CNY") -> list[dict]:
@@ -2227,8 +2228,9 @@ class Database:
 
         `group` picks the parts to add up over, "date", "model", or both, and the
         rows carry exactly those keys plus the numbers - the four usage
-        counts, `gen_ms`, the milliseconds spent generating, `timed_tokens`,
-        the output tokens those milliseconds belong to, `delivery_ms`,
+        counts, `cached_tokens`, the cached prompt tokens (clamped to the
+        prompt tokens; ADR 0131), `gen_ms`, the milliseconds spent generating,
+        `timed_tokens`, the output tokens those milliseconds belong to, `delivery_ms`,
         the average wall-clock milliseconds of the turns this group's model
         delivered (None when it delivered none; ADR 0052), `cost`, the
         estimated cost in `currency` at each day's price and dollar rate (None
@@ -2265,7 +2267,7 @@ class Database:
         def row(day: str, name: str) -> dict:
             return fine.setdefault((day, name), {
                 "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0, "gen_ms": 0.0,
-                "timed_tokens": 0, "exchanges": 0, "cached": 0, "paid_usd": None})
+                "timed_tokens": 0, "exchanges": 0, "cached_tokens": 0, "paid_usd": None})
 
         where, params = ["mu.ts >= ?", "mu.ts < ?"], [lo, hi]
         if model:
@@ -2289,7 +2291,7 @@ class Database:
             g["calls"] += int(r["calls"] or 0)
             g["gen_ms"] += float(r["ms"] or 0)
             g["timed_tokens"] += int(r["timed"] or 0)
-            g["cached"] += int(r["cached"] or 0)
+            g["cached_tokens"] += int(r["cached"] or 0)
             if r["paid"] is not None:
                 g["paid_usd"] = float(r["paid"])
 
@@ -2348,7 +2350,7 @@ class Database:
                 g["gen_ms"] += sms
                 if sms > 0:
                     g["timed_tokens"] += sct
-                g["cached"] += min(share(cached, i), spt)
+                g["cached_tokens"] += min(share(cached, i), spt)
 
         book, rates = PriceBook(self), RateBook(self)
         for (day, name), g in fine.items():
@@ -2360,7 +2362,7 @@ class Database:
                 continue
             price = book.at(name, day) if g["prompt_tokens"] or g["completion_tokens"] else None
             if price is not None:
-                yuan = cost(price, g["prompt_tokens"], g["completion_tokens"], g["cached"])
+                yuan = cost(price, g["prompt_tokens"], g["completion_tokens"], g["cached_tokens"])
                 g["cost"] = yuan / rate if currency == "USD" else yuan
         return fine, delivered
 

@@ -1,11 +1,11 @@
 """Agent 配置内核（spec 0116 / ADR 0116）：YAML 解析、两级查找与一轮装配的纯函数。
 
-一个 agent 是一个 YAML 文件定义的一组配置，在对话、智能体任务、接入、值守四个
-场景（slot）上选中它，它就代替主 agent：定义了的 key 覆盖该场景的系统配置并
-锁定（空列表也算定义了），没定义的 key 走该场景的系统配置；再经系统上限收口
-（系统关停的 Skill、停用的系统 MCP、没配地址的生成服务任何 agent 都拿不到）与
-场景钳制收口（任务/值守没有定时任务工具、任务不支持子智能体、接入不收图片，
-见 ``SCENARIO_CLAMPS``）。每一项都标来源（Agent 定义／系统配置），定义了也不
+一个 agent 是一个 YAML 文件定义的一组配置，在对话、接入、值守三个场景（slot）
+上选中它，它就代替主 agent：定义了的 key 覆盖该场景的系统配置并锁定（空列表也
+算定义了），没定义的 key 走该场景的系统配置；再经系统上限收口（系统关停的
+Skill、停用的系统 MCP、没配地址的生成服务任何 agent 都拿不到）与场景钳制收口
+（值守没有定时任务工具、接入不收图片，见 ``SCENARIO_CLAMPS``）。智能体任务
+只用通用 agent，不在 agent 位置上（ADR 0133）。每一项都标来源（Agent 定义／系统配置），定义了也不
 生效的项标 inactive。提示词只认 ``prompt`` 一个 key（2026-12-12 砍掉
 ``prompt_file``，文件里还留着它就判为有误）。
 
@@ -13,7 +13,7 @@
 与 skills._levels 一致，home 不算），系统 agent 在 ``<数据目录>/agents/``；
 项目同名优先。一个位置最多 50 个，与 Skill 上限一致。
 
-这是唯一的新接缝：四个位置的装配都改调 :func:`resolve`；通用 agent 不选 agent
+这是唯一的新接缝：三个位置的装配都改调 :func:`resolve`；通用 agent 不选 agent
 时走 agent.py 原路径，不经这里。状态全部从参数传入（settings 快照、系统 MCP
 名单等），本模块不做 IO 之外的决定。
 """
@@ -29,22 +29,20 @@ import yaml
 
 from . import project_mcp, skills
 from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, COMPACTION_THRESHOLD_MAX, COMPACTION_THRESHOLD_MIN,
-                       DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, TASK_COMPACTION_THRESHOLD)
+                       DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT)
 
-SLOTS = ("chat", "task", "integration", "assistant")
-SLOT_PAGES = {"chat": "对话设置", "task": "子智能体设置", "integration": "接入设置", "assistant": "值守设置"}
-SLOT_NAMES = {"chat": "对话", "task": "任务", "integration": "接入", "assistant": "值守"}
-# 场景钳制（2026-12-12）：agent 只有一套定义，但有些 key 在某些场景里用不上，
-# 装配时强制关掉；agent 定义了的项标成不生效并给出警告（ADR 0116 第 2 节）。
+SLOTS = ("chat", "integration", "assistant")
+SLOT_PAGES = {"chat": "对话设置", "integration": "接入设置", "assistant": "值守设置"}
+SLOT_NAMES = {"chat": "对话", "integration": "接入", "assistant": "值守"}
+# 场景钳制（2026-12-12；2026-12-21 随任务位置取消只剩两项）：agent 只有一套定义，
+# 但有些 key 在某些场景里用不上，装配时强制关掉；agent 定义了的项标成不生效并给出警告。
 SCENARIO_CLAMPS = {
-    "schedules": ("task", "assistant"),
-    "subagents": ("task",),
+    "schedules": ("assistant",),
     "vision": ("integration",),
     "computer": ("assistant",),
 }
 SCENARIO_CLAMP_REASONS = {
-    "schedules": "任务与值守场景没有定时任务工具",
-    "subagents": "任务场景不支持子智能体",
+    "schedules": "值守场景没有定时任务工具",
     "vision": "接入场景不收图片",
     "computer": "值守轮不跨机（外发工具只在本机值守管理器上装配）",
 }
@@ -377,19 +375,6 @@ def system_config(slot: str, settings: dict) -> dict:
                 "model": {"sort": str(s.get("model_sort_chat", DEFAULT_SETTINGS["model_sort_chat"]))},
                 "max_steps": _int(s, "max_steps_chat"), "timeout_s": _int(s, "chat_timeout_s"),
                 "compaction_threshold": _fraction(s, "compaction_threshold_chat")}
-    if slot == "task":
-        # ADR 0035：任务位置不加载项目配置；定时任务与委派是位置硬限制
-        switches = {"modify_exec": _bool(s, "task_modify_exec"), "bash_bg": _bool(s, "task_bash_background"),
-                    "memory": _bool(s, "task_memory"), "vision": _bool(s, "task_vision"),
-                    "image_gen": _bool(s, "task_generate_image"), "video_gen": _bool(s, "task_generate_video"),
-                    "system_mcp": _bool(s, "task_system_mcp"), "system": _bool(s, "task_system_skills"),
-                    "system_instructions": _bool(s, "task_system_instructions"),
-                    "schedules": False, "project_mcp": False, "skills": False,
-                    "project_instructions": False, "tasks": False, "subagents": False}
-        return {"page": SLOT_PAGES[slot], "switches": switches, "computer": "",
-                "model": {"sort": str(s.get("model_sort_task", DEFAULT_SETTINGS["model_sort_task"]))},
-                "max_steps": _int(s, "max_steps_task"), "timeout_s": _int(s, "task_timeout_s"),
-                "compaction_threshold": TASK_COMPACTION_THRESHOLD}
     if slot == "integration":
         saved = s.get("integration_switches")
         saved = saved if isinstance(saved, dict) else {}
