@@ -212,15 +212,16 @@ class ComputerClient:
         return headers
 
     async def _request(self, method: str, path: str, *, json_body=None, content=None,
-                       headers: dict | None = None) -> httpx.Response:
+                       headers: dict | None = None, auth: bool = True) -> httpx.Response:
         url = self.base_url + path
+        hdrs = self._headers(headers) if auth else dict(headers or {})
         try:
             if json_body is not None:
-                resp = await self.http.request(method, url, json=json_body, headers=self._headers(headers))
+                resp = await self.http.request(method, url, json=json_body, headers=hdrs)
             elif content is not None:
-                resp = await self.http.request(method, url, content=content, headers=self._headers(headers))
+                resp = await self.http.request(method, url, content=content, headers=hdrs)
             else:
-                resp = await self.http.request(method, url, headers=self._headers(headers))
+                resp = await self.http.request(method, url, headers=hdrs)
         except httpx.TimeoutException:
             raise ComputerError("timeout", "请求超时") from None
         except httpx.ConnectError as e:
@@ -263,6 +264,29 @@ class ComputerClient:
 
     async def probe(self, workdir: str) -> dict:
         return await self._json("POST", "/api/computer/probe", json_body={"workdir": workdir})
+
+    async def list_models(self, backend: str) -> dict:
+        try:
+            return await self._json("GET", f"/api/computer/models?backend={quote(str(backend), safe='')}")
+        except ComputerError as e:
+            if e.code == "not_found":
+                raise ComputerError("incompatible", "远端节点不支持列出模型（缺少 /api/computer/models）") from None
+            raise
+
+    async def public_models(self) -> list:
+        """Legacy-node fallback: the node's public read API ``GET /api/models``.
+
+        Older mrouteagent nodes have no /api/computer/models; their model table
+        is readable without a token (ADR 0044, read APIs need no token).
+        """
+        resp = await self._request("GET", "/api/models", auth=False)
+        try:
+            body = resp.json()
+        except ValueError:
+            raise ComputerError("incompatible", "远端 /api/models 响应不是 JSON") from None
+        if not isinstance(body, list):
+            raise ComputerError("incompatible", "远端 /api/models 响应格式不兼容")
+        return body
 
     async def submit(self, payload: dict) -> dict:
         return await self._json("POST", "/api/computer/tasks", json_body=payload)
@@ -478,6 +502,7 @@ def build_payload(db, task: dict, session: dict, assembled: dict | None, compute
         "deadline_s": float(time_limit or 0),
         "computer_hop": 0,
         "visited": [computers.instance_id(db)],
+        "computer_model": str(computer.get("model") or ""),
         "origin_computer_id": computer.get("id") or "",
         "origin_computer_name": computer.get("name") or computer.get("id") or "",
     }
@@ -643,7 +668,8 @@ async def run_remote_turn(manager, task: dict, session: dict | None, assembled: 
             hello = await client.hello()
         except ComputerError as e:
             return fail(e.code, computers.error_text(row, e.code, e.message), record=True)
-        if str(hello.get("instance_id") or "") == computers.instance_id(db):
+        if (str(hello.get("instance_id") or "") == computers.instance_id(db)
+                and not computers.allows_self_dispatch(row["backend"])):
             return fail("self", computers.error_text(row, "self"))
         backends = hello.get("backends") if isinstance(hello.get("backends"), list) else []
         if row["backend"] not in backends:
@@ -966,6 +992,16 @@ def register(api, state) -> None:
                 "backends": computers.P0_BACKENDS(db),
                 "capabilities": ["tasks", "cancel", "files", "probe"]}
 
+    @api.get("/computer/models")
+    async def computer_models(request: Request, backend: str = "mrouteagent"):
+        """The models this node's ``backend`` currently offers (ADR 0135)."""
+        guard(request)
+        backend = str(backend or "mrouteagent").strip().lower()
+        if backend not in computers.P0_BACKENDS(db):
+            raise _HttpError(400, "incompatible", f"本节点不支持后端 {backend}")
+        models = await computer_backends.list_models(backend, db)
+        return {"backend": backend, "models": models}
+
     @api.post("/computer/probe")
     async def computer_probe(request: Request):
         guard(request)
@@ -986,7 +1022,11 @@ def register(api, state) -> None:
         if backend not in available:
             raise _HttpError(400, "incompatible", f"本节点不支持后端 {backend}")
         origin_instance = str(payload.get("origin_instance_id") or "")
-        if origin_instance == local_instance:
+        # A terminal CLI backend on this very node is not a loop (ADR 0135): the
+        # CLI never routes the turn back into MRouteAgent. mrouteagent stays refused.
+        self_origin = origin_instance == local_instance
+        terminal_self = self_origin and computers.allows_self_dispatch(backend)
+        if self_origin and not terminal_self:
             raise _HttpError(403, "self", "不能把本机自身作为电脑派发")
         hop_raw = payload.get("computer_hop", 0)
         if isinstance(hop_raw, bool) or not isinstance(hop_raw, int) or hop_raw < 0:
@@ -996,7 +1036,10 @@ def register(api, state) -> None:
             visited = []
         if not isinstance(visited, list) or any(not isinstance(x, str) for x in visited):
             raise _HttpError(400, "bad_request", "visited 必须是字符串列表")
-        if hop_raw > MAX_COMPUTER_HOP or local_instance in visited:
+        # A self dispatch carries this node in `visited` as its origin; only that
+        # exact shape is allowed, any other self hit still means loop.
+        self_visited = terminal_self and visited == [local_instance]
+        if hop_raw > MAX_COMPUTER_HOP or (local_instance in visited and not self_visited):
             raise _HttpError(403, "loop", "电脑链路成环或超过最大跳数")
 
         # Payload validation.
@@ -1090,9 +1133,14 @@ def register(api, state) -> None:
             raise _HttpError(400, "workdir", f"无法创建工作区：{e}") from None
 
         settings = load_settings(db)
+        agent_model = agent_def.get("model") if isinstance(agent_def.get("model"), dict) else {}
+        computer_model = str(payload.get("computer_model") or "").strip()
+        if backend == "mrouteagent" and computer_model:
+            # The computer record pins the model on a mrouteagent node (ADR 0135).
+            agent_model = {"pin": computer_model}
         model_info = computers.resolve_remote_model(
-            db, agent_def.get("model") if isinstance(agent_def.get("model"), dict) else {},
-            mode, settings, computer_name=str(payload.get("origin_computer_name") or ""))
+            db, agent_model, mode, settings,
+            computer_name=str(payload.get("origin_computer_name") or ""))
         rid = "rcpt_" + secrets.token_hex(8)
         session_id = "s_" + secrets.token_hex(8)
         meta = {

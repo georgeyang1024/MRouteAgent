@@ -216,3 +216,181 @@ def test_root_workdir_is_rejected(tmp_path, monkeypatch):
                                            "token": "t", "workdir": "/"})
         assert r.status_code == 400
     state.db.close()
+
+
+def test_self_connection_allowed_for_cli_backend_only(tmp_path, monkeypatch):
+    isolate_dirs(monkeypatch, tmp_path)
+    from mrouteagent import computer_backends
+    monkeypatch.setattr(computer_backends, "detected_backends", lambda: ["pi"])
+    monkeypatch.setenv("MROUTEAGENT_COMPUTER_BACKENDS", "pi")
+    state = make_state(tmp_path)
+    token = state.db.create_token("pc", computer=True)["token"]
+    workdir = tmp_path / "w"
+    with live_server(state) as base:
+        admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
+        with TestClient(create_app(state), headers=admin) as c:
+            r = c.post("/api/computers", json={"id": "me-pi", "name": "本机 Pi", "backend": "pi",
+                                               "url": base, "token": token, "workdir": str(workdir)})
+            assert r.status_code == 200, r.text
+            out = c.post("/api/computers/me-pi/test").json()
+            assert out["ok"] is True and out["code"] == "ok", out
+            assert out["backends"] == ["mrouteagent", "pi"]
+            # the same address with the mrouteagent backend still points at itself
+            r = c.post("/api/computers", json={"id": "me-mra", "name": "本机", "url": base,
+                                               "token": token, "workdir": str(workdir)})
+            assert r.status_code == 200, r.text
+            out = c.post("/api/computers/me-mra/test").json()
+            assert out["ok"] is False and out["code"] == "self"
+    state.db.close()
+
+
+def test_model_field_and_url_backend_uniqueness(tmp_path, monkeypatch):
+    isolate_dirs(monkeypatch, tmp_path)
+    state = make_state(tmp_path)
+    admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
+    body = {"id": "a", "name": "A", "url": "http://host:1", "token": "nat_secret_token_value_123456",
+            "workdir": "/work", "backend": "pi", "model": "opencode-go/glm-5.3-flash"}
+    with TestClient(create_app(state), headers=admin) as c:
+        r = c.post("/api/computers", json=body)
+        assert r.status_code == 200 and r.json()["model"] == "opencode-go/glm-5.3-flash"
+        # duplicate url + same backend conflicts; same url with another backend is allowed
+        assert c.post("/api/computers", json={**body, "id": "b"}).status_code == 409
+        r = c.post("/api/computers", json={**body, "id": "c", "backend": "dsh", "model": ""})
+        assert r.status_code == 200 and r.json()["model"] == ""
+        assert c.put("/api/computers/c", json={"backend": "pi"}).status_code == 409
+        # model can be updated and cleared; whitespace is rejected
+        assert c.put("/api/computers/a", json={"model": "opencode-go/hy4-flash"}).json()["model"] == "opencode-go/hy4-flash"
+        assert c.put("/api/computers/a", json={"model": ""}).json()["model"] == ""
+        assert c.put("/api/computers/a", json={"model": "bad model"}).status_code == 400
+        listed = {i["id"]: i for i in c.get("/api/computers").json()["items"]}
+        assert "model" in listed["a"] and "model" in listed["c"]
+    state.db.close()
+
+
+def test_models_endpoint_controller_and_node(tmp_path, monkeypatch):
+    import httpx
+    isolate_dirs(monkeypatch, tmp_path)
+    rdir = tmp_path / "remote"
+    rdir.mkdir()
+    remote = make_state(rdir)
+    rtoken = remote.db.create_token("pc", computer=True)["token"]
+    with live_server(remote) as base:
+        with httpx.Client(base_url=base, timeout=15, trust_env=False) as h:
+            hdr = {"Authorization": f"Bearer {rtoken}"}
+            r = h.get("/api/computer/models?backend=mrouteagent", headers=hdr)
+            assert r.status_code == 200 and r.json()["models"] == ["fake/m"], r.text
+            r = h.get("/api/computer/models?backend=pi", headers=hdr)
+            assert r.status_code == 400 and r.json()["code"] == "incompatible"
+            assert h.get("/api/computer/models?backend=mrouteagent").status_code == 401
+        state = make_state(tmp_path / "local")
+        admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
+        with TestClient(create_app(state), headers=admin) as c:
+            r = c.post("/api/computers/models", json={"url": base, "token": rtoken,
+                                                      "backend": "mrouteagent"})
+            out = r.json()
+            assert r.status_code == 200 and out["ok"] is True and out["models"] == ["fake/m"], out
+            # a saved computer supplies its stored token when the form leaves it blank
+            c.post("/api/computers", json={"id": "pc", "name": "PC", "url": base,
+                                           "token": rtoken, "workdir": str(tmp_path / "w")})
+            out = c.post("/api/computers/models", json={"id": "pc", "url": base, "token": "",
+                                                        "backend": "mrouteagent"}).json()
+            assert out["ok"] is True and out["models"] == ["fake/m"]
+            out = c.post("/api/computers/models", json={"url": base, "token": rtoken,
+                                                        "backend": "pi"}).json()
+            assert out["ok"] is False and out["code"] == "incompatible"
+        state.db.close()
+    remote.db.close()
+
+
+def test_legacy_node_model_listing_falls_back_to_public_models(tmp_path, monkeypatch):
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    isolate_dirs(monkeypatch, tmp_path)
+
+    async def hello(request):
+        return JSONResponse({"name": "old-node", "version": "0.6.2",
+                             "instance_id": "legacy-instance-id",
+                             "backends": ["mrouteagent"],
+                             "capabilities": ["tasks", "cancel", "files", "probe"]})
+
+    async def models(request):
+        assert "authorization" not in {k.lower() for k in request.headers}
+        return JSONResponse([
+            {"provider_name": "opencode-go", "model": "hy4", "enabled": True, "provider_enabled": True},
+            {"provider_name": "opencode-go", "model": "old-off", "enabled": False, "provider_enabled": True},
+            {"provider_name": "off-provider", "model": "x", "enabled": True, "provider_enabled": False},
+        ])
+
+    app = Starlette(routes=[Route("/api/computer/hello", hello), Route("/api/models", models)])
+    state = make_state(tmp_path)
+    token = state.db.create_token("pc", computer=True)["token"]
+    with live_server(state, app=app) as base:
+        admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
+        with TestClient(create_app(state), headers=admin) as c:
+            r = c.post("/api/computers/models", json={"url": base, "token": token,
+                                                      "backend": "mrouteagent"})
+            out = r.json()
+            assert r.status_code == 200 and out["ok"] is True, out
+            assert out["models"] == ["opencode-go/hy4"]
+            # CLI backends never fall back to the mrouteagent model table
+            out = c.post("/api/computers/models", json={"url": base, "token": token,
+                                                        "backend": "pi"}).json()
+            assert out["ok"] is False and out["code"] == "incompatible"
+    state.db.close()
+
+
+def test_self_target_records_need_no_url_or_token(tmp_path, monkeypatch):
+    isolate_dirs(monkeypatch, tmp_path)
+    from mrouteagent import computer_backends, computers
+
+    monkeypatch.setattr(computer_backends, "detected_backends", lambda: ["pi"])
+    monkeypatch.setenv("MROUTEAGENT_COMPUTER_BACKENDS", "pi")
+
+    async def fake_list(backend, db=None):
+        return ["m/fake"]
+
+    monkeypatch.setattr(computer_backends, "list_models", fake_list)
+    state = make_state(tmp_path)
+    workdir = tmp_path / "w"
+    with live_server(state) as base:
+        admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
+        with TestClient(create_app(state), headers=admin, base_url=base) as c:
+            # self target: the body carries no url or token
+            r = c.post("/api/computers", json={"id": "local-pi", "name": "本机 Pi", "backend": "pi",
+                                               "target": "self", "workdir": str(workdir)})
+            assert r.status_code == 200, r.text
+            item = r.json()
+            assert item["target"] == "self" and item["url"] == base
+            assert item["token_set"] is True
+            self_token = computers.ensure_self_token(state.db)
+            assert state.db.get_computer("local-pi")["token"] == self_token
+            # test connection and model listing work with the managed self token
+            out = c.post("/api/computers/local-pi/test").json()
+            assert out["ok"] is True, out
+            out = c.post("/api/computers/models", json={"backend": "pi", "target": "self"}).json()
+            assert out["ok"] is True and out["models"] == ["m/fake"], out
+            # unsaved form values also work in self mode
+            out = c.post("/api/computers/test", json={"backend": "pi", "target": "self",
+                                                      "workdir": str(workdir)}).json()
+            assert out["ok"] is True, out
+            out = c.post("/api/computers/models", json={"id": "local-pi", "backend": "pi",
+                                                        "target": "self"}).json()
+            assert out["ok"] is True and out["models"] == ["m/fake"], out
+            # mrouteagent can never target this service
+            r = c.post("/api/computers", json={"id": "bad", "name": "X", "backend": "mrouteagent",
+                                               "target": "self", "workdir": str(workdir)})
+            assert r.status_code == 400
+            r = c.post("/api/computers/test", json={"backend": "mrouteagent", "target": "self",
+                                                    "workdir": str(workdir)})
+            assert r.status_code == 400
+            # a remote record switched to self picks up the managed url + token
+            r = c.post("/api/computers", json={"id": "r1", "name": "R", "backend": "dsh",
+                                               "url": "http://h:1", "token": "nat_secret_token_value_123456",
+                                               "workdir": str(workdir)})
+            assert r.status_code == 200 and r.json()["target"] == "remote"
+            r = c.put("/api/computers/r1", json={"target": "self"})
+            assert r.status_code == 200, r.text
+            assert r.json()["target"] == "self" and r.json()["url"] == base
+            assert state.db.get_computer("r1")["token"] == self_token
+    state.db.close()

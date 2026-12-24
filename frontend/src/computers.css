@@ -434,3 +434,21 @@
   .comp-item, .comp-page .comp-switch input[type="checkbox"], .comp-page .comp-switch input[type="checkbox"]::after,
   .comp-prep summary, .comp-prep-chev { transition: none; }
 }
+
+/* 电脑后端模型选择（ADR 0135）。 */
+.comp-model-row { display: flex; gap: 8px; align-items: center; }
+.comp-model-row select { flex: 1; min-width: 0; }
+.comp-model-row .comp-btn { flex: none; }
+.comp-model-err { color: var(--warn, #c98a00); }
+
+/* 接入方式：本服务 / 远程链接（ADR 0135）。 */
+.comp-target-row { display: flex; gap: 6px; }
+.comp-target-btn {
+  flex: 1; padding: 7px 10px; border: 1px solid var(--comp-line); border-radius: var(--comp-control-radius);
+  background: var(--comp-surface); color: var(--text); font-size: 13px; cursor: pointer;
+  transition: border-color var(--comp-motion), background var(--comp-motion);
+}
+.comp-target-btn:hover { border-color: var(--comp-line-strong); }
+.comp-target-btn.active {
+  border-color: var(--text); background: var(--comp-surface-inset); font-weight: 600;
+}

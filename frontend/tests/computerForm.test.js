@@ -3,11 +3,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, isUnchangedToken, outputUrl,
-  statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
+  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, isUnchangedToken, modelsPayload,
+  outputUrl, selfBackendAllowed, statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
 } from '../src/computerForm.js'
 
-const base = { id: 'office-pc', name: '办公室', backend: 'mrouteagent', url: 'http://192.168.1.2:8765', token: 'nat_x', workdir: '/data/work', enabled: true }
+const base = { id: 'office-pc', name: '办公室', backend: 'mrouteagent', target: 'remote', url: 'http://192.168.1.2:8765', token: 'nat_x', workdir: '/data/work', model: '', enabled: true }
 
 test('validateComputerForm accepts a valid new form and returns an i18n key otherwise', () => {
   assert.equal(validateComputerForm(base, false), '')
@@ -40,6 +40,41 @@ test('createPayload / updatePayload / testPayload handle the write-only token', 
   assert.equal(tp.id, 'office-pc')
   assert.equal('token' in tp, false)
   assert.equal(testPayload({ ...base, token: 'nat_new' }).token, 'nat_new')
+})
+
+test('model is carried by create/update payloads and modelsPayload asks the node', () => {
+  assert.equal(createPayload({ ...base, model: 'opencode-go/glm-5.3-flash' }).model, 'opencode-go/glm-5.3-flash')
+  assert.equal(updatePayload({ ...base, model: 'opencode-go/hy4-flash' }).model, 'opencode-go/hy4-flash')
+  assert.equal(updatePayload({ ...base, model: '' }).model, '')
+  const mp = modelsPayload({ ...base, editing: true, originalId: 'office-pc', backend: 'pi', token: '' })
+  assert.deepEqual(mp, { backend: 'pi', target: 'remote', url: 'http://192.168.1.2:8765', id: 'office-pc' })
+  const fresh = modelsPayload({ ...base, id: 'new-pc', originalId: undefined, backend: 'dsh', token: 'nat_new' })
+  assert.deepEqual(fresh, { backend: 'dsh', target: 'remote', url: 'http://192.168.1.2:8765', token: 'nat_new' })
+  assert.equal('id' in fresh, false)
+})
+
+test('self target needs no url/token and only allows CLI backends', () => {
+  const selfForm = { ...base, id: 'local-pi', name: '本机 Pi', backend: 'pi', target: 'self', url: '', token: '' }
+  assert.equal(validateComputerForm(selfForm, false), '')
+  assert.equal(validateComputerForm({ ...selfForm, backend: 'mrouteagent' }, false), 'computers.errors.selfBackend')
+  assert.equal(selfBackendAllowed('pi'), true)
+  assert.equal(selfBackendAllowed('mrouteagent'), false)
+  const created = createPayload({ ...selfForm, model: 'opencode-go/glm-5.3-flash' })
+  assert.equal(created.target, 'self')
+  assert.equal('url' in created, false)
+  assert.equal('token' in created, false)
+  assert.equal(created.model, 'opencode-go/glm-5.3-flash')
+  const updated = updatePayload(selfForm)
+  assert.equal(updated.target, 'self')
+  assert.equal('url' in updated, false)
+  assert.equal('token' in updated, false)
+  const tested = testPayload(selfForm)
+  assert.equal(tested.target, 'self')
+  assert.equal('url' in tested, false)
+  assert.equal('token' in tested, false)
+  assert.equal(tested.workdir, '/data/work')
+  const models = modelsPayload({ ...selfForm, originalId: 'local-pi' })
+  assert.deepEqual(models, { backend: 'pi', target: 'self', id: 'local-pi' })
 })
 
 test('status and test-result classes follow the design mapping', () => {

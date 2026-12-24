@@ -1705,8 +1705,16 @@ class TaskManager:
                 self._finish(receipt, "failed", error=str(e), reopen_unread=False)
                 return
             try:
-                outcome = await computer_transport.run_remote_turn(
-                    self, task, session, assembled, time_limit=limit, grace=grace)
+                # The controller only polls while the remote node runs (ADR 0134):
+                # it holds no execution slot, so a self dispatch on the same node
+                # cannot starve itself of a concurrency slot (ADR 0135).
+                self._unmetered.add(receipt)
+                self._pump()
+                try:
+                    outcome = await computer_transport.run_remote_turn(
+                        self, task, session, assembled, time_limit=limit, grace=grace)
+                finally:
+                    self._unmetered.discard(receipt)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1790,7 +1798,8 @@ class TaskManager:
             inputs_dir=str(ws.get("inputs_dir") or ""), outputs_dir=str(ws.get("outputs_dir") or ""),
             instruction=task.get("instruction") or "", context=context,
             extra_system=str(payload.get("extra_system") or ""), agent_def=agent_def,
-            deadline_s=limit if limit > 0 else None, task_id=receipt)
+            deadline_s=limit if limit > 0 else None, task_id=receipt,
+            model=str(payload.get("computer_model") or ""))
 
         def merge_meta(**updates) -> None:
             try:

@@ -258,9 +258,11 @@ CREATE TABLE IF NOT EXISTS computers (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   backend TEXT NOT NULL DEFAULT 'mrouteagent',
+  target TEXT NOT NULL DEFAULT 'remote',
   url TEXT NOT NULL,
   token TEXT NOT NULL DEFAULT '',
   workdir TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'unknown',
   status_error TEXT NOT NULL DEFAULT '',
@@ -769,6 +771,15 @@ class Database:
         # Whether the token may call the computer transport endpoints (ADR 0130).
         if token_cols and "computer" not in token_cols:
             self._conn.execute("ALTER TABLE tokens ADD COLUMN computer INTEGER NOT NULL DEFAULT 0")
+        # The model a computer's backend should run with (ADR 0135); '' leaves
+        # the backend's own default in place.
+        computer_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(computers)")]
+        if computer_cols and "model" not in computer_cols:
+            self._conn.execute("ALTER TABLE computers ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+        # Where the computer record points: 'self' uses this service (ADR 0135);
+        # older rows keep their explicit URL.
+        if computer_cols and "target" not in computer_cols:
+            self._conn.execute("ALTER TABLE computers ADD COLUMN target TEXT NOT NULL DEFAULT 'remote'")
         # A video's requested clip length, stored on its job row; older rows had
         # no duration field and keep 0 (unknown, not five seconds).
         job_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(gen_jobs)")]

@@ -16,11 +16,15 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+import yaml
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +38,7 @@ BASE_ENV_KEYS = (
 )
 MAX_PROMPT_CHARS = 40_000
 MAX_ERROR_CHARS = 300
+MODELS_TIMEOUT_S = 30.0
 DETECT_CACHE_TTL_S = 30.0
 _DETECT_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
 
@@ -60,6 +65,7 @@ class BackendSpec:
     agent_def: dict = field(default_factory=dict)
     deadline_s: float | None = None
     task_id: str = ""
+    model: str = ""  # the computer record's chosen model (ADR 0135); '' = backend default
 
 
 @dataclass
@@ -449,6 +455,10 @@ def _parse_codex(stdout: str) -> tuple[str, dict, list[str]]:
 # -- subprocess execution ----------------------------------------------------
 
 def _model_hint(spec: BackendSpec) -> str:
+    if spec.model:
+        # The computer record's chosen model (ADR 0135) is used verbatim so the
+        # adapters keep a provider prefix ("opencode-go/glm-5.3-flash").
+        return str(spec.model).strip()
     model = spec.agent_def.get("model") if isinstance(spec.agent_def, dict) else None
     if isinstance(model, dict):
         hint = model.get("pin") or model.get("label") or ""
@@ -462,6 +472,25 @@ def _model_hint(spec: BackendSpec) -> str:
     if "/" in hint and spec.backend in ("pi", "opencode", "codex"):
         hint = hint.rsplit("/", 1)[1]
     return hint
+
+
+def _dsh_model_patch(spec: BackendSpec) -> tuple[tempfile.TemporaryDirectory | None, str]:
+    """A temporary patch overlay pinning dsh's default model (ADR 0135)."""
+    raw = str(spec.model or "").strip()
+    if not raw:
+        return None, ""
+    provider, name = raw.split("/", 1) if "/" in raw else ("", raw)
+    config: dict[str, str] = {"model": name}
+    if provider:
+        config["provider"] = provider
+    try:
+        tmp = tempfile.TemporaryDirectory(prefix="mra-dsh-model-")
+        path = Path(tmp.name) / "model.patch.yml"
+        path.write_text(yaml.safe_dump([{"id": "agent-default-model", "config": config}],
+                                       allow_unicode=True), encoding="utf-8")
+        return tmp, str(path)
+    except (OSError, yaml.YAMLError):
+        return None, ""
 
 
 def _commands(spec: BackendSpec, instruction: str, system: str) -> tuple[list[str], str | None]:
@@ -478,15 +507,15 @@ def _commands(spec: BackendSpec, instruction: str, system: str) -> tuple[list[st
         argv = ["pi", "--no-session"]
         if system:
             argv += ["--append-system-prompt", system]
-        explicit = model
-        if "/" in explicit:
-            explicit = explicit.split("/", 1)[1]
-        provider, name = ("opencode-go", "glm-5.3-flash")
-        if "--provider" in explicit or explicit.startswith(("opencode-go/", "anthropic/", "openai/")):
-            provider, name = explicit.split("/", 1) if "/" in explicit else (explicit, "")
-        elif explicit:
-            name = explicit
-        argv += ["--provider", provider, "--model", name, "-p", instruction]
+        provider, name = "", ""
+        if model:
+            if "/" in model:
+                provider, name = (model.split("/", 1) if spec.model else model.rsplit("/", 1))
+            else:
+                name = model
+        if not name:
+            provider, name = "opencode-go", "glm-5.3-flash"
+        argv += ["--provider", provider or "opencode-go", "--model", name, "-p", instruction]
         return argv, None
     if spec.backend == "opencode":
         exe = _opencode_executable()
@@ -595,7 +624,15 @@ async def _execute(spec: BackendSpec, proc_registry: dict[str, Any],
 async def _run_dsh(spec: BackendSpec, proc_registry: dict[str, Any]) -> BackendResult:
     prompt, system = _compose_prompt(spec, system_flag=False)
     argv, stdin_text = _commands(spec, prompt, system)
-    return await _execute(spec, proc_registry, argv, stdin_text)
+    tmp, patch_path = _dsh_model_patch(spec)
+    if patch_path:
+        idx = argv.index("--json") if "--json" in argv else len(argv)
+        argv = argv[:idx] + ["--patch", patch_path] + argv[idx:]
+    try:
+        return await _execute(spec, proc_registry, argv, stdin_text)
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
 
 
 async def _run_pi(spec: BackendSpec, proc_registry: dict[str, Any]) -> BackendResult:
@@ -640,3 +677,154 @@ async def run(spec: BackendSpec, proc_registry: dict[str, Any]) -> BackendResult
         return BackendResult(False, error=f"工作目录不可用：{spec.cwd}",
                              error_code="remote_error", stats=_empty_stats())
     return await adapter(spec, proc_registry)
+
+
+# -- model listing per backend (ADR 0135) -----------------------------------
+
+async def _capture(argv: list[str], env: dict[str, str], timeout: float = MODELS_TIMEOUT_S) -> str:
+    """Run a list command and return its stdout, or '' on any failure."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=str(Path.home()), env=env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True)
+    except (OSError, ValueError):
+        return ""
+    try:
+        out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        _kill_group_now(proc)
+        return ""
+    return out.decode("utf-8", "replace") if proc.returncode == 0 else ""
+
+
+def _mrouteagent_models(db) -> list[str]:
+    if db is None:
+        return []
+    rows = db.all(
+        "SELECT m.model AS model, p.name AS provider FROM models m "
+        "JOIN providers p ON p.id = m.provider_id "
+        "WHERE m.enabled = 1 AND p.enabled = 1 ORDER BY p.name, m.model")
+    return [f"{r['provider']}/{r['model']}" for r in rows]
+
+
+class _TolerantYamlLoader(yaml.SafeLoader):
+    """dsh profile patches carry ``!!js`` expressions we never evaluate."""
+
+
+_TolerantYamlLoader.add_multi_constructor("", lambda loader, suffix, node: None)
+
+
+def _dsh_models() -> list[str]:
+    """Models declared in the dsh profile patch the adapter runs with."""
+    path = Path.home() / ".dsh" / "profiles" / "dsh-tui" / "cordis.patch.yml"
+    try:
+        entries = yaml.load(path.read_text(encoding="utf-8"), Loader=_TolerantYamlLoader)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    out: list[str] = []
+    for entry in entries:
+        cfg = entry.get("config") if isinstance(entry, dict) else None
+        providers = cfg.get("providers") if isinstance(cfg, dict) else None
+        if not isinstance(providers, dict):
+            continue
+        for pname, pcfg in providers.items():
+            models = pcfg.get("models") if isinstance(pcfg, dict) else None
+            if not isinstance(models, list):
+                continue
+            for m in models:
+                mid = m.get("id") if isinstance(m, dict) else None
+                if isinstance(mid, str) and mid.strip():
+                    value = f"{pname}/{mid.strip()}"
+                    if value not in out:
+                        out.append(value)
+    return out
+
+
+def _pi_models_from_output(text: str) -> list[str]:
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("Warning:"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 2 or parts[0] in ("provider", "Extensions"):
+            continue
+        value = f"{parts[0]}/{parts[1]}"
+        if "/" not in value or value in out:
+            continue
+        out.append(value)
+    return out
+
+
+def _opencode_models_from_output(text: str) -> list[str]:
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or any(ch.isspace() for ch in stripped) or "/" not in stripped:
+            continue
+        if stripped not in out:
+            out.append(stripped)
+    return out
+
+
+async def _codex_models(client: httpx.AsyncClient | None = None) -> list[str]:
+    key, base = _codex_credential()
+    if not base:
+        return []
+    url = base.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    owns = client is None
+    client = client or httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False)
+    try:
+        resp = await client.get(url, headers=headers)
+        if resp.status_code != 200:
+            return []
+        body = resp.json()
+    except Exception:
+        return []
+    finally:
+        if owns:
+            await client.aclose()
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, list):
+        return []
+    out: list[str] = []
+    for item in data:
+        mid = item.get("id") if isinstance(item, dict) else None
+        if isinstance(mid, str) and mid.strip() and mid.strip() not in out:
+            out.append(mid.strip())
+    return out
+
+
+async def list_models(backend: str, db=None) -> list[str]:
+    """Models the node's ``backend`` currently offers (ADR 0135).
+
+    mrouteagent: enabled rows in this node's model table (provider/model).
+    dsh: models declared in the profile patch the adapter runs with.
+    pi: ``pi --list-models`` rows; opencode: ``opencode models`` lines.
+    codex: ids from the node-local provider endpoint (its /v1/models).
+    """
+    backend = str(backend or "mrouteagent").strip().lower()
+    if backend == "mrouteagent":
+        return _mrouteagent_models(db)
+    if backend not in CLI_BACKENDS or backend == "claude":
+        return []
+    if backend == "dsh":
+        return _dsh_models()
+    if backend == "pi":
+        env = _child_env("pi")
+        env.setdefault("PATH", os.environ.get("PATH", ""))
+        return _pi_models_from_output(await _capture(["pi", "--list-models"], env))
+    if backend == "opencode":
+        exe = _opencode_executable()
+        if not exe:
+            return []
+        env = _child_env("opencode")
+        env.setdefault("PATH", os.environ.get("PATH", ""))
+        return _opencode_models_from_output(await _capture([exe, "models"], env))
+    if backend == "codex":
+        return await _codex_models()
+    return []

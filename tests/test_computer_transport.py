@@ -192,3 +192,65 @@ def test_request_body_and_input_upload_limits(tmp_path, monkeypatch):
             monkeypatch.undo()
             h.post(f"/api/computer/tasks/{rid}/cancel", headers=hdr)
     remote.db.close()
+
+
+def test_self_dispatch_allowed_for_cli_backend(tmp_path, monkeypatch):
+    from computer_fixtures import isolate_dirs, wait_task
+    from starlette.testclient import TestClient
+    from mrouteagent import computer_backends
+    from mrouteagent.app import create_app
+
+    isolate_dirs(monkeypatch, tmp_path)
+    monkeypatch.setattr(computer_backends, "detected_backends", lambda: ["pi"])
+    monkeypatch.setenv("MROUTEAGENT_COMPUTER_BACKENDS", "pi")
+    seen = []
+
+    async def fake_run(spec, registry):
+        seen.append({"backend": spec.backend, "model": spec.model})
+        return computer_backends.BackendResult(
+            True, result="pi self answer",
+            stats={"rounds": 1, "tool_calls": 0, "prompt_tokens": 1, "completion_tokens": 1})
+
+    monkeypatch.setattr(computer_backends, "run", fake_run)
+    state = make_state(tmp_path)
+    token = state.db.create_token("pc", computer=True)["token"]
+    workdir = tmp_path / "work"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    with live_server(state) as base:
+        # protocol level first: the same node may submit a CLI backend to
+        # itself only with itself as the sole visited origin
+        with httpx.Client(base_url=base, timeout=15, trust_env=False) as h:
+            hdr = _panel_headers(token)
+            hello = h.get("/api/computer/hello", headers=hdr).json()
+            local = hello["instance_id"]
+            assert hello["backends"] == ["mrouteagent", "pi"]
+            own = _payload(local, backend="pi", visited=[local], key="rcpt_self1")
+            r = h.post("/api/computer/tasks", json={**own, "workdir": str(workdir)}, headers=hdr)
+            assert r.status_code == 200, r.text
+            r = h.post("/api/computer/tasks", json={
+                **_payload(local, backend="pi", visited=[local, "other"], key="rcpt_self2"),
+                "workdir": str(workdir)}, headers=hdr)
+            assert r.status_code == 403 and r.json()["code"] == "loop"
+            r = h.post("/api/computer/tasks", json={
+                **_payload(local, backend="mrouteagent", visited=[local], key="rcpt_self3"),
+                "workdir": str(workdir)}, headers=hdr)
+            assert r.status_code == 403 and r.json()["code"] == "self"
+        seen.clear()
+        admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
+        with TestClient(create_app(state), headers=admin) as c:
+            r = c.post("/api/computers", json={
+                "id": "local-pi", "name": "本机 Pi", "backend": "pi", "url": base,
+                "token": token, "workdir": str(workdir), "model": "opencode-go/glm-5.3-flash"})
+            assert r.status_code == 200, r.text
+            out = c.post("/api/computers/local-pi/test").json()
+            assert out["ok"] is True and out["code"] == "ok", out
+            r = c.post("/api/tasks", json={"instruction": "hi", "cwd": str(proj),
+                                           "computer": "local-pi"})
+            assert r.status_code == 200, r.text
+            task = wait_task(c, r.json()["id"])
+            assert task["status"] == "succeeded", task
+            assert task["result"] == "pi self answer"
+            assert task["computer"]["id"] == "local-pi"
+            assert seen == [{"backend": "pi", "model": "opencode-go/glm-5.3-flash"}], seen
+    state.db.close()

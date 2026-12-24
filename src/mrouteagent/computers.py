@@ -41,6 +41,50 @@ def P0_BACKENDS(db=None) -> list[str]:
     return computer_backends.node_backends(db)
 
 
+def allows_self_dispatch(backend: str) -> bool:
+    """Whether a computer record may point at this very service for ``backend``.
+
+    CLI backends (pi/opencode/dsh/claude/codex) are terminal: they run a local
+    CLI and never route the turn back into MRouteAgent, so the self guard of
+    ADR 0130 §2 protects nothing there. ``mrouteagent`` stays refused (ADR 0135).
+    """
+    from . import computer_backends
+    return backend in computer_backends.CLI_BACKENDS
+
+
+TARGETS = ("remote", "self")
+SELF_TOKEN_NAME = "local-computers"
+
+
+def ensure_self_token(db) -> str:
+    """The managed computer-only token for records that target this service.
+
+    Self-target computers (ADR 0135) do not ask the user to paste a token: the
+    service keeps one dedicated computer-only token, reused across records.
+    """
+    row = db.one(
+        "SELECT id, token FROM tokens WHERE name = ? AND computer = 1 AND admin = 0 "
+        "AND external = 0 AND terminal = 0 AND webhook = 0 ORDER BY id LIMIT 1",
+        (SELF_TOKEN_NAME,))
+    if row is not None and row.get("token"):
+        return str(row["token"])
+    return str(db.create_token(SELF_TOKEN_NAME, computer=True)["token"])
+
+
+def _clean_target(value: Any) -> str:
+    target = "remote" if value in (None, "") else str(value).strip().lower()
+    if target not in TARGETS:
+        raise ValueError(f"接入方式只能是 {' 或 '.join(TARGETS)}")
+    return target
+
+
+def self_backend_problem(backend: str, target: str) -> str:
+    """Self-target records only work with terminal CLI backends (ADR 0135)."""
+    if target == "self" and not allows_self_dispatch(backend):
+        return "本服务只能选择 CLI 后端；mrouteagent 后端不能指向本服务自身"
+    return ""
+
+
 def instance_id(db) -> str:
     """This service instance's stable identifier (ADR 0130 §2), generated once."""
     with db._lock:
@@ -178,18 +222,43 @@ def _clean_token(value: Any) -> str:
     return token
 
 
+MAX_MODEL_CHARS = 200
+
+
+def _clean_model(value: Any) -> str:
+    """The model a computer's backend runs with (ADR 0135); '' = backend default."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("电脑模型必须是字符串")
+    model = value.strip()
+    if len(model) > MAX_MODEL_CHARS:
+        raise ValueError(f"电脑模型最长 {MAX_MODEL_CHARS} 个字符")
+    if any(ch.isspace() or ord(ch) < 32 for ch in model):
+        raise ValueError("电脑模型不能包含空白或控制字符")
+    return model
+
+
 def validate_new(data: dict) -> dict:
     cid = str(data.get("id") or "")
     problem = computer_id_problem(cid)
     if problem:
         raise ValueError(problem)
+    backend = _clean_backend(data.get("backend"))
+    target = _clean_target(data.get("target"))
+    if target == "self":
+        problem = self_backend_problem(backend, target)
+        if problem:
+            raise ValueError(problem)
     return {
         "id": cid,
         "name": _clean_name(data.get("name")),
-        "backend": _clean_backend(data.get("backend")),
+        "backend": backend,
+        "target": target,
         "url": normalize_url(data.get("url")),
         "token": _clean_token(data.get("token")),
         "workdir": normalize_workdir(data.get("workdir")),
+        "model": _clean_model(data.get("model")),
         "enabled": 1 if data.get("enabled", True) else 0,
     }
 
@@ -208,12 +277,16 @@ def validate_update(data: dict) -> dict:
         out["name"] = _clean_name(data["name"])
     if "backend" in data and data["backend"] is not None:
         out["backend"] = _clean_backend(data["backend"])
+    if "target" in data and data["target"] is not None:
+        out["target"] = _clean_target(data["target"])
     if "url" in data and data["url"] is not None:
         out["url"] = normalize_url(data["url"])
     if "token" in data and not _is_unchanged_token(data["token"]):
         out["token"] = _clean_token(data["token"])
     if "workdir" in data and data["workdir"] is not None:
         out["workdir"] = normalize_workdir(data["workdir"])
+    if "model" in data and data["model"] is not None:
+        out["model"] = _clean_model(data["model"])
     if "enabled" in data and data["enabled"] is not None:
         out["enabled"] = 1 if data["enabled"] else 0
     return out
@@ -320,8 +393,11 @@ def public_item(db, row: dict, cwd: str = "") -> dict:
     except (TypeError, ValueError):
         backends = []
     return {
-        "id": row["id"], "name": row["name"], "backend": row["backend"], "url": row["url"],
-        "workdir": row["workdir"], "enabled": bool(row["enabled"]),
+        "id": row["id"], "name": row["name"], "backend": row["backend"],
+        "target": row.get("target") or "remote",
+        "url": row["url"],
+        "workdir": row["workdir"], "model": row.get("model") or "",
+        "enabled": bool(row["enabled"]),
         "status": row["status"] if row["enabled"] else "disabled",
         "status_error": row["status_error"] or "",
         "latency_ms": row["latency_ms"], "remote_version": row["remote_version"] or "",
@@ -345,8 +421,9 @@ def create(db, data: dict, cwd: str = "") -> dict:
         if db.get_computer(fields["id"]) is not None:
             raise ComputerConflict(f"电脑标识 {fields['id']} 已存在")
         for row in db.list_computers():
-            if row["url"] == fields["url"]:
-                raise ComputerConflict(f"电脑地址 {fields['url']} 已被 {row['id']} 使用")
+            if row["url"] == fields["url"] and row["backend"] == fields["backend"]:
+                raise ComputerConflict(
+                    f"电脑地址 {fields['url']}（后端 {fields['backend']}）已被 {row['id']} 使用")
         row = db.insert_computer(fields)
     return public_item(db, row, cwd)
 
@@ -354,14 +431,24 @@ def create(db, data: dict, cwd: str = "") -> dict:
 def update(db, computer_id: str, data: dict, cwd: str = "") -> dict:
     if "id" in data and data.get("id") not in (None, computer_id):
         raise ValueError("电脑标识创建后不可修改")
-    if db.get_computer(computer_id) is None:
+    current = db.get_computer(computer_id)
+    if current is None:
         raise KeyError(computer_id)
     fields = validate_update(data)
+    target = fields.get("target", current.get("target") or "remote")
+    backend = fields.get("backend", current["backend"])
+    if target == "self":
+        problem = self_backend_problem(backend, target)
+        if problem:
+            raise ValueError(problem)
     with db._lock:
-        if "url" in fields:
+        if "url" in fields or "backend" in fields:
+            url = fields.get("url", current["url"])
+            backend = fields.get("backend", current["backend"])
             for row in db.list_computers():
-                if row["id"] != computer_id and row["url"] == fields["url"]:
-                    raise ComputerConflict(f"电脑地址 {fields['url']} 已被 {row['id']} 使用")
+                if row["id"] != computer_id and row["url"] == url and row["backend"] == backend:
+                    raise ComputerConflict(
+                        f"电脑地址 {url}（后端 {backend}）已被 {row['id']} 使用")
         row = db.update_computer(computer_id, **fields)
     return public_item(db, row, cwd)
 
@@ -563,7 +650,8 @@ async def test_connection(db, *, url: str, token: str, workdir: str, backend: st
                 "http_status": e.http_status}
     latency_ms = round((time.monotonic() - started) * 1000, 1)
     remote_instance = str(hello.get("instance_id") or "")
-    if remote_instance and remote_instance == instance_id(db):
+    if (remote_instance and remote_instance == instance_id(db)
+            and not allows_self_dispatch(backend)):
         return {"ok": False, "code": "self", "message": error_text(None, "self")}
     backends = hello.get("backends") or []
     if not isinstance(backends, list):
@@ -586,6 +674,87 @@ async def test_connection(db, *, url: str, token: str, workdir: str, backend: st
             "latency_ms": latency_ms, "version": hello.get("version") or "",
             "backends": backends, "instance_id": remote_instance,
             "remote_name": hello.get("name") or ""}
+
+
+async def fetch_models(db, *, url: str, token: str, backend: str = "mrouteagent",
+                       http=None) -> dict:
+    """Ask the target node which models its ``backend`` currently offers (ADR 0135)."""
+    from . import computer_transport
+    client = computer_transport.ComputerClient(url, token, http=http)
+    try:
+        try:
+            hello = await client.hello()
+        except computer_transport.ComputerError as e:
+            code, message = e.code, e.message
+            if code == "unauthorized":
+                message = "令牌无效或已失效"
+            elif code == "forbidden":
+                message = "令牌缺少「电脑」权限"
+            elif code == "timeout":
+                message = "连接超时"
+            elif code == "incompatible":
+                message = e.message or "不是兼容的 MRouteAgent 电脑节点"
+            return {"ok": False, "code": code, "message": message, "models": []}
+        remote_instance = str(hello.get("instance_id") or "")
+        if (remote_instance and remote_instance == instance_id(db)
+                and not allows_self_dispatch(backend)):
+            return {"ok": False, "code": "self", "message": error_text(None, "self"),
+                    "models": []}
+        backends = hello.get("backends") or []
+        if not isinstance(backends, list):
+            backends = []
+        if backend not in backends:
+            return {"ok": False, "code": "incompatible",
+                    "message": error_text({"name": hello.get("name") or ""}, "incompatible",
+                                          f"远端未声明后端 {backend}"),
+                    "models": [], "backends": backends}
+        name = hello.get("name") or ""
+        models: list[str] = []
+        try:
+            out = await client.list_models(backend)
+        except computer_transport.ComputerError as e:
+            if e.code == "incompatible" and backend == "mrouteagent":
+                # An older mrouteagent node (e.g. the router's 0.6.2 build) has
+                # no /api/computer/models; its model table is readable through
+                # the public read API /api/models (ADR 0044, ADR 0135).
+                try:
+                    rows = await client.public_models()
+                except computer_transport.ComputerError as e2:
+                    code = e2.code if e2.code in ("timeout", "unreachable", "incompatible",
+                                                  "unauthorized", "forbidden") else "remote_error"
+                    return {"ok": False, "code": code,
+                            "message": error_text({"name": name}, code, e2.message), "models": []}
+                models = _model_labels_from_public(rows)
+            else:
+                code = e.code if e.code in ("timeout", "unreachable", "incompatible",
+                                            "unsupported", "workdir") else "remote_error"
+                return {"ok": False, "code": code,
+                        "message": error_text({"name": name}, code, e.message), "models": []}
+        else:
+            raw = out.get("models") if isinstance(out.get("models"), list) else []
+            models = [str(m) for m in raw if isinstance(m, str) and m.strip()]
+        return {"ok": True, "code": "ok", "message": "", "models": models,
+                "backends": backends}
+    finally:
+        await client.aclose()
+
+
+def _model_labels_from_public(rows: Any) -> list[str]:
+    """provider/model labels from a legacy node's GET /api/models rows."""
+    out: list[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        provider = str(row.get("provider_name") or "").strip()
+        model = str(row.get("model") or "").strip()
+        if not provider or not model:
+            continue
+        if row.get("enabled") is False or row.get("provider_enabled") is False:
+            continue
+        label = f"{provider}/{model}"
+        if label not in out:
+            out.append(label)
+    return out
 
 
 # -- remote (server side) assembly ------------------------------------------

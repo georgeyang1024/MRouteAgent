@@ -543,9 +543,11 @@ class ComputerIn(BaseModel):
     id: str = ""
     name: str = ""
     backend: str = "mrouteagent"
+    target: str = ""
     url: str = ""
     token: str = ""
     workdir: str = ""
+    model: str = ""
     enabled: bool = True
 
 
@@ -553,18 +555,29 @@ class ComputerUpdateIn(BaseModel):
     id: str | None = None
     name: str | None = None
     backend: str | None = None
+    target: str | None = None
     url: str | None = None
     token: str | None = None
     workdir: str | None = None
+    model: str | None = None
     enabled: bool | None = None
 
 
 class ComputerTestIn(BaseModel):
     id: str | None = None
     backend: str = "mrouteagent"
+    target: str = ""
     url: str = ""
     token: str | None = None
     workdir: str = ""
+
+
+class ComputerModelsIn(BaseModel):
+    id: str | None = None
+    backend: str = "mrouteagent"
+    target: str = ""
+    url: str = ""
+    token: str | None = None
 
 
 class MemoryEntryIn(BaseModel):
@@ -3232,19 +3245,37 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def list_computers(cwd: str = ""):
         return {"items": computers.list_items(db, cwd)}
 
+    def _self_origin(request: Request) -> str:
+        """This service's own address as the caller reached it (ADR 0135)."""
+        return computers.normalize_url(str(request.base_url))
+
     @api.post("/computers")
-    def create_computer(body: ComputerIn, cwd: str = ""):
+    def create_computer(body: ComputerIn, request: Request, cwd: str = ""):
+        data = body.model_dump()
         try:
-            return computers.create(db, body.model_dump(), cwd)
+            target = "remote" if data.get("target") in (None, "") else str(data["target"]).strip().lower()
+            if target == "self":
+                data["target"] = "self"
+                data["url"] = _self_origin(request)
+                data["token"] = computers.ensure_self_token(db)
+            return computers.create(db, data, cwd)
         except computers.ComputerConflict as e:
             raise HTTPException(409, str(e)) from None
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
 
     @api.put("/computers/{computer_id}")
-    def update_computer(computer_id: str, body: ComputerUpdateIn, cwd: str = ""):
+    def update_computer(computer_id: str, body: ComputerUpdateIn, request: Request, cwd: str = ""):
         data = body.model_dump(exclude_unset=True)
         try:
+            saved = db.get_computer(computer_id)
+            if saved is None:
+                raise KeyError(computer_id)
+            effective = data.get("target") if data.get("target") is not None else (saved.get("target") or "remote")
+            if str(effective).strip().lower() == "self":
+                data["target"] = "self"
+                data["url"] = _self_origin(request)
+                data["token"] = computers.ensure_self_token(db)
             return computers.update(db, computer_id, data, cwd)
         except KeyError:
             raise HTTPException(404, "computer not found") from None
@@ -3265,16 +3296,23 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return ""
 
     @api.post("/computers/test")
-    async def test_computer(body: ComputerTestIn):
+    async def test_computer(body: ComputerTestIn, request: Request):
+        token = (body.token or "").strip()
         try:
-            url = computers.normalize_url(body.url)
             workdir = computers.normalize_workdir(body.workdir)
             backend = "mrouteagent" if body.backend in (None, "") else str(body.backend).strip().lower()
             if backend not in computers.BACKENDS:
                 raise ValueError(f"不支持的后端：{backend}")
+            if str(body.target or "").strip().lower() == "self":
+                problem = computers.self_backend_problem(backend, "self")
+                if problem:
+                    raise ValueError(problem)
+                url = _self_origin(request)
+                token = computers.ensure_self_token(db)
+            else:
+                url = computers.normalize_url(body.url)
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
-        token = (body.token or "").strip()
         if (not token or "•" in token or "…" in token) and body.id:
             saved = db.get_computer(body.id)
             if saved is not None:
@@ -3287,6 +3325,32 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if warning:
             result["warning"] = warning
         return result
+
+    @api.post("/computers/models")
+    async def computer_models(body: ComputerModelsIn, request: Request):
+        """List the models the target node's backend currently offers (ADR 0135)."""
+        token = (body.token or "").strip()
+        try:
+            backend = "mrouteagent" if body.backend in (None, "") else str(body.backend).strip().lower()
+            if backend not in computers.BACKENDS:
+                raise ValueError(f"不支持的后端：{backend}")
+            if str(body.target or "").strip().lower() == "self":
+                problem = computers.self_backend_problem(backend, "self")
+                if problem:
+                    raise ValueError(problem)
+                url = _self_origin(request)
+                token = computers.ensure_self_token(db)
+            else:
+                url = computers.normalize_url(body.url)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        if (not token or "•" in token or "…" in token) and body.id:
+            saved = db.get_computer(body.id)
+            if saved is not None:
+                token = saved["token"]
+        if not token:
+            raise HTTPException(400, "电脑令牌不能为空")
+        return await computers.fetch_models(db, url=url, token=token, backend=backend)
 
     @api.post("/computers/{computer_id}/test")
     async def test_saved_computer(computer_id: str):

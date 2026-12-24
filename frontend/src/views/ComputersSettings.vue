@@ -7,8 +7,8 @@ import { fmtTime } from '../util'
 import { askConfirm } from '../confirm'
 import UiIcon from '../components/UiIcon.vue'
 import {
-  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, statusClass, testPayload,
-  testResultClass, updatePayload, validateComputerForm,
+  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, modelsPayload, selfBackendAllowed,
+  statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
 } from '../computerForm'
 
 const items = ref([])
@@ -23,6 +23,9 @@ const testing = ref(false)
 const formResult = ref(null)
 const prepOpen = ref(false)
 const localBackends = ref(['mrouteagent'])
+const modelOptions = ref([])
+const modelsLoading = ref(false)
+const modelsError = ref('')
 
 function currentCwd() {
   try { return localStorage.getItem('taskCwd') || '' } catch { return '' }
@@ -64,22 +67,67 @@ const onlineCount = computed(() => items.value.filter((c) => c.enabled && c.stat
 const attentionCount = computed(() => items.value.filter((c) => c.enabled && ['offline', 'unauthorized', 'incompatible', 'error'].includes(c.status)).length)
 const disabledCount = computed(() => items.value.filter((c) => !c.enabled).length)
 
+function resetModels() {
+  modelOptions.value = []
+  modelsError.value = ''
+}
+
+function defaultSelfBackend() {
+  const pick = ALL_BACKENDS.find((b) => selfBackendAllowed(b) && localBackends.value.includes(b))
+  return pick || 'pi'
+}
+
 function openAdd() {
   formError.value = ''
   formResult.value = null
-  editing.value = { editing: false, id: '', name: '', backend: 'mrouteagent', url: '', token: '',
-    workdir: '', enabled: true }
+  resetModels()
+  editing.value = { editing: false, id: '', name: '', backend: defaultSelfBackend(), target: 'self',
+    url: '', token: '', workdir: '', model: '', enabled: true }
 }
 function openEdit(c) {
   formError.value = ''
   formResult.value = null
+  resetModels()
   editing.value = { editing: true, originalId: c.id, id: c.id, name: c.name, backend: c.backend,
-    url: c.url, token: '', workdir: c.workdir, enabled: !!c.enabled }
+    target: c.target || 'remote', url: c.url, token: '', workdir: c.workdir,
+    model: c.model || '', enabled: !!c.enabled }
+  loadModels()
+}
+const isSelf = computed(() => editing.value?.target === 'self')
+function setTarget(target) {
+  const f = editing.value
+  if (!f || f.target === target) return
+  f.target = target
+  if (target === 'self' && !selfBackendAllowed(f.backend)) f.backend = defaultSelfBackend()
+  resetModels()
 }
 function closeForm() {
   editing.value = null
   formError.value = ''
   formResult.value = null
+  resetModels()
+}
+
+async function loadModels() {
+  const f = editing.value
+  if (!f || modelsLoading.value) return
+  modelsLoading.value = true
+  modelsError.value = ''
+  try {
+    const res = await api.post('/computers/models', modelsPayload(f))
+    if (res && res.ok) {
+      modelOptions.value = Array.isArray(res.models) ? res.models : []
+      if (!modelOptions.value.length) modelsError.value = t('computers.modelsEmpty')
+    } else {
+      modelOptions.value = []
+      modelsError.value = (res && res.message) || ''
+    }
+  } catch (e) {
+    modelOptions.value = []
+    modelsError.value = e.message
+  } finally {
+    modelsLoading.value = false
+  }
 }
 const formPublicHttp = computed(() => {
   const raw = String(editing.value?.url || '').trim()
@@ -97,6 +145,11 @@ const availableBackends = computed(() => {
 })
 const unavailableLabel = (b) => t(backendUnavailableReason(b, availableBackends.value) === 'notInstalled'
   ? 'computers.notInstalled' : 'computers.notDetected')
+const backendDisabled = (b) => !availableBackends.value.includes(b) || (isSelf.value && !selfBackendAllowed(b))
+const backendNote = (b) => {
+  if (isSelf.value && !selfBackendAllowed(b)) return `（${t('computers.selfBackendUnsupported')}）`
+  return availableBackends.value.includes(b) ? '' : `（${unavailableLabel(b)}）`
+}
 
 async function testForm() {
   const f = editing.value
@@ -107,6 +160,7 @@ async function testForm() {
   formResult.value = null
   try {
     formResult.value = await api.post('/computers/test', testPayload(f))
+    if (formResult.value && formResult.value.ok) loadModels()
   } catch (e) {
     formResult.value = { ok: false, code: 'bad_request', message: e.message }
   } finally {
@@ -241,6 +295,7 @@ async function remove(c) {
                 <strong>{{ c.name }}</strong>
                 <span class="comp-slug mono">{{ c.id }}</span>
                 <span class="comp-badge backend" :class="{ mra: c.backend === 'mrouteagent' }">{{ backendLabel(c.backend, { later: t('computers.later') }) }}</span>
+                <span v-if="c.target === 'self'" class="comp-badge">{{ t('computers.targetSelf') }}</span>
                 <span v-if="c.public_http" class="comp-badge warnings" :title="t('computers.httpWarning')"><UiIcon name="alert" :size="11" /> http</span>
               </div>
               <div class="comp-url mono" :title="c.url">{{ c.url }}</div>
@@ -266,6 +321,10 @@ async function remove(c) {
           <div class="comp-fact">
             <span class="comp-fact-label">{{ t('computers.fieldWorkdir') }}</span>
             <span class="comp-path" :title="c.workdir"><UiIcon name="folder" :size="13" /><span>{{ c.workdir }}</span></span>
+          </div>
+          <div v-if="c.model" class="comp-fact">
+            <span class="comp-fact-label">{{ t('computers.fieldModel') }}</span>
+            <span class="comp-path mono" :title="c.model"><span>{{ c.model }}</span></span>
           </div>
           <div class="comp-fact">
             <span class="comp-fact-label">{{ t('computers.boundAgents') }}</span>
@@ -355,25 +414,37 @@ async function remove(c) {
             </label>
           </div>
           <div class="comp-form-section">{{ t('computers.formConnection') }}</div>
+          <div class="field">
+            <span>{{ t('computers.fieldTarget') }}</span>
+            <div class="comp-target-row">
+              <button type="button" class="comp-target-btn" :class="{ active: isSelf }" @click="setTarget('self')">
+                {{ t('computers.targetSelf') }}
+              </button>
+              <button type="button" class="comp-target-btn" :class="{ active: !isSelf }" @click="setTarget('remote')">
+                {{ t('computers.targetRemote') }}
+              </button>
+            </div>
+            <p class="hint">{{ isSelf ? t('computers.selfHint') : t('computers.remoteHint') }}</p>
+          </div>
           <div class="row2">
             <label class="field">
               <span>{{ t('computers.fieldBackend') }}</span>
               <select v-model="editing.backend">
-                <option v-for="b in ALL_BACKENDS" :key="b" :value="b" :disabled="!availableBackends.includes(b)">
-                  {{ backendLabel(b) }}{{ availableBackends.includes(b) ? '' : `（${unavailableLabel(b)}）` }}
+                <option v-for="b in ALL_BACKENDS" :key="b" :value="b" :disabled="backendDisabled(b)">
+                  {{ backendLabel(b) }}{{ backendNote(b) }}
                 </option>
               </select>
             </label>
-            <label class="field">
+            <label v-if="!isSelf" class="field">
               <span>{{ t('computers.fieldUrl') }}</span>
               <input v-model="editing.url" class="mono" placeholder="http://192.168.1.20:8765" spellcheck="false" />
             </label>
           </div>
-          <div v-if="formPublicHttp" class="comp-notice warn">
+          <div v-if="!isSelf && formPublicHttp" class="comp-notice warn">
             <span class="comp-notice-icon"><UiIcon name="alert" :size="14" /></span>
             <span class="comp-notice-text">{{ t('computers.httpWarning') }}</span>
           </div>
-          <label class="field">
+          <label v-if="!isSelf" class="field">
             <span>{{ t('computers.fieldToken') }}</span>
             <input v-model="editing.token" type="password" autocomplete="new-password"
                    :placeholder="editing.editing ? t('computers.tokenKeep') : t('computers.tokenPlaceholder')" />
@@ -383,6 +454,22 @@ async function remove(c) {
             <span>{{ t('computers.fieldWorkdir') }}</span>
             <input v-model="editing.workdir" class="mono" placeholder="/data/mrouteagent-work" spellcheck="false" />
           </label>
+          <div class="field">
+            <span>{{ t('computers.fieldModel') }}</span>
+            <div class="comp-model-row">
+              <select v-model="editing.model">
+                <option value="">{{ t('computers.modelDefault') }}</option>
+                <option v-for="m in modelOptions" :key="m" :value="m">{{ m }}</option>
+                <option v-if="editing.model && !modelOptions.includes(editing.model)" :value="editing.model">{{ editing.model }}</option>
+              </select>
+              <button type="button" class="ghost comp-btn" :disabled="modelsLoading" @click="loadModels">
+                <UiIcon :name="modelsLoading ? 'loader' : 'repeat'" :size="14" />
+                {{ modelsLoading ? t('computers.modelsLoading') : t('computers.loadModels') }}
+              </button>
+            </div>
+            <p class="hint">{{ t('computers.modelsHint') }}</p>
+            <p v-if="modelsError" class="hint comp-model-err">{{ modelsError }}</p>
+          </div>
           <label class="comp-switch" :title="t('computers.enabledHint')">
             <input v-model="editing.enabled" type="checkbox" /> <span>{{ t('computers.enabled') }}</span>
           </label>

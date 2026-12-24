@@ -370,3 +370,113 @@ print("CLIENT:" + sys.argv[-1])
                 assert r2.status_code == 400 and r2.json()["code"] == "incompatible"
         state.db.close()
     remote.db.close()
+
+
+# -- computer record model choice (ADR 0135) ---------------------------------
+
+def test_dsh_model_override_patch_is_passed(tmp_path, monkeypatch):
+    stub_env(tmp_path, monkeypatch, creds={"OPENCODE_GO_API_KEY": "synthetic-go"})
+    make_stub(tmp_path / "bin", "dsh", """
+patches = []
+for i, arg in enumerate(sys.argv):
+    if arg == "--patch" and i + 1 < len(sys.argv):
+        patches.append(open(sys.argv[i + 1], encoding="utf-8").read())
+(out / "patches.json").write_text(json.dumps(patches))
+print(json.dumps({"type": "final", "text": "DSH OK"}))
+""")
+    req = spec(tmp_path, "dsh")
+    req.model = "opencode-go/deepseek-v4-flash"
+    res = run_sync(computer_backends.run(req, {}))
+    assert res.ok and res.result == "DSH OK"
+    patches = json.loads((tmp_path / "work" / "outputs" / "patches.json").read_text(encoding="utf-8"))
+    assert len(patches) == 1
+    assert "agent-default-model" in patches[0]
+    assert "provider: opencode-go" in patches[0] and "model: deepseek-v4-flash" in patches[0]
+
+
+def test_pi_opencode_codex_use_computer_record_model(tmp_path, monkeypatch):
+    stub_env(tmp_path, monkeypatch, creds={"OPENCODE_API_KEY": "synthetic-pi",
+                                           "CODEX_API_KEY": "synthetic-codex",
+                                           "OPENAI_BASE_URL": "http://127.0.0.1:8478/v1"})
+    make_stub(tmp_path / "bin", "pi", "print('PI OK')\n")
+    req = spec(tmp_path / "pi", "pi")
+    req.model = "opencode-go/hy4-flash"
+    assert run_sync(computer_backends.run(req, {})).ok
+    argv = argv_snapshot(tmp_path / "pi" / "work")
+    assert argv[argv.index("--provider") + 1] == "opencode-go"
+    assert argv[argv.index("--model") + 1] == "hy4-flash"
+
+    make_stub(tmp_path / "bin", "opencode", """
+print(json.dumps({"type": "text", "part": {"type": "text", "text": "OC OK"}}))
+print(json.dumps({"type": "step_finish", "part": {"type": "step-finish", "tokens": {"input": 1, "output": 1}}}))
+""")
+    req2 = spec(tmp_path / "oc", "opencode")
+    req2.model = "opencode-go/glm-5.3-flash"
+    assert run_sync(computer_backends.run(req2, {})).ok
+    argv = argv_snapshot(tmp_path / "oc" / "work")
+    assert argv[argv.index("--model") + 1] == "opencode-go/glm-5.3-flash"
+
+    make_stub(tmp_path / "bin", "codex", """
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "CODEX OK"}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+""")
+    req3 = spec(tmp_path / "cx", "codex")
+    req3.model = "glm-5.3-flash"
+    assert run_sync(computer_backends.run(req3, {})).ok
+    argv = argv_snapshot(tmp_path / "cx" / "work")
+    assert argv[argv.index("--model") + 1] == "glm-5.3-flash"
+
+
+def test_list_models_per_backend(tmp_path, monkeypatch):
+    bin_dir = stub_env(tmp_path, monkeypatch, creds={"OPENCODE_API_KEY": "synthetic-pi",
+                                                     "OPENCODE_GO_API_KEY": "synthetic-go",
+                                                     "CODEX_API_KEY": "synthetic-codex",
+                                                     "OPENAI_BASE_URL": "http://127.0.0.1:8478/v1"})
+    make_stub(bin_dir, "pi", """
+if "--list-models" in sys.argv:
+    print("provider     model                        context  max-out  thinking  images")
+    print("lmstudio     Qwen3.8-27B-GGUF             256K     16.4K    yes       no    ")
+    print("opencode-go  glm-5.3-flash               1M       131.1K   yes       yes   ")
+""")
+    make_stub(bin_dir, "opencode", """
+if sys.argv[1:2] == ["models"]:
+    print("opencode-go/glm-5.3-flash")
+    print("opencode-go/hy4-flash")
+""")
+    patch = tmp_path / ".dsh" / "profiles" / "dsh-tui" / "cordis.patch.yml"
+    patch.parent.mkdir(parents=True)
+    patch.write_text(
+        "- id: plugin-manager\n  disabled: !!js '!ctx.get(\"profileContext\")'\n"
+        "- id: llm-pi-ai\n  config:\n    providers:\n      opencode-go:\n        models:\n"
+        "          - id: glm-5.3-flash\n          - id: deepseek-v4-flash\n", encoding="utf-8")
+    assert run_sync(computer_backends.list_models("dsh")) == [
+        "opencode-go/glm-5.3-flash", "opencode-go/deepseek-v4-flash"]
+    assert run_sync(computer_backends.list_models("pi")) == [
+        "lmstudio/Qwen3.8-27B-GGUF", "opencode-go/glm-5.3-flash"]
+    assert run_sync(computer_backends.list_models("opencode")) == [
+        "opencode-go/glm-5.3-flash", "opencode-go/hy4-flash"]
+    assert run_sync(computer_backends.list_models("claude")) == []
+
+    import httpx
+
+    def handler(request):
+        assert str(request.url) == "http://127.0.0.1:8478/v1/models"
+        assert request.headers.get("authorization") == "Bearer synthetic-codex"
+        return httpx.Response(200, json={"data": [{"id": "glm-5.3-flash"}, {"id": "deepseek-v4-flash"}]})
+
+    async def codex_models():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            return await computer_backends._codex_models(client)
+        finally:
+            await client.aclose()
+
+    assert run_sync(codex_models()) == ["glm-5.3-flash", "deepseek-v4-flash"]
+
+    from conftest import add_model
+    from mrouteagent.app import State
+    state = State(tmp_path / "mra.db")
+    add_model(state.db, "m1")
+    add_model(state.db, "m2", enabled=False)
+    assert run_sync(computer_backends.list_models("mrouteagent", state.db)) == ["fake/m1"]
+    state.db.close()
