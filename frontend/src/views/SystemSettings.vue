@@ -398,7 +398,7 @@ async function save() {
     </dl>
   </div>
 
-  <div v-if="archivesOpen" class="modal-mask fit" @click.self="archivesOpen = false">
+  <div v-if="archivesOpen" class="modal-mask fit">
     <div class="modal trash-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0; display: inline-flex; align-items: center; gap: 6px"><UiIcon name="archive" :size="16" /> {{ t('settings.archivedRecords') }}</h2>
@@ -431,7 +431,7 @@ async function save() {
   </div>
 
   <!-- the detail of one archive: the conversation text it kept, read-only -->
-  <div v-if="archiveDetail" class="modal-mask fit" @click.self="archiveDetail = null">
+  <div v-if="archiveDetail" class="modal-mask fit">
     <div class="modal archive-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0; min-width: 0" class="ellipsis">

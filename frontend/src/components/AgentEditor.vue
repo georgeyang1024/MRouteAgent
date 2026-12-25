@@ -236,7 +236,7 @@ async function save() {
 </script>
 
 <template>
-  <div class="modal-mask fit agent-editor-mask" @click.self="emit('close')">
+  <div class="modal-mask fit agent-editor-mask">
     <form class="modal agent-editor" @submit.prevent="save">
       <div class="modal-head">
         <h3 style="margin: 0; min-width: 0">{{ (agent?.icon || '🤖') + ' ' }}{{ t('agentSettings.detailTitle', { name: display }) }}
@@ -245,6 +245,8 @@ async function save() {
         <button type="button" class="ghost" @click="emit('close')">{{ t('common.cancel') }}</button>
         <button type="submit" :disabled="busy">{{ t('agentSettings.confirmBtn') }}</button>
       </div>
+      <!-- 错误提示放弹窗界面上（2026-12-25）：表单很长，放底部会被卷出视野。 -->
+      <p v-if="error" class="error-text small">{{ error }}</p>
       <div class="edit-tabs">
         <button type="button" class="ghost" :class="{ on: tab === 'form' }" @click="tab = 'form'">{{ t('agentSettings.formTab') }}</button>
         <button type="button" class="ghost" :class="{ on: tab === 'yaml' }" @click="tab = 'yaml'">{{ t('agentSettings.yamlTab') }}</button>
@@ -363,12 +365,10 @@ async function save() {
             {{ t('agentSettings.emptyChosen') }}</p>
         </template>
       </template>
-
-      <p v-if="error" class="error-text small">{{ error }}</p>
     </form>
 
     <!-- Skill / MCP 多选弹窗（沿用本页原来的目录与已选双栏） -->
-    <div v-if="picker" class="modal-mask fit" @click.self="picker = ''">
+    <div v-if="picker" class="modal-mask fit">
       <div class="modal wide agent-picker-modal">
         <div class="modal-head"><h3>{{ t('agentSettings.pickTitle.' + picker) }}</h3>
           <button class="ghost" @click="picker = ''">{{ t('common.cancel') }}</button></div>

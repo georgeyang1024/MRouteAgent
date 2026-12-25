@@ -676,6 +676,41 @@ async def test_connection(db, *, url: str, token: str, workdir: str, backend: st
             "remote_name": hello.get("name") or ""}
 
 
+async def probe_backends(db, *, url: str, token: str, http=None) -> dict:
+    """Hello-only probe for the add/edit form: which backends the target declares.
+
+    No workdir probe and no backend check — the form uses it right after the
+    address is entered, before any other field is filled in (ADR 0136).
+    """
+    from . import computer_transport
+    client = computer_transport.ComputerClient(url, token, http=http)
+    try:
+        try:
+            hello = await client.hello()
+        except computer_transport.ComputerError as e:
+            code, message = e.code, e.message
+            if code == "unauthorized":
+                message = "令牌无效或已失效"
+            elif code == "forbidden":
+                message = "令牌缺少「电脑」权限"
+            elif code == "timeout":
+                message = "连接超时"
+            elif code == "incompatible":
+                message = e.message or "不是兼容的 MRouteAgent 电脑节点"
+            return {"ok": False, "code": code, "message": message,
+                    "http_status": e.http_status, "backends": []}
+        backends = hello.get("backends") or []
+        if not isinstance(backends, list):
+            backends = []
+        return {"ok": True, "code": "ok", "message": "",
+                "backends": [str(b) for b in backends if isinstance(b, str) and b.strip()],
+                "version": hello.get("version") or "",
+                "remote_name": hello.get("name") or "",
+                "instance_id": str(hello.get("instance_id") or "")}
+    finally:
+        await client.aclose()
+
+
 async def fetch_models(db, *, url: str, token: str, backend: str = "mrouteagent",
                        http=None) -> dict:
     """Ask the target node which models its ``backend`` currently offers (ADR 0135)."""

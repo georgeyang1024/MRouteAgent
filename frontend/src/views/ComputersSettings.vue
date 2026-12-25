@@ -1,13 +1,13 @@
 <script setup>
 // 电脑设置（ADR 0130 / 规格 0130 票 08）：登记远程 MRouteAgent 电脑、测试连接、启停与删除。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
 import { fmtTime } from '../util'
 import { askConfirm } from '../confirm'
 import UiIcon from '../components/UiIcon.vue'
 import {
-  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, modelsPayload, selfBackendAllowed,
+  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, modelsPayload, probePayload, selfBackendAllowed,
   statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
 } from '../computerForm'
 
@@ -72,6 +72,62 @@ function resetModels() {
   modelsError.value = ''
 }
 
+// 远端电脑的后端列表（ADR 0136）：输入地址与令牌后自动握手拉取，不再显示本机后端。
+const probeBackends = ref(null) // null = 尚未探测到
+const probeError = ref('')
+const probing = ref(false)
+let probeTimer
+let probeSeq = 0
+
+function resetProbe() {
+  clearTimeout(probeTimer)
+  probeSeq += 1
+  probeBackends.value = null
+  probeError.value = ''
+  probing.value = false
+}
+
+watch(() => {
+  const f = editing.value
+  return f && [f.target, f.url, f.token]
+}, () => {
+  resetProbe()
+  const f = editing.value
+  if (!f || f.target === 'self') return
+  const url = String(f.url || '').trim()
+  if (!url) return
+  if (!String(f.token || '').trim() && !f.editing) return // 新建时先有令牌才可能握手
+  probeTimer = setTimeout(runProbe, 500)
+})
+
+async function runProbe() {
+  const f = editing.value
+  if (!f) return
+  const seq = ++probeSeq
+  probing.value = true
+  probeError.value = ''
+  try {
+    const res = await api.post('/computers/probe', probePayload(f))
+    if (seq !== probeSeq || editing.value !== f) return
+    if (res && res.ok && Array.isArray(res.backends)) {
+      probeBackends.value = res.backends
+      // 新建时当前选中的后端远端没有：换成远端声明的第一个（mrouteagent 优先）
+      if (!f.editing && !res.backends.includes(f.backend) && res.backends.length) {
+        f.backend = res.backends.includes('mrouteagent') ? 'mrouteagent' : res.backends[0]
+      }
+    } else {
+      probeBackends.value = null
+      probeError.value = (res && res.message) || t('computers.probeFailed')
+    }
+  } catch (e) {
+    if (seq !== probeSeq) return
+    probeBackends.value = null
+    probeError.value = e.message
+  } finally {
+    if (seq === probeSeq) probing.value = false
+  }
+}
+
 function defaultSelfBackend() {
   const pick = ALL_BACKENDS.find((b) => selfBackendAllowed(b) && localBackends.value.includes(b))
   return pick || 'pi'
@@ -106,6 +162,7 @@ function closeForm() {
   formError.value = ''
   formResult.value = null
   resetModels()
+  resetProbe()
 }
 
 async function loadModels() {
@@ -133,22 +190,35 @@ const formPublicHttp = computed(() => {
   const raw = String(editing.value?.url || '').trim()
   return /^http:\/\//i.test(raw) && !/^http:\/\/(localhost|127\.|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(raw)
 })
+const probeHintText = computed(() => {
+  if (isSelf.value) return ''
+  if (probing.value) return t('computers.probeLoading')
+  if (probeError.value) return probeError.value
+  if (probeBackends.value) return t('computers.probeOk', { list: probeBackends.value.join(t('computers.probeJoin')) })
+  return t('computers.probeHint')
+})
 const availableBackends = computed(() => {
   const f = editing.value
   if (!f) return ALL_BACKENDS
+  if (isSelf.value) return localBackends.value
+  // 远程电脑只认远端声明的后端：探测结果优先，其次是测试连接回包、已存记录
+  if (probeBackends.value) return probeBackends.value
   if (formResult.value && Array.isArray(formResult.value.backends)) return formResult.value.backends
   if (f.editing) {
     const saved = items.value.find((c) => c.id === f.originalId)
     if (saved && Array.isArray(saved.remote_backends) && saved.remote_backends.length) return saved.remote_backends
   }
-  return localBackends.value
+  return []
 })
 const unavailableLabel = (b) => t(backendUnavailableReason(b, availableBackends.value) === 'notInstalled'
   ? 'computers.notInstalled' : 'computers.notDetected')
 const backendDisabled = (b) => !availableBackends.value.includes(b) || (isSelf.value && !selfBackendAllowed(b))
 const backendNote = (b) => {
   if (isSelf.value && !selfBackendAllowed(b)) return `（${t('computers.selfBackendUnsupported')}）`
-  return availableBackends.value.includes(b) ? '' : `（${unavailableLabel(b)}）`
+  if (availableBackends.value.includes(b)) return ''
+  // 远端还没探测出后端：整排都未知，注释交给下方的探测提示行，不逐项标注
+  if (!isSelf.value && !availableBackends.value.length) return ''
+  return `（${unavailableLabel(b)}）`
 }
 
 async function testForm() {
@@ -389,7 +459,7 @@ async function remove(c) {
       </div>
     </details>
 
-    <div v-if="editing" class="modal-mask fit comp-modal-mask" @click.self="closeForm">
+    <div v-if="editing" class="modal-mask fit comp-modal-mask">
       <form class="modal comp-form" @submit.prevent="save">
         <div class="modal-head comp-form-head">
           <span class="comp-head-icon"><UiIcon name="monitor" :size="18" /></span>
@@ -427,6 +497,10 @@ async function remove(c) {
             <p class="hint">{{ isSelf ? t('computers.selfHint') : t('computers.remoteHint') }}</p>
           </div>
           <div class="row2">
+            <label v-if="!isSelf" class="field">
+              <span>{{ t('computers.fieldUrl') }}</span>
+              <input v-model="editing.url" class="mono" placeholder="http://192.168.1.20:8765" spellcheck="false" />
+            </label>
             <label class="field">
               <span>{{ t('computers.fieldBackend') }}</span>
               <select v-model="editing.backend">
@@ -435,11 +509,8 @@ async function remove(c) {
                 </option>
               </select>
             </label>
-            <label v-if="!isSelf" class="field">
-              <span>{{ t('computers.fieldUrl') }}</span>
-              <input v-model="editing.url" class="mono" placeholder="http://192.168.1.20:8765" spellcheck="false" />
-            </label>
           </div>
+          <p v-if="!isSelf" class="hint" :class="{ 'comp-model-err': !!probeError }">{{ probeHintText }}</p>
           <div v-if="!isSelf && formPublicHttp" class="comp-notice warn">
             <span class="comp-notice-icon"><UiIcon name="alert" :size="14" /></span>
             <span class="comp-notice-text">{{ t('computers.httpWarning') }}</span>

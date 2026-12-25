@@ -66,7 +66,7 @@ LIST_KEYS = ("skills", "mcp", "tools_allow", "tools_deny")
 ALL_KEYS = ("name", "description", "icon", "prompt", "model", "computer", *BOOL_KEYS, *LIST_KEYS,
             "compaction_threshold", "max_steps", "timeout_s")
 
-NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,63})\Z")
+NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,63})\Z")
 
 # 测试用：覆盖系统 agent 目录（同 skills.SYSTEM_SKILLS_ROOT 的做法）。
 SYSTEM_AGENTS_ROOT: str | None = None
@@ -88,12 +88,12 @@ def system_agents_dir() -> str:
 
 
 def name_problem(name: str) -> str:
-    """文件名不合命名规则的原因（小写字母数字-_、字母数字开头、≤64、main 保留）；
-    合规返回空串。"""
-    if name in RESERVED_NAMES:
+    """文件名不合命名规则的原因（字母数字-_, 大小写均可、字母数字开头、≤64、main
+    保留不计大小写）；合规返回空串。"""
+    if name.lower() in RESERVED_NAMES:
         return "名字 main 保留给通用 agent"
     if not NAME_RE.match(name):
-        return "名字只能用小写字母、数字、-、_，以字母或数字开头，最长 64 个字符"
+        return "名字只能用字母、数字、-、_，以字母或数字开头，最长 64 个字符"
     return ""
 
 

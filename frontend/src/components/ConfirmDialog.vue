@@ -31,7 +31,7 @@ const title = computed(() => confirmState.title || t(danger.value ? 'common.conf
 </script>
 
 <template>
-  <div v-if="confirmState.open" class="modal-mask fit confirm-mask" @click.self="settleConfirm(false)">
+  <div v-if="confirmState.open" class="modal-mask fit confirm-mask">
     <div class="modal confirm-modal" role="dialog" aria-modal="true">
       <h2 class="confirm-title" :class="danger ? 'danger' : 'warn'"><UiIcon name="alert" :size="16" /> {{ title }}</h2>
       <p v-if="confirmState.message" class="confirm-text">{{ confirmState.message }}</p>

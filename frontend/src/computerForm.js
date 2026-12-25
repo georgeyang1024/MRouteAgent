@@ -96,6 +96,17 @@ export function modelsPayload(form) {
   return out
 }
 
+/** Body of POST /computers/probe: hello-only, asks the target which backends it declares. */
+export function probePayload(form) {
+  const f = form || {}
+  const target = formTarget(f)
+  const out = { target }
+  if (target !== 'self') out.url = String(f.url || '').trim()
+  if (f.originalId) out.id = String(f.originalId).trim()
+  if (target !== 'self' && !isUnchangedToken(f.token)) out.token = String(f.token).trim()
+  return out
+}
+
 export function testPayload(form) {
   const f = form || {}
   const target = formTarget(f)

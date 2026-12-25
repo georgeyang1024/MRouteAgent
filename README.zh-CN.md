@@ -264,7 +264,7 @@ Agent 是一个 YAML 文件定义的一组配置：在对话、接入、值守�
 
 ### 定义 agent
 
-系统 agent 放在 `<数据目录>/agents/<名字>.yaml`，在面板「设置 → 多 agent 设置」页管理；项目 agent 放在工作目录到仓库根各层的 `.agents/agents/<名字>.yaml`，面板里只读；同名时项目优先。名字只能用小写字母、数字、`-`、`_`，以字母或数字开头，最长 64 个字符；`.yaml` 和 `.yml` 都认。`prompt_file` 按 agent 文件所在目录解析，不按任务工作目录。定义了 `skills` 时各 `SKILL.md` 全文放进 `<agent_skills>`（单文件最多 40000 字、合计最多 120000 字），不走按需加载。
+系统 agent 放在 `<数据目录>/agents/<名字>.yaml`，在面板「设置 → 多 agent 设置」页管理；项目 agent 放在工作目录到仓库根各层的 `.agents/agents/<名字>.yaml`，面板里只读；同名时项目优先。名字可以用大小写字母、数字、`-`、`_`，以字母或数字开头，最长 64 个字符（如 `piAgent` 可以，2026-12-25 起）；`.yaml` 和 `.yml` 都认。`prompt_file` 按 agent 文件所在目录解析，不按任务工作目录。定义了 `skills` 时各 `SKILL.md` 全文放进 `<agent_skills>`（单文件最多 40000 字、合计最多 120000 字），不走按需加载。
 
 ```yaml
 # .agents/agents/code-reviewer.yaml   只写要定义的 key，其余走系统配置

@@ -56,7 +56,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="modal-mask" @click.self="emit('close')">
+  <div class="modal-mask">
     <div ref="modalEl" class="modal" style="max-width: 640px">
       <h2>{{ t('chat.pickDir') }}</h2>
       <form class="row" style="flex-wrap: nowrap" @submit.prevent="go(typed)">

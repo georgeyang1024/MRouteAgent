@@ -580,6 +580,14 @@ class ComputerModelsIn(BaseModel):
     token: str | None = None
 
 
+class ComputerProbeIn(BaseModel):
+    """Form-side hello probe: url/token (+ saved record) -> the remote's backends."""
+    id: str | None = None
+    target: str = ""
+    url: str = ""
+    token: str | None = None
+
+
 class MemoryEntryIn(BaseModel):
     """A memory entry as the panel writes it (ADR 0054). On PUT a field left
     out keeps its value; folder_name "" makes the entry general."""
@@ -3351,6 +3359,26 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if not token:
             raise HTTPException(400, "电脑令牌不能为空")
         return await computers.fetch_models(db, url=url, token=token, backend=backend)
+
+    @api.post("/computers/probe")
+    async def probe_computer(body: ComputerProbeIn, request: Request):
+        """Hello-only probe for the form: the backends a target node declares (ADR 0136)."""
+        token = (body.token or "").strip()
+        try:
+            if str(body.target or "").strip().lower() == "self":
+                url = _self_origin(request)
+                token = computers.ensure_self_token(db)
+            else:
+                url = computers.normalize_url(body.url)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        if (not token or "•" in token or "…" in token) and body.id:
+            saved = db.get_computer(body.id)
+            if saved is not None:
+                token = saved["token"]
+        if not token:
+            raise HTTPException(400, "电脑令牌不能为空")
+        return await computers.probe_backends(db, url=url, token=token)
 
     @api.post("/computers/{computer_id}/test")
     async def test_saved_computer(computer_id: str):

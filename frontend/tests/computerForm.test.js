@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 
 import {
   ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, isUnchangedToken, modelsPayload,
-  outputUrl, selfBackendAllowed, statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
+  outputUrl, probePayload, selfBackendAllowed, statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
 } from '../src/computerForm.js'
 
 const base = { id: 'office-pc', name: '办公室', backend: 'mrouteagent', target: 'remote', url: 'http://192.168.1.2:8765', token: 'nat_x', workdir: '/data/work', model: '', enabled: true }
@@ -91,6 +91,16 @@ test('status and test-result classes follow the design mapping', () => {
   assert.equal(backendUnavailableReason('claude', ['mrouteagent']), 'notInstalled')
   assert.equal(backendUnavailableReason('dsh', ['mrouteagent']), 'notDetected')
   assert.equal(backendUnavailableReason('pi', ['mrouteagent', 'pi']), '')
+})
+
+test('probePayload is hello-only: url + token (+ saved id), never workdir or backend', () => {
+  const probe = probePayload({ ...base, editing: true, originalId: 'office-pc', token: '' })
+  assert.deepEqual(probe, { target: 'remote', url: 'http://192.168.1.2:8765', id: 'office-pc' })
+  const fresh = probePayload({ ...base, token: 'nat_new' })
+  assert.deepEqual(fresh, { target: 'remote', url: 'http://192.168.1.2:8765', token: 'nat_new' })
+  assert.equal('id' in fresh, false)
+  const self = probePayload({ ...base, target: 'self', url: '', token: '', originalId: 'local-pi' })
+  assert.deepEqual(self, { target: 'self', id: 'local-pi' })
 })
 
 test('outputUrl encodes the task id and each path segment', () => {

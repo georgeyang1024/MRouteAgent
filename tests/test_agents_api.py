@@ -219,7 +219,7 @@ def test_system_agent_create_edit_and_delete(client):
 
 def test_create_validates_name_description_yaml_and_reserved_name(client):
     base = {"yaml": AGENT}
-    for bad in ("Reviewer", "main", "-x", "a" * 65, ""):
+    for bad in ("点名", "main", "Main", "-x", "a" * 65, ""):
         r = client.post("/api/agents/system", json={**base, "name": bad})
         assert r.status_code in (400, 409), (bad, r.text)
     assert not list((client.layout["data"] / "agents").iterdir())
@@ -228,6 +228,8 @@ def test_create_validates_name_description_yaml_and_reserved_name(client):
     r = client.post("/api/agents/system", json={"name": "bad2", "yaml": "model: 3\n"})
     assert r.status_code == 400 and "description" in r.text
     assert client.post("/api/agents/system", json={"name": "bad3", "yaml": "description: x\n\x00bad:"}).status_code == 400
+    # 大小写字母的名字（如 piAgent）可以新建（2026-12-25）
+    assert client.post("/api/agents/system", json={"name": "piAgent", "yaml": AGENT}).status_code == 200
 
 
 def test_import_from_upload_and_local_path_reject_duplicates(client):

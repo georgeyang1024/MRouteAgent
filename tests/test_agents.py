@@ -68,23 +68,28 @@ def names(items):
 # -- 命名规则 -------------------------------------------------------------------
 
 def test_name_rules_reject_bad_files(layout):
-    make_agent(layout, "Reviewer", "description: 大写开头\n")  # 大写字母
     make_agent(layout, "-lead", "description: 连字符开头\n")
+    make_agent(layout, "点名", "description: 非 ASCII\n")
     make_agent(layout, "a" * 65, "description: 太长\n")
     make_agent(layout, "main", "description: 保留名\n")
     make_agent(layout, "ok_name-1", "description: 合规\n")
+    make_agent(layout, "piAgent", "description: 驼峰也行\n")
     listed = agents.list_agents(str(layout["proj"]))
     bad = {a["name"]: a for a in listed if not a["ok"]}
-    assert set(bad) == {"Reviewer", "-lead", "a" * 65, "main"}
+    assert set(bad) == {"-lead", "点名", "a" * 65, "main"}
     assert all("名字" in e for a in bad.values() for e in a["errors"])
     assert "main" in bad["main"]["errors"][0]  # main 保留写明原因
-    ok = next(a for a in listed if a["ok"])
-    assert ok["name"] == "ok_name-1" and ok["description"] == "合规"
+    ok = {a["name"]: a for a in listed if a["ok"]}
+    assert set(ok) == {"ok_name-1", "piAgent"}
+    assert ok["ok_name-1"]["description"] == "合规"
 
 
 def test_find_refuses_invalid_names(layout):
-    make_agent(layout, "Reviewer", "description: x\n")
-    assert agents.find(str(layout["proj"]), "Reviewer") is None
+    make_agent(layout, "点名", "description: x\n")
+    assert agents.find(str(layout["proj"]), "点名") is None
+    assert "main" in agents.name_problem("Main")  # 保留字不计大小写
+    make_agent(layout, "piAgent", "description: 驼峰\n")
+    assert agents.find(str(layout["proj"]), "piAgent").endswith("piAgent.yaml")
     with pytest.raises(agents.AgentError, match="main"):
         agents.resolve("chat", "main", str(layout["proj"]), {})
 

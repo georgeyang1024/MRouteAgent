@@ -34,6 +34,9 @@ const importValue = ref('')
 const importName = ref('')
 const copyName = ref('')
 const error = ref('')
+// 弹窗内的错误（新建/导入/复制的失败）显示在弹窗界面上（2026-12-25）：不能放页面
+// 根部——弹窗遮罩一开就看不见了；也不放弹窗底部。
+const formError = ref('')
 const notice = ref('')
 const busy = ref(false)
 
@@ -159,11 +162,16 @@ async function onEditorSaved() {
   await loadDetail()
 }
 
+function openCreate() {
+  formError.value = ''
+  creating.value = true
+}
+
 async function doCreate() {
   const name = newName.value.trim()
   if (!name) return
   busy.value = true
-  error.value = ''
+  formError.value = ''
   try {
     // 新建的 agent 默认关掉子智能体（委派）；需要时在编辑弹窗里勾选子智能体打开。
     await api.post('/agents/system', { name, yaml: `description: ${t('agentSettings.newDescription')}\nsubagents: false\n` })
@@ -171,19 +179,20 @@ async function doCreate() {
     creating.value = false
     await load()
     await openDetail({ name, system: true })
-  } catch (e) { error.value = e.message } finally { busy.value = false }
+  } catch (e) { formError.value = e.message } finally { busy.value = false }
 }
 function openImport() {
   importMode.value = 'path'
   importValue.value = ''
   importName.value = ''
+  formError.value = ''
   importing.value = true
 }
 
 async function doImport() {
   if (!importValue.value.trim()) return
   busy.value = true
-  error.value = ''
+  formError.value = ''
   try {
     const body = importMode.value === 'path' ? { path: importValue.value.trim() } : { yaml: importValue.value.trim() }
     const result = importMode.value === 'path'
@@ -193,7 +202,7 @@ async function doImport() {
     importing.value = false
     await load()
     await openDetail({ name: result.name, system: true })
-  } catch (e) { error.value = e.message } finally { busy.value = false }
+  } catch (e) { formError.value = e.message } finally { busy.value = false }
 }
 
 async function doDelete(row) {
@@ -216,6 +225,7 @@ async function doCopy() {
   if (!copyFrom.value) return
   const name = copyName.value.trim()
   if (!name) return
+  formError.value = ''
   try {
     const query_ = cwd.value ? '?cwd=' + encodeURIComponent(cwd.value) : ''
     const raw = await api.get('/agents/' + encodeURIComponent(copyFrom.value.name) + '/raw' + query_)
@@ -224,13 +234,14 @@ async function doCopy() {
     tab.value = 'system'
     await load()
     await openDetail({ name, system: true })
-  } catch (e) { error.value = e.message }
+  } catch (e) { formError.value = e.message }
 }
 
 // 项目 agent 是只读的：点「复制为系统 agent」用读到的原始文件内容 POST 成新系统 agent。
 function copyProject(row) {
   copyFrom.value = row
   copyName.value = row.name + '-copy'
+  formError.value = ''
 }
 </script>
 
@@ -361,7 +372,7 @@ function copyProject(row) {
         <button class="ghost" @click="dirPicker = true">{{ t('tasks.browse') }}</button>
       </template>
       <template v-else>
-        <button :disabled="busy" @click="creating = true">＋ {{ t('agentSettings.new') }}</button>
+        <button :disabled="busy" @click="openCreate">＋ {{ t('agentSettings.new') }}</button>
         <button class="ghost" :disabled="busy" @click="openImport">{{ t('agentSettings.import') }}</button>
       </template>
     </div>
@@ -421,13 +432,14 @@ function copyProject(row) {
   </div>
 
   <!-- 新建 agent：一个小弹窗 -->
-  <div v-if="creating" class="modal-mask fit" @click.self="creating = false">
+  <div v-if="creating" class="modal-mask fit">
     <div class="modal agent-dialog">
       <div class="modal-head">
         <h3>{{ t('agentSettings.newTitle') }}</h3>
         <span class="spacer"></span>
         <button class="ghost" @click="creating = false">{{ t('common.close') }}</button>
       </div>
+      <p v-if="formError" class="error-text small">{{ formError }}</p>
       <label class="field">
         <span class="field-label">{{ t('agentSettings.newName') }}</span>
         <input v-model="newName" class="mono" :placeholder="t('agentSettings.newNameHint')" @keyup.enter="doCreate" />
@@ -440,13 +452,14 @@ function copyProject(row) {
   </div>
 
   <!-- 导入 agent：路径与 YAML 两种模式在弹窗里选 -->
-  <div v-if="importing" class="modal-mask fit" @click.self="importing = false">
+  <div v-if="importing" class="modal-mask fit">
     <div class="modal agent-dialog">
       <div class="modal-head">
         <h3>{{ t('agentSettings.importTitle') }}</h3>
         <span class="spacer"></span>
         <button class="ghost" @click="importing = false">{{ t('common.close') }}</button>
       </div>
+      <p v-if="formError" class="error-text small">{{ formError }}</p>
       <label class="field">
         <span class="field-label">{{ t('agentSettings.importModeLabel') }}</span>
         <select v-model="importMode">
@@ -471,7 +484,7 @@ function copyProject(row) {
   </div>
 
   <!-- 提示词预览：和对话「会话信息」同款的居中弹窗 -->
-  <div v-if="preview" class="modal-mask fit" @click.self="preview = null">
+  <div v-if="preview" class="modal-mask fit">
     <div class="modal info-modal preview-modal">
       <div class="modal-head">
         <h3>{{ t('tasks.promptPreview') }}</h3>
@@ -486,9 +499,10 @@ function copyProject(row) {
   <!-- 编辑弹窗（AgentEditor）：表单/YAML 两页签、分区行、Skills/MCP 多选。 -->
   <AgentEditor v-if="editing" :agent="detail" :cwd="cwd" @saved="onEditorSaved" @close="editing = false" />
 
-  <div v-if="copyFrom" class="modal-mask fit" @click.self="copyFrom = null">
+  <div v-if="copyFrom" class="modal-mask fit">
     <div class="modal">
       <div class="modal-head"><h3>{{ t('agentSettings.copyTitle') }}</h3></div>
+      <p v-if="formError" class="error-text small">{{ formError }}</p>
       <p class="hint">{{ t('agentSettings.copyHint', { name: copyFrom.name }) }}</p>
       <input v-model="copyName" class="mono" :placeholder="t('agentSettings.newName')" />
       <div class="modal-foot"><button class="ghost" @click="copyFrom = null">{{ t('common.cancel') }}</button>

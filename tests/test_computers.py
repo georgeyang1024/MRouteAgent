@@ -302,6 +302,34 @@ def test_models_endpoint_controller_and_node(tmp_path, monkeypatch):
     remote.db.close()
 
 
+def test_probe_endpoint_lists_remote_backends(tmp_path, monkeypatch):
+    """POST /computers/probe: hello-only, the form fetches the remote's backends (ADR 0136)."""
+    isolate_dirs(monkeypatch, tmp_path)
+    rdir = tmp_path / "remote"
+    rdir.mkdir()
+    remote = make_state(rdir)
+    rtoken = remote.db.create_token("pc", computer=True)["token"]
+    with live_server(remote) as base:
+        state = make_state(tmp_path / "local")
+        admin = {"Authorization": f"Bearer {state.db.new_default_token}"}
+        with TestClient(create_app(state), headers=admin) as c:
+            r = c.post("/api/computers/probe", json={"url": base, "token": rtoken})
+            out = r.json()
+            assert r.status_code == 200 and out["ok"] is True, out
+            assert "mrouteagent" in out["backends"], out
+            # a saved computer supplies its stored token when the form leaves it blank
+            c.post("/api/computers", json={"id": "pc", "name": "PC", "url": base,
+                                           "token": rtoken, "workdir": str(tmp_path / "w")})
+            out = c.post("/api/computers/probe", json={"id": "pc", "url": base, "token": ""}).json()
+            assert out["ok"] is True and "mrouteagent" in out["backends"], out
+            # a wrong token fails as unauthorized, and no token at all is a 400
+            out = c.post("/api/computers/probe", json={"url": base, "token": "nat_wrong"}).json()
+            assert out["ok"] is False and out["code"] == "unauthorized", out
+            assert c.post("/api/computers/probe", json={"url": base, "token": ""}).status_code == 400
+        state.db.close()
+    remote.db.close()
+
+
 def test_legacy_node_model_listing_falls_back_to_public_models(tmp_path, monkeypatch):
     from starlette.responses import JSONResponse
     from starlette.routing import Route
