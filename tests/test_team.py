@@ -1383,6 +1383,10 @@ def test_delegated_subtask_start_and_result_flow_back_to_the_group(client, work)
     """子任务开始时群里先有带回执的提示，终态时结论节选回流并广播给空闲成员。"""
     gid, members = team(client, work)
     db = client.state.db
+    # 回流行的说话人按 agent YAML 的 name 显示：自带 developer 文件，不指望本机
+    # 系统 agent 目录里恰好有同名 agent（各机器不一样，曾按机器名开发工程师写死）
+    (work / ".agents" / "agents" / "developer.yaml").write_text(
+        "description: 开发\nname: 开发工程师\n", encoding="utf-8")
     parent = "rcpt_parent_for_child"
     child = "rcpt_child_in_team"
     db.insert_task(parent, "父轮", str(work), "panel", members["a1"]["session_id"], "chat")
