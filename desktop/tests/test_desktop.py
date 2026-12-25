@@ -2,6 +2,7 @@
 the script that signs the panel in. The window itself needs a display."""
 
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -42,6 +43,14 @@ def service():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def no_real_pystray(monkeypatch):
+    """整个模块都钉死「没有 pystray」：装了 pystray 但托盘环境坏掉时 run_detached
+    不一定当场报错（后台线程才报「Failed to dock icon」），靠环境会时过时不过，
+    还会留下非 daemon 线程拖住测试进程退出。要托盘的用例自己造假 make_tray。"""
+    monkeypatch.setitem(sys.modules, "pystray", None)
 
 
 def test_finds_the_service(service):
