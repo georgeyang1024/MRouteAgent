@@ -249,7 +249,30 @@ CREATE TABLE IF NOT EXISTS tokens (
   external INTEGER NOT NULL DEFAULT 0,
   admin INTEGER NOT NULL DEFAULT 0,
   terminal INTEGER NOT NULL DEFAULT 0,
-  webhook INTEGER NOT NULL DEFAULT 0
+  webhook INTEGER NOT NULL DEFAULT 0,
+  computer INTEGER NOT NULL DEFAULT 0
+);
+-- Computers (ADR 0130): remote MRouteAgent instances a turn can be dispatched to.
+-- The token is stored in plain text like provider keys (never returned by the API).
+CREATE TABLE IF NOT EXISTS computers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  backend TEXT NOT NULL DEFAULT 'mrouteagent',
+  target TEXT NOT NULL DEFAULT 'remote',
+  url TEXT NOT NULL,
+  token TEXT NOT NULL DEFAULT '',
+  workdir TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'unknown',
+  status_error TEXT NOT NULL DEFAULT '',
+  latency_ms REAL,
+  remote_version TEXT NOT NULL DEFAULT '',
+  remote_backends TEXT NOT NULL DEFAULT '[]',
+  instance_id TEXT NOT NULL DEFAULT '',
+  last_checked_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, id);
 -- Action records for the "changes drawer" (spec 0113 / ADR 0113): one row per revert (per record, per file, or edit apply) performed on a session. ts = time, data = JSON text.
@@ -487,7 +510,8 @@ def run_schema(conn: sqlite3.Connection, script: str) -> None:
 # 一条群时间线行连同它那一轮的概要（票 03 起就在用，票 05 的单行读取复用同一份）。
 TEAM_MESSAGE_SELECT = (
     "SELECT tm.id, tm.kind, tm.speaker, tm.task_id, tm.text, tm.created_at, tm.withdrawn, "
-    "t.started_at, t.finished_at, t.status AS task_status, t.models, t.tool_calls "
+    "t.started_at, t.finished_at, t.status AS task_status, t.models, t.tool_calls, "
+    "t.meta AS task_meta "
     "FROM team_messages tm LEFT JOIN tasks t ON t.id = tm.task_id")
 
 
@@ -744,6 +768,18 @@ class Database:
         # Whether the token may call the assistant webhook (ADR 0073); off for every existing token.
         if token_cols and "webhook" not in token_cols:
             self._conn.execute("ALTER TABLE tokens ADD COLUMN webhook INTEGER NOT NULL DEFAULT 0")
+        # Whether the token may call the computer transport endpoints (ADR 0130).
+        if token_cols and "computer" not in token_cols:
+            self._conn.execute("ALTER TABLE tokens ADD COLUMN computer INTEGER NOT NULL DEFAULT 0")
+        # The model a computer's backend should run with (ADR 0135); '' leaves
+        # the backend's own default in place.
+        computer_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(computers)")]
+        if computer_cols and "model" not in computer_cols:
+            self._conn.execute("ALTER TABLE computers ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+        # Where the computer record points: 'self' uses this service (ADR 0135);
+        # older rows keep their explicit URL.
+        if computer_cols and "target" not in computer_cols:
+            self._conn.execute("ALTER TABLE computers ADD COLUMN target TEXT NOT NULL DEFAULT 'remote'")
         # A video's requested clip length, stored on its job row; older rows had
         # no duration field and keep 0 (unknown, not five seconds).
         job_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(gen_jobs)")]
@@ -847,7 +883,8 @@ class Database:
         return self.all("SELECT * FROM tokens ORDER BY id")
 
     def create_token(self, name: str, external: bool = False, admin: bool = False,
-                     terminal: bool | None = None, webhook: bool = False) -> dict:
+                     terminal: bool | None = None, webhook: bool = False,
+                     computer: bool = False) -> dict:
         """A new token. `terminal` left out follows `admin`: an administrator
         gets the terminal unless told otherwise (ADR 0061)."""
         value = new_token()
@@ -855,10 +892,10 @@ class Database:
         name = name.strip()[:60] or "default"
         terminal = admin if terminal is None else terminal
         self.execute(
-            "INSERT INTO tokens(name, token, token_hash, prefix, created_at, external, admin, terminal, webhook) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tokens(name, token, token_hash, prefix, created_at, external, admin, terminal, webhook, computer) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (name, value, hash_token(value), value[:12], now, int(bool(external)), int(bool(admin)),
-             int(bool(terminal)), int(bool(webhook))),
+             int(bool(terminal)), int(bool(webhook)), int(bool(computer))),
         )
         row = self.one("SELECT * FROM tokens WHERE token_hash = ?", (hash_token(value),))
         out = dict(row)
@@ -866,7 +903,8 @@ class Database:
         return out
 
     def update_token(self, token_id: int, external: bool | None = None, admin: bool | None = None,
-                     terminal: bool | None = None, webhook: bool | None = None) -> dict | None:
+                     terminal: bool | None = None, webhook: bool | None = None,
+                     computer: bool | None = None) -> dict | None:
         """Change the token's permissions; a value left out keeps its own. Ticking
         administrator ticks the terminal too unless `terminal` says otherwise.
         Returns the updated row, None when there is no such token, and raises
@@ -882,7 +920,7 @@ class Database:
                 terminal = True
             changes = {k: int(bool(v)) for k, v in
                        (("external", external), ("admin", admin), ("terminal", terminal),
-                        ("webhook", webhook)) if v is not None}
+                        ("webhook", webhook), ("computer", computer)) if v is not None}
             if changes:
                 sets = ", ".join(f"{k} = ?" for k in changes)
                 self.execute(f"UPDATE tokens SET {sets} WHERE id = ?", (*changes.values(), token_id))
@@ -924,6 +962,33 @@ class Database:
 
     def touch_token(self, token_id: int) -> None:
         self.execute("UPDATE tokens SET last_used_at = ? WHERE id = ?", (time.time(), token_id))
+
+    # -- computers (ADR 0130) -------------------------------------------------
+    def list_computers(self) -> list[dict]:
+        return self.all("SELECT * FROM computers ORDER BY created_at, id")
+
+    def get_computer(self, computer_id: str) -> dict | None:
+        return self.one("SELECT * FROM computers WHERE id = ?", (computer_id,))
+
+    def insert_computer(self, fields: dict) -> dict:
+        now = time.time()
+        values = {"created_at": now, "updated_at": now, **fields}
+        cols = list(values)
+        self.execute(
+            f"INSERT INTO computers({', '.join(cols)}) VALUES({', '.join('?' for _ in cols)})",
+            tuple(values[c] for c in cols),
+        )
+        return self.get_computer(values["id"])
+
+    def update_computer(self, computer_id: str, **fields) -> dict | None:
+        if fields:
+            fields["updated_at"] = time.time()
+            cols = ", ".join(f"{k} = ?" for k in fields)
+            self.execute(f"UPDATE computers SET {cols} WHERE id = ?", (*fields.values(), computer_id))
+        return self.get_computer(computer_id)
+
+    def delete_computer(self, computer_id: str) -> bool:
+        return self.execute("DELETE FROM computers WHERE id = ?", (computer_id,)).rowcount > 0
 
     # -- providers and models ----------------------------------------------
     def list_providers(self) -> list[dict]:
@@ -1113,12 +1178,23 @@ class Database:
     def _team_item(self, row: dict) -> dict:
         item = {k: row[k] for k in ("id", "kind", "speaker", "task_id", "text", "created_at")}
         item["withdrawn"] = int(row["withdrawn"] or 0)
+        meta = {}
+        try:
+            meta = json.loads(row.get("task_meta") or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        computer = None
+        if row["task_id"] and meta:
+            from . import computers as _computers
+            computer = _computers.task_computer_view(self, meta)
         # status 供群视图把已取消的成员轮画成「已取消」标识（ADR 0123）；
         # 轮次行被清理时 task 仍为 None，前端按兜底文案识别旧取消行。
         item["task"] = ({"started_at": row["started_at"], "finished_at": row["finished_at"],
                          "status": row["task_status"] or "",
-                         "models": row["models"], "tool_calls": row["tool_calls"]}
+                         "models": row["models"], "tool_calls": row["tool_calls"],
+                         "computer": computer}
                         if row["task_id"] else None)
+        item["computer"] = computer
         return item
 
     def list_team_messages(self, group_id: str, after: int = 0, limit: int = 0) -> list[dict]:
@@ -1143,7 +1219,7 @@ class Database:
         """成员会话当前 queued/running 的轮：一个成员一条（有在跑的取在跑的，
         都在排队时取最早那条 = 下一个开跑的）。队列位由调用方按内存队列补。"""
         rows = self.all(
-            "SELECT t.id, t.session_id, t.status, t.mode, t.started_at, t.created_at "
+            "SELECT t.id, t.session_id, t.status, t.mode, t.started_at, t.created_at, t.meta "
             "FROM tasks t JOIN sessions s ON s.id = t.session_id "
             "WHERE s.team_id = ? AND s.deleted_at IS NULL "
             "AND t.status IN ('queued', 'running') ORDER BY t.created_at, t.rowid",

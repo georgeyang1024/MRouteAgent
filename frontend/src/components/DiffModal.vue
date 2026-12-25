@@ -31,7 +31,7 @@ function diffMeta(i) {
 
 <template>
   <Teleport to="body">
-    <div v-if="diffData" class="modal-mask" @click.self="emit('close')">
+    <div v-if="diffData" class="modal-mask">
       <div class="modal diff-modal">
         <div class="row diff-head">
           <h3 style="margin: 0">{{ t('detail.diffPreview') }}<template v-if="diffData.path"> · <span class="mono muted path" :title="diffData.path"><bdi>{{ diffData.path }}</bdi></span></template></h3>

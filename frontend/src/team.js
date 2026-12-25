@@ -136,7 +136,8 @@ export function teamRunByMessage(state, members, labels) {
   const nameOf = (m) => {
     const info = bySid.get(m.session_id)
     return { name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.display_name || m.agent || general),
-      icon: info?.icon || '🤖' }
+      icon: info?.icon || '🤖', computer: info?.computer || m.computer || null }
+
   }
   const out = new Map()
   for (const item of s.queue || []) {
@@ -149,6 +150,7 @@ export function teamRunByMessage(state, members, labels) {
       if (!task || !ids.has(String(task.id))) continue
       if (task.status === 'running') {
         if (!runner) runner = { session_id: m.session_id, ...nameOf(m),
+          computer: bySid.get(m.session_id)?.computer || m.computer || null,
           tail: tails[m.session_id] || { content: '', reasoning: '' } }
       } else if (task.status === 'queued') {
         waiting.push({ session_id: m.session_id, ...nameOf(m) })
@@ -198,6 +200,8 @@ export function teamRunningMembers(state, members, labels) {
       session_id: m.session_id,
       name: info ? (info.agent ? (info.display_name || info.name || info.agent) : general) : (m.agent ? (m.display_name || m.name || m.agent) : general),
       icon: info?.icon || m.icon || '🤖',
+      computer: info?.computer || m.computer || null,
+
       tail: tails[m.session_id] || { content: '', reasoning: '' },
     })
   }
@@ -213,6 +217,7 @@ export function teamMemberEntries(members, labels) {
     agent: m.agent || '', session_id: m.session_id,
     name: m.agent ? (m.display_name || m.name || m.agent) : general,
     icon: m.icon || '🤖',
+    computer: m.computer || null,
   }))
 }
 
@@ -288,7 +293,8 @@ export function teamRows(items, members, labels) {
       // 用户消息没有发言人，也不给它挂成员会话入口
       speaker, name, session_id: named ? teamMemberSession(members, speaker) : '',
       meta: m.kind === 'reply' ? teamTaskMeta(m.task) : null,
-      icon: delegated ? '🧩' : (member?.icon || '🤖'), created_at: m.created_at || 0,
+      icon: delegated ? '🧩' : (member?.icon || '🤖'), computer: m.computer || m.task?.computer || null,
+      created_at: m.created_at || 0,
     }
   })
 }

@@ -86,6 +86,12 @@ def no_retry_wait(monkeypatch):
     monkeypatch.setattr("mrouteagent.agent.RETRY_DELAY_S", 0)
 
 
+@pytest.fixture(autouse=True)
+def isolated_computer_backends(monkeypatch):
+    """Keep node backend discovery independent of the developer's installed CLIs."""
+    monkeypatch.setenv("MROUTEAGENT_COMPUTER_BACKENDS", "mrouteagent")
+
+
 @pytest.fixture
 def db(tmp_path):
     d = Database(tmp_path / "data.db")

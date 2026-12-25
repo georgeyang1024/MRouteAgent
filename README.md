@@ -8,7 +8,7 @@ Over MCP, your coding agent calls `submit_tasks` with one or a batch of natural-
 
 In the panel, you pick a working directory and talk to the same agent directly. In chat, the agent has the very same task tools, so it can send independent legwork off in parallel and keep the judgment to itself. Tasks are listed on their own page, each with its full trace; you can also create a task there by hand. The MCP service can be switched off in the settings; chat keeps working.
 
-The server runs on your own machine, next to the agent that calls it, so both see the same files and paths.
+The server runs on your own machine by default, next to the agent that calls it, so both see the same files and paths; you can also register other reachable MRouteAgent instances as **computers** in the settings and run selected agents' turns there (see [Computers](#computers-remote-execution)).
 
 ## What it does
 
@@ -312,6 +312,17 @@ For a read-only reviewer, do not turn `modify_exec` off: that also removes `bash
   ]
 }
 ```
+
+
+## Computers (remote execution)
+
+A **computer** is a reachable MRouteAgent instance that can carry turns. Register one under **Settings → Computers**: ID (lowercase letters, digits, `-` or `_`, max 32, `local` reserved), display name, backend (P0 supports only `mrouteagent`; `codex`/`claude`/`dsh`/`pi` are P1 node-side adapters), address (`http(s)://host[:port]`), computer token and remote working directory. You can **Test connection** before saving; results distinguish unreachable/timeout, authentication failure, missing Computer permission, incompatible node, unwritable work directory and pointing at this machine itself. The computer token is write-only: no API response returns it.
+
+- **Computer tokens**: create a token on the remote node with only **Computer** ticked. A token ticked for Computer and nothing else is **computer-only**: it may call only `/api/computer/*` and cannot sign in to or write the panel, call `/mcp`, the terminal, the integration API or the webhook. Tokens carrying any other permission keep their existing behaviour. An administrator token does not imply the Computer bit; do not paste an administrator token into a computer.
+- **Run an agent on a computer**: add `computer: <computer id>` to the agent YAML (omit it to run on this machine; `local` is reserved). Chat, AgentTasks, integrations and team-member turns run on that computer; the **sentinel (assistant) position never crosses computers** and warns when bound. Project-level context (project `AGENTS.md`, project skills/MCP, project agents) is not sent with the turn; put what you need in the agent's `prompt` or upload it as an input file. A missing, disabled, offline, unauthorized or failing computer fails explicitly and **never falls back to this machine or retries automatically**.
+- **Transport and security**: computer transport is its own `/api/computer/*` HTTP JSON endpoint family (not MCP; any browser `Origin` is rejected with 403). Loop protection uses each instance's stable `instance_id`, `visited` and `computer_hop` (max 3, independent of `team_hop`). The remote node never receives this machine's panel tokens, model keys or other computers' tokens. **A node exposed to a public network must sit behind an HTTPS tunnel, VPN or authenticated reverse proxy**; plain public `http://` addresses get a warning. Panel read APIs stay as ADR 0044 describes.
+- **Files**: only regular local files referenced explicitly as `[文件 <absolute path>]` in the turn's instruction are uploaded (path rewritten only in the instruction sent to the computer; the stored original is unchanged). Each computer uses an isolated workspace and returns only this turn's `outputs/`, with path/symlink/size/count/sha256 checks and atomic writes. Limits: 50 MB per file, 200 MB and 200 files per task. Cross-computer image attachments, directory sync, resumable transfer and live remote progress are P1 and explicitly unsupported or refused now.
+- **Data and billing**: a dispatched turn creates a hidden `source="computer"` session and an auditable task on the remote node; model usage and cost are recorded there, while this machine stores only `meta.computer_stats` (rounds/tools/tokens). Existing databases gain the `computers` table, `tokens.computer` column and `settings.instance_id` on start without touching old data; with no computers configured, single-machine behaviour is unchanged.
 
 ## Security
 

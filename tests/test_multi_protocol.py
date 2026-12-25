@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -251,6 +252,32 @@ async def test_stream_errors_raise_llm_error():
         with pytest.raises(llm.LLMError, match="overloaded_error"):
             await llm.chat({"id": 1, "model": "m", "base_url": "https://x", "api_protocol": "anthropic"},
                            [{"role": "user", "content": "hi"}], client=c)
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_ssl_eof_is_a_retryable_llm_error():
+    """An SSL disconnect that escapes as a bare SSLError (instead of being
+    mapped into httpx.ConnectError) must still become an LLMError with no HTTP
+    status, so the agent's retry and failover logic handles it."""
+    def ssl_drop(_req: httpx.Request) -> httpx.Response:
+        raise ssl.SSLError(ssl.SSL_ERROR_EOF, "EOF occurred in violation of protocol")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ssl_drop)) as c:
+        with pytest.raises(llm.LLMError, match="SSLError: EOF occurred") as exc:
+            await llm.chat({"id": 1, "model": "m", "base_url": "https://x/v1"},
+                           [{"role": "user", "content": "hi"}], client=c)
+    assert exc.value.status is None and not exc.value.timeout and not exc.value.pool
+
+
+def test_model_client_detects_unexpected_ssl_eof():
+    """OpenSSL 3 disables UNEXPECTED_EOF_WHILE_READING by default; the model
+    client turns it back on so a dropped TLS connection fails fast."""
+    import asyncio
+    c = llm.make_http_client()
+    ctx = c._transport._pool._ssl_context
+    asyncio.run(c.aclose())
+    if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+        assert not ctx.options & ssl.OP_IGNORE_UNEXPECTED_EOF
 
 
 def test_provider_protocol_crud_and_models_v1_fallback(tmp_path, monkeypatch):

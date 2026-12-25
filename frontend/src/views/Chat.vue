@@ -192,6 +192,26 @@ const groups = computed(() => {
     .sort((a, b) => Math.max(...b.items.map((x) => x.updated_at)) - Math.max(...a.items.map((x) => x.updated_at)))
 })
 
+// Each folder shows only its newest 5 conversations; the rest wait behind
+// 「展开」so a busy folder does not bury the other folders (ADR 0136).
+const GROUP_LIMIT = 5
+const expandedGroups = ref(new Set())
+function toggleExpand(cwd) {
+  if (expandedGroups.value.has(cwd)) expandedGroups.value.delete(cwd)
+  else expandedGroups.value.add(cwd)
+}
+function expandGroup(cwd) {
+  expandedGroups.value.add(cwd)
+}
+function visibleItems(g) {
+  if (expandedGroups.value.has(g.cwd)) return g.items
+  const shown = g.items.slice(0, GROUP_LIMIT)
+  // the open session never hides behind the limit
+  const idx = g.items.findIndex((s) => s.id === props.id)
+  if (idx >= GROUP_LIMIT) shown.push(g.items[idx])
+  return shown
+}
+
 // -- the new-session dialog --------------------------------------------------
 // Both "＋ 新建对话" and a folder's "＋" open it: the settings a conversation
 // starts with are chosen while it does not exist yet, so no message goes to a
@@ -2975,6 +2995,7 @@ async function restoreSession(s) {
     folded.value.delete(s.cwd)
     try { localStorage.setItem('chat.folded', JSON.stringify([...folded.value])) } catch {}
   }
+  expandGroup(s.cwd) // the flashed row must not sit behind the 5-item limit
   await Promise.all([loadTrash(), loadList()])
   flashId.value = s.id
   clearTimeout(flashTimer)
@@ -3024,7 +3045,7 @@ async function confirmPurge() {
             <button type="button" class="group-add" :title="t('chat.newInFolder')" @click="openCreate(g.cwd)">＋</button>
           </div>
           <template v-if="!folded.has(g.cwd)">
-            <a v-for="s in g.items" :key="s.id" class="session" :class="{ active: s.id === props.id, flash: s.id === flashId, 'unread-done': unreadDone.has(s.id) }" :data-sid="s.id" :href="'#/chat/' + s.id"
+            <a v-for="s in visibleItems(g)" :key="s.id" class="session" :class="{ active: s.id === props.id, flash: s.id === flashId, 'unread-done': unreadDone.has(s.id) }" :data-sid="s.id" :href="'#/chat/' + s.id"
                @contextmenu.prevent="openCtxMenu($event, s)">
               <div class="title">{{ s.title || t('chat.untitled') }}</div>
               <div class="meta">
@@ -3044,6 +3065,9 @@ async function confirmPurge() {
                 <span>{{ fmtTime(s.updated_at) }}</span>
               </div>
             </a>
+            <button v-if="g.items.length > GROUP_LIMIT" type="button" class="group-more" @click="toggleExpand(g.cwd)">
+              {{ expandedGroups.has(g.cwd) ? t('chat.showLess') : t('chat.showMore', { n: g.items.length - visibleItems(g).length }) }}
+            </button>
           </template>
         </div>
       </div>
@@ -3075,6 +3099,11 @@ async function confirmPurge() {
                 <strong class="ellipsis">{{ headerTitle }}</strong>
                 <!-- 成员详情标题已是成员名，胶囊只在该 agent 不可用时用来提示 -->
                 <span v-if="session.agent && (!isMember || agentBroken)" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle"><span class="nm">{{ agentLabel }}</span></span>
+                <span v-if="agentInfo && agentInfo.computer" class="pc-chip"
+                      :class="{ offline: agentInfo.computer.status === 'offline' || agentInfo.computer.status === 'unauthorized', missing: !agentInfo.computer.exists || agentInfo.computer.status === 'missing' || agentInfo.computer.status === 'disabled' }"
+                      :title="t('chat.computer') + '：' + agentInfo.computer.name + '（' + agentInfo.computer.id + '）'">
+                  <UiIcon name="monitor" :size="12" /> {{ agentInfo.computer.name }}
+                </span>
                 <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
               </div>
               <div class="mono small muted ellipsis" :title="session.cwd">{{ midEllipsis(session.cwd) }}</div>
@@ -3095,6 +3124,11 @@ async function confirmPurge() {
               <span v-if="m.state === 'running'" class="team-dot run" :title="t('chat.teamProcessing')"></span>
               <span v-else-if="m.state === 'queued'" class="team-dot idle" :title="t('chat.teamPendingQueued')"></span>
             </span>
+            <span v-if="m.computer" class="pc-chip" :class="{ offline: m.computer.status === 'offline', missing: !m.computer.exists || m.computer.status === 'missing' || m.computer.status === 'disabled' }"
+                  :title="t('chat.computer') + '：' + m.computer.name + '（' + m.computer.id + '）'">
+              <UiIcon name="monitor" :size="11" /> {{ m.computer.name }}
+            </span>
+
           </a>
         </div>
 
@@ -3129,6 +3163,10 @@ async function confirmPurge() {
                   <div class="team-speaker">
                     <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ row.icon }} {{ row.name }}</span></a>
                     <span v-else class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span>
+                    <span v-if="row.computer" class="pc-chip" :class="{ offline: row.computer.status === 'offline', missing: !row.computer.exists || row.computer.status === 'missing' || row.computer.status === 'disabled' }"
+                          :title="t('chat.computer') + '：' + row.computer.name + '（' + row.computer.id + '）'">
+                      <UiIcon name="monitor" :size="11" /> {{ row.computer.name }}
+                    </span>
                   </div>
                   <!-- 提示行（ADR 0125）：统一左对齐卡片；终态带状态徽标，进度提示为中性信息 -->
                   <div v-if="row.kind === 'notice'" class="bubble team-notice-bubble"
@@ -3153,6 +3191,7 @@ async function confirmPurge() {
                 <div class="team-speaker">
                   <a v-if="run.runner && run.runner.session_id" class="agent-chip team-member-link" :href="'#/chat/' + run.runner.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ run.runner.icon }} {{ run.runner.name }}</span></a>
                   <span v-else class="agent-chip"><span class="nm">…</span></span>
+                  <span v-if="run.runner && run.runner.computer" class="pc-chip" :title="t('chat.computer') + '：' + run.runner.computer.name"><UiIcon name="monitor" :size="11" /> {{ run.runner.computer.name }}</span>
                   <span class="badge working"><i></i><i></i><i></i></span>
                 </div>
                 <div class="bubble assistant">
@@ -3183,6 +3222,10 @@ async function confirmPurge() {
                     <div class="team-speaker">
                       <a v-if="item.row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + item.row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></a>
                       <span v-else class="agent-chip" :title="item.row.name"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></span>
+                      <span v-if="item.row.computer" class="pc-chip" :class="{ offline: item.row.computer.status === 'offline', missing: !item.row.computer.exists || item.row.computer.status === 'missing' }"
+                            :title="t('chat.computer') + '：' + item.row.computer.name">
+                        <UiIcon name="monitor" :size="11" /> {{ item.row.computer.name }}
+                      </span>
                     </div>
                     <div v-if="item.row.kind === 'notice'" class="bubble team-notice-bubble"
                          :class="{ cancelled: item.row.cancelled, failed: item.row.noticeStatus === 'failed', progress: item.row.progress }">
@@ -3383,6 +3426,7 @@ async function confirmPurge() {
             </div>
             <!-- agent 胶囊（spec 0116）：始终在模型下拉左边，主 agent 时灰态，点开与 @ 同一份列表 -->
             <div v-if="!isTeam" ref="agentSlot" class="agent-slot">
+              <span v-if="agentInfo && agentInfo.computer" class="pc-chip" :title="t('chat.computer') + '：' + agentInfo.computer.name"><UiIcon name="monitor" :size="11" /> {{ agentInfo.computer.name }}</span>
               <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
                       aria-haspopup="menu" :aria-expanded="agentMenu" @click="openAgentMenu">
                 <span class="nm">{{ agentLabel }}</span>
@@ -3435,8 +3479,8 @@ async function confirmPurge() {
     <!-- 改动抽屉（spec 0113）：悬浮在右侧，跟随当前选中的会话；会话中途有文件改动时展开按钮闪 3 下 -->
     <ChangesDrawer :session-id="id" :flash="changesFlash" />
   </div>
-  <!-- The new conversation's settings, asked for before it is created. A click
-       outside closes it without creating anything; nothing is lost but the form.
+  <!-- The new conversation's settings, asked for before it is created. Clicking
+       outside never closes a dialog: only the explicit buttons do (ADR 0136).
        While the directory picker is open the dialog steps behind it. -->
   <div v-if="creating && !browsing" class="modal-mask fit">
     <form class="modal" style="max-width: 560px; max-height: 100%; overflow: auto" @submit.prevent="createSession">
@@ -3541,7 +3585,7 @@ async function confirmPurge() {
       </div>
     </form>
   </div>
-  <div v-if="createBlock" class="modal-mask" @click.self="createBlock = ''">
+  <div v-if="createBlock" class="modal-mask">
     <div class="modal" style="max-width: 480px" role="alertdialog">
       <h2>{{ t('chat.createFailedTitle') }}</h2>
       <p>{{ createBlock }}</p>
@@ -3551,7 +3595,7 @@ async function confirmPurge() {
       </div>
     </div>
   </div>
-  <div v-if="pinnedBlock" class="modal-mask" @click.self="pinnedBlock = ''">
+  <div v-if="pinnedBlock" class="modal-mask">
     <div class="modal" style="max-width: 480px" role="alertdialog">
       <h2>{{ t('chat.pinnedTitle') }}</h2>
       <p>{{ pinnedBlock }}</p>
@@ -3620,7 +3664,7 @@ async function confirmPurge() {
 
   <CopyMenu />
 
-  <div v-if="trashOpen" class="modal-mask fit" @click.self="trashOpen = false">
+  <div v-if="trashOpen" class="modal-mask fit">
     <div class="modal trash-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0; display: inline-flex; align-items: center; gap: 6px"><UiIcon name="trash" :size="16" /> {{ t('chat.trashTitle') }}</h2>
@@ -3653,7 +3697,7 @@ async function confirmPurge() {
     </div>
   </div>
 
-  <div v-if="purgeTarget" class="modal-mask fit" @click.self="purgeTarget = null">
+  <div v-if="purgeTarget" class="modal-mask fit">
     <div class="modal purge-modal">
       <h2 class="confirm-title danger" style="margin: 0 0 10px"><UiIcon name="alert" :size="16" /> {{ t('chat.trashPurgeTitle') }}</h2>
       <p style="margin: 0 0 16px">{{ t('chat.trashPurgeText', { title: purgeTarget.title || t('chat.untitled') }) }}</p>
@@ -3666,7 +3710,7 @@ async function confirmPurge() {
 
   <!-- Activity (ADR 0034): the scheduled tasks, background shells and AgentTasks
        that hang on this conversation, in one list. -->
-  <div v-if="activityOpen && session" class="modal-mask fit" @click.self="activityOpen = false">
+  <div v-if="activityOpen && session" class="modal-mask fit">
     <div class="modal activity-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0; line-height: 1.2">{{ t('chat.activity') }}</h2>
@@ -3726,7 +3770,7 @@ async function confirmPurge() {
       </div>
     </div>
   </div>
-  <div v-if="tuning && session" class="modal-mask fit" @click.self="tuning = false">
+  <div v-if="tuning && session" class="modal-mask fit">
     <div class="modal tuning-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0; line-height: 1.2">{{ t('chat.tuningTitle') }}</h2>
@@ -3831,7 +3875,7 @@ async function confirmPurge() {
       </template>
       <!-- sub-dialog: the list behind one of the switches, so the main dialog
            stays short no matter how many entries the project declares -->
-      <div v-if="subDialog" class="modal-mask fit" @click.self="subDialog = ''">
+      <div v-if="subDialog" class="modal-mask fit">
         <div class="modal" style="max-height: 72vh; overflow: auto; min-width: 460px">
           <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
             <h3 style="margin: 0">{{ subDialog === 'mcp' ? t('chat.projectMcpSwitch') : subDialog === 'sysmcp' ? t('chat.systemMcpSwitch') : subDialog === 'skills' ? t('chat.skillsSwitch') : t('chat.systemSwitch') }}</h3>
@@ -3869,7 +3913,7 @@ async function confirmPurge() {
 
   <!-- the cache-reset warning (ADR 0032): shown when saving would change any
        switch that reaches the next turn's prompt (tools or system prompt) -->
-  <div v-if="cacheWarn" class="modal-mask fit" @click.self="cacheWarn = false">
+  <div v-if="cacheWarn" class="modal-mask fit">
     <div class="modal" style="max-width: 480px" role="alertdialog">
       <h2 class="confirm-title danger" style="margin: 0 0 10px"><UiIcon name="alert" :size="16" /> {{ t('chat.cacheWarnTitle') }}</h2>
       <p style="margin: 0 0 8px">{{ t('chat.cacheWarnText', { names: draftChangedNames().join('、') }) }}</p>
@@ -3882,7 +3926,7 @@ async function confirmPurge() {
   </div>
 
   <!-- 局域网 http 打开时开启浏览器开关的引导（ADR 0060） -->
-  <div v-if="voiceGuideOpen" class="modal-mask fit" @click.self="voiceGuideOpen = false">
+  <div v-if="voiceGuideOpen" class="modal-mask fit">
     <div class="modal voice-guide" style="max-width: 560px" role="dialog" aria-modal="true">
       <h2 style="margin: 0 0 10px; display: inline-flex; align-items: center; gap: 6px"><UiIcon name="mic" :size="16" /> {{ t('chat.voiceGuideTitle') }}</h2>
       <p style="margin: 0 0 10px">{{ t('chat.voiceGuideWhy') }}</p>
@@ -3911,7 +3955,7 @@ async function confirmPurge() {
   </div>
 
   <!-- the same warning in front of the composer's "Turn on" for images (ADR 0032, 0053) -->
-  <div v-if="visionWarn" class="modal-mask fit" @click.self="visionWarn = false">
+  <div v-if="visionWarn" class="modal-mask fit">
     <div class="modal" style="max-width: 480px" role="alertdialog">
       <h2 class="confirm-title danger" style="margin: 0 0 10px"><UiIcon name="alert" :size="16" /> {{ t('chat.cacheWarnTitle') }}</h2>
       <p style="margin: 0 0 8px">{{ t('chat.cacheWarnText', { names: t('chat.visionSwitch') }) }}</p>
@@ -3923,7 +3967,7 @@ async function confirmPurge() {
     </div>
   </div>
 
-  <div v-if="info" class="modal-mask fit" @click.self="info = null">
+  <div v-if="info" class="modal-mask fit">
     <div class="modal info-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0">{{ t('chat.infoTitle') }}</h2>

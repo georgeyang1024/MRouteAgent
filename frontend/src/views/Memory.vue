@@ -326,7 +326,7 @@ onUnmounted(() => {
   </div>
 
   <!-- the source session stays in a dialog, like the integration session viewer -->
-  <div v-if="viewing" class="modal-mask fit" @click.self="closeSession">
+  <div v-if="viewing" class="modal-mask fit">
     <div class="modal integration-viewer">
       <div class="row" style="flex-wrap: nowrap">
         <div style="min-width: 0">

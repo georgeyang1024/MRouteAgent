@@ -1,4 +1,4 @@
-"""ADR 0130：任务子 agent 不再使用 agent 角色——面板建任务/任务列表/任务详情
+"""ADR 0133：任务子 agent 不再使用 agent 角色——面板建任务/任务列表/任务详情
 都不再传、不再过滤、不再展示 agent；旧客户端带上的 agent 被忽略，任务用通用 agent。"""
 
 from __future__ import annotations

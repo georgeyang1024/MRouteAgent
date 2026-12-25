@@ -25,7 +25,7 @@ const result = computed(() => props.turn ? teamTraceResult(props.turn.task, prop
 
 <template>
   <Teleport to="body">
-    <div v-if="row" class="modal-mask" @click.self="emit('close')">
+    <div v-if="row" class="modal-mask">
       <div class="modal team-trace-modal" role="dialog" aria-modal="true">
         <div class="modal-head">
           <h3 style="margin: 0">{{ t('chat.teamProcess') }} · <bdi>{{ row.name || row.speaker || t('chat.teamGeneral') }}</bdi></h3>

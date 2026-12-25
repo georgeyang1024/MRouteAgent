@@ -247,7 +247,7 @@ function onKey(e) {
     </template>
     <p v-else-if="loaded && info && !enabled" class="muted">{{ t('assistants.offHint') }}</p>
 
-    <div v-if="queueOpen" class="modal-mask fit" @click.self="queueOpen = false">
+    <div v-if="queueOpen" class="modal-mask fit">
       <div class="modal info-modal queue-modal">
         <div class="row" style="flex-wrap: nowrap">
           <h2 style="margin: 0">{{ t('assistants.queueTitle') }}<span v-if="info" class="muted small"> · {{ info.queue_length }}</span></h2>
@@ -275,7 +275,7 @@ function onKey(e) {
       </div>
     </div>
 
-    <div v-if="preview" class="modal-mask fit" @click.self="preview = null">
+    <div v-if="preview" class="modal-mask fit">
       <div class="modal info-modal preview-modal">
         <div class="row" style="flex-wrap: nowrap">
           <h2 style="margin: 0">{{ t('tasks.promptPreview') }}<span v-if="preview.tokens" class="muted small"> · {{ t('tasks.previewTokens', { n: preview.tokens.toLocaleString() }) }}</span></h2>

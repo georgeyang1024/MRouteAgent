@@ -38,6 +38,18 @@ def hash_token(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def has_computer(row) -> bool:
+    """Whether the token may call the computer transport endpoints (ADR 0130)."""
+    return bool(row and row.get("computer"))
+
+
+def computer_only(row) -> bool:
+    """A token ticked for computers and nothing else: only /api/computer/*."""
+    if not has_computer(row):
+        return False
+    return not any(bool(row.get(k)) for k in ("admin", "external", "terminal", "webhook"))
+
+
 def extract_token(headers) -> str:
     """The token from `Authorization: Bearer <token>` or `X-Api-Token: <token>`.
 

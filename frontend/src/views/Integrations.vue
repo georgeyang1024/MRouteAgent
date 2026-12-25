@@ -205,7 +205,7 @@ async function copyPreview() {
     <Pager v-model:page="page" v-model:size="size" :total="total" />
   </div>
 
-  <div v-if="preview" class="modal-mask fit" @click.self="preview = null">
+  <div v-if="preview" class="modal-mask fit">
     <div class="modal info-modal preview-modal">
       <div class="row" style="margin-bottom: 8px; flex-wrap: nowrap">
         <h2 style="margin: 0">{{ t('tasks.promptPreview') }}<span v-if="preview.tokens" class="muted small"> · {{ t('tasks.previewTokens', { n: preview.tokens.toLocaleString() }) }}</span></h2>
@@ -222,7 +222,7 @@ async function copyPreview() {
     </div>
   </div>
 
-  <div v-if="viewing" class="modal-mask fit" @click.self="close">
+  <div v-if="viewing" class="modal-mask fit">
     <div class="modal integration-viewer">
       <div class="row" style="flex-wrap: nowrap">
         <div style="min-width: 0">

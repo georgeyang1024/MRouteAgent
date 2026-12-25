@@ -22,6 +22,7 @@ const newTokenExternal = ref(false) // may call the integration API (ADR 0057)
 const newTokenAdmin = ref(false) // may manage the tokens (ADR 0061)
 const newTokenTerminal = ref(false) // may use the web terminal (ADR 0062)
 const newTokenWebhook = ref(false) // may wake the assistant (ADR 0073)
+const newTokenComputer = ref(false) // may call the computer transport endpoints (ADR 0130)
 const createdToken = ref(null)
 // Ticking administrator ticks the terminal too; it can be unticked again (ADR 0061).
 watch(newTokenAdmin, (value) => { if (value) newTokenTerminal.value = true })
@@ -59,12 +60,14 @@ async function createToken() {
     createdToken.value = await api.post('/tokens', {
       name: newTokenName.value, external: newTokenExternal.value,
       admin: newTokenAdmin.value, terminal: newTokenTerminal.value, webhook: newTokenWebhook.value,
+      computer: newTokenComputer.value,
     })
     newTokenName.value = ''
     newTokenExternal.value = false
     newTokenAdmin.value = false
     newTokenTerminal.value = false
     newTokenWebhook.value = false
+    newTokenComputer.value = false
     copiedId.value = null
     await loadTokens()
   } catch (e) {
@@ -199,6 +202,7 @@ async function save() {
             <th class="nowrap" :title="t('settings.tokenExternalHint')">{{ t('settings.tokenExternal') }}</th>
             <th class="nowrap" :title="t('settings.tokenTerminalHint')">{{ t('settings.tokenTerminal') }}</th>
             <th class="nowrap" :title="t('settings.tokenWebhookHint')">{{ t('settings.tokenWebhook') }}</th>
+            <th class="nowrap" :title="t('settings.tokenComputerHint')">{{ t('settings.tokenComputer') }}</th>
             <th class="shrink">{{ t('common.actions') }}</th>
           </tr>
         </thead>
@@ -216,6 +220,8 @@ async function save() {
                        @change="setFlag(tok, 'terminal', $event.target.checked)" /></td>
             <td><input type="checkbox" :checked="tok.webhook" :title="t('settings.tokenWebhookHint')"
                        @change="setFlag(tok, 'webhook', $event.target.checked)" /></td>
+            <td><input type="checkbox" :checked="tok.computer" :title="t('settings.tokenComputerHint')"
+                       @change="setFlag(tok, 'computer', $event.target.checked)" /></td>
             <td class="nowrap shrink">
               <div class="row" style="flex-wrap: nowrap">
                 <button v-if="tok.token" class="ghost" @click="copyToken(tok.token, tok.id)">
@@ -231,12 +237,14 @@ async function save() {
         </tbody>
       </table>
       <p v-if="adminCount === 1" class="hint">{{ t('settings.lastAdmin') }}</p>
+      <div class="callout warn small" style="margin-top: 8px">{{ t('settings.tokenComputerOnlyHint') }}</div>
       <div class="row" style="margin-top: 10px">
         <input v-model="newTokenName" :placeholder="t('settings.tokenName')" style="max-width: 240px" @keyup.enter="createToken" />
         <label class="row small" :title="t('settings.tokenAdminHint')"><input v-model="newTokenAdmin" type="checkbox" /> {{ t('settings.tokenAdmin') }}</label>
         <label class="row small" :title="t('settings.tokenExternalHint')"><input v-model="newTokenExternal" type="checkbox" /> {{ t('settings.tokenExternal') }}</label>
         <label class="row small" :title="t('settings.tokenTerminalHint')"><input v-model="newTokenTerminal" type="checkbox" /> {{ t('settings.tokenTerminal') }}</label>
         <label class="row small" :title="t('settings.tokenWebhookHint')"><input v-model="newTokenWebhook" type="checkbox" /> {{ t('settings.tokenWebhook') }}</label>
+        <label class="row small" :title="t('settings.tokenComputerHint')"><input v-model="newTokenComputer" type="checkbox" /> {{ t('settings.tokenComputer') }}</label>
         <button type="button" @click="createToken">{{ t('settings.createToken') }}</button>
       </div>
       <div v-if="createdToken" class="created-token">
@@ -390,7 +398,7 @@ async function save() {
     </dl>
   </div>
 
-  <div v-if="archivesOpen" class="modal-mask fit" @click.self="archivesOpen = false">
+  <div v-if="archivesOpen" class="modal-mask fit">
     <div class="modal trash-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0; display: inline-flex; align-items: center; gap: 6px"><UiIcon name="archive" :size="16" /> {{ t('settings.archivedRecords') }}</h2>
@@ -423,7 +431,7 @@ async function save() {
   </div>
 
   <!-- the detail of one archive: the conversation text it kept, read-only -->
-  <div v-if="archiveDetail" class="modal-mask fit" @click.self="archiveDetail = null">
+  <div v-if="archiveDetail" class="modal-mask fit">
     <div class="modal archive-modal">
       <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
         <h2 style="margin: 0; min-width: 0" class="ellipsis">

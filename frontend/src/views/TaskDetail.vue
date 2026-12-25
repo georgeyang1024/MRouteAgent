@@ -12,6 +12,7 @@ import MarkdownView from '../components/MarkdownView.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import ToolBrief from '../components/ToolBrief.vue'
 import UiIcon from '../components/UiIcon.vue'
+import { outputUrl } from '../computerForm'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current rows (DiffModal.vue).
@@ -22,6 +23,7 @@ function openDiff(call) {
 function closeDiff() {
   diffId.value = ''
 }
+const outputHref = (o) => o.url || outputUrl(props.id, o.name)
 const diffCall = computed(() => diffId.value ? findCall(rows.value, diffId.value) : null)
 
 const props = defineProps({ id: String })
@@ -189,6 +191,8 @@ async function cancel() {
             <tr>
               <th>{{ t('tasks.created') }}</th>
               <th>{{ t('tasks.caller') }}</th>
+              <th>{{ t('detail.computer') }}</th>
+              <th>{{ t('detail.remoteTaskId') }}</th>
               <th>{{ t('tasks.model') }}</th>
               <th>{{ t('tasks.duration') }}</th>
               <th>{{ t('detail.timeout') }}</th>
@@ -203,6 +207,15 @@ async function cancel() {
             <tr>
               <td class="nowrap">{{ fmtTime(task.created_at) }}</td>
               <td>{{ task.caller || '—' }}</td>
+              <td class="nowrap">
+                <span v-if="task.computer" class="pc-cell" :title="task.computer.name + ' (' + task.computer.id + ')'">
+                  <UiIcon name="monitor" :size="12" /> {{ task.computer.name }}
+                  <span v-if="task.computer_remote" class="muted small">（{{ t('tasks.remoteSource') }}）</span>
+                  <span class="pc-slug mono">{{ task.computer.id }}</span>
+                </span>
+                <span v-else>—</span>
+              </td>
+              <td class="nowrap mono small">{{ task.remote_task_id || '—' }}</td>
               <td>{{ task.models.join(' → ') || '—' }}</td>
               <td class="nowrap">{{ taskDuration(task, now) || '—' }}</td>
               <td class="nowrap">{{ task.timeout_s ? fmtDuration(task.timeout_s) : t('tasks.defaultLimit') }}</td>
@@ -224,6 +237,33 @@ async function cancel() {
         <ImageThumb v-for="(im, i) in taskImages(task)" :key="i + im.id" v-bind="im" />
       </div>
       <MarkdownView :text="task.instruction" />
+    </div>
+
+    <div v-if="task.computer || task.remote_task_id || (task.computer_outputs && task.computer_outputs.length) || task.computer_stats" class="card">
+      <h3>{{ t('detail.computer') }}</h3>
+      <table class="comp-facts"><tbody>
+        <tr v-if="task.computer"><th>{{ task.computer_remote ? t('tasks.remoteSource') : t('detail.computer') }}</th>
+          <td class="pc-cell"><UiIcon name="monitor" :size="13" /> {{ task.computer.name }}
+            <span class="pc-slug mono">{{ task.computer.id }}</span></td></tr>
+        <tr v-if="task.remote_task_id"><th>{{ t('detail.remoteTaskId') }}</th><td class="mono">{{ task.remote_task_id }}</td></tr>
+        <tr v-if="task.computer_hop"><th>{{ t('detail.hop') }}</th><td>{{ task.computer_hop }}</td></tr>
+        <tr v-if="task.computer_stats"><th>{{ t('detail.computerStats') }}</th>
+          <td>{{ task.computer_stats.rounds }} {{ t('detail.rounds') }} · {{ task.computer_stats.tool_calls }} {{ t('detail.toolCalls') }} ·
+            {{ (task.computer_stats.prompt_tokens || 0).toLocaleString() }} / {{ (task.computer_stats.completion_tokens || 0).toLocaleString() }} tok</td></tr>
+      </tbody></table>
+      <template v-if="task.computer_id || task.computer">
+        <h3 style="margin-top: 12px">{{ t('detail.outputs') }}</h3>
+        <div v-if="task.computer_outputs && task.computer_outputs.length" class="comp-files">
+          <div v-for="o in task.computer_outputs" :key="o.name" class="comp-file">
+            <div class="comp-file-icon"><UiIcon name="file-text" :size="15" /></div>
+            <div><div class="comp-file-name">{{ o.name }}</div>
+              <div class="comp-file-meta">{{ o.size }} B · sha256 {{ (o.sha256 || '').slice(0, 12) }} · {{ o.name }}</div></div>
+            <a class="comp-file-dl" :href="outputHref(o)" download>{{ t('detail.download') }}</a>
+          </div>
+        </div>
+        <p v-else class="hint">{{ t('detail.noOutputs') }}</p>
+        <p class="hint">{{ t('detail.outputsHint') }}</p>
+      </template>
     </div>
 
     <div v-if="task.queued_messages" class="card small muted">

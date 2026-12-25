@@ -1,0 +1,1046 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MRouteAgent · 多电脑支持 产品原型</title>
+<style>
+  :root {
+    --bg: #fafafa; --card: #ffffff; --border: #e4e4e7; --text: #09090b; --muted: #71717a;
+    --secondary: #f4f4f5; --primary: #18181b; --primary-fg: #fafafa; --accent: #2563eb;
+    --ok: #15803d; --ok-bg: #ecfdf5; --err: #dc2626; --err-bg: #fef2f2; --warn: #b45309; --warn-bg: #fffbeb;
+    --info: #1d4ed8; --info-bg: #eff6ff; --idle: #52525b; --idle-bg: #f4f4f5;
+    --radius: 8px; --shadow-sm: 0 1px 3px rgba(0,0,0,.06), 0 1px 2px -1px rgba(0,0,0,.04);
+    --shadow-md: 0 12px 32px -8px rgba(0,0,0,.18), 0 4px 12px -4px rgba(0,0,0,.08);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12.5px; }
+  button { font: inherit; cursor: pointer; }
+  input, select, textarea { font: inherit; color: inherit; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* app chrome */
+  .appbar { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 16px; padding: 0 22px; height: 52px; background: rgba(255,255,255,.9); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: -.01em; }
+  .brand .logo { width: 22px; height: 22px; border-radius: 6px; background: var(--primary); color: var(--primary-fg); display: grid; place-items: center; font-size: 12px; }
+  .brand small { font-weight: 400; color: var(--muted); margin-left: 4px; }
+  .top-tabs { display: flex; gap: 4px; margin-left: 12px; }
+  .top-tab { border: 0; background: transparent; padding: 6px 12px; border-radius: 999px; color: var(--muted); font-size: 13px; }
+  .top-tab:hover { background: var(--secondary); color: var(--text); }
+  .top-tab.active { background: var(--primary); color: var(--primary-fg); }
+  .top-right { margin-left: auto; display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12.5px; }
+  .proto-tag { border: 1px dashed var(--border); padding: 2px 8px; border-radius: 999px; }
+
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 22px 22px 60px; }
+  .screen { display: none; }
+  .screen.active { display: block; }
+
+  /* settings shell */
+  .subnav { display: flex; flex-wrap: wrap; gap: 2px; padding: 6px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 18px; box-shadow: var(--shadow-sm); }
+  .subnav span { padding: 6px 11px; border-radius: 6px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .subnav span.active { background: var(--secondary); color: var(--text); font-weight: 600; }
+
+  .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
+  .page-head h1 { margin: 0 0 4px; font-size: 20px; letter-spacing: -.01em; }
+  .page-head p { margin: 0; color: var(--muted); max-width: 720px; font-size: 13px; }
+  .page-head .actions { margin-left: auto; display: flex; gap: 8px; flex-shrink: 0; }
+
+  .btn { border: 1px solid var(--border); background: var(--card); color: var(--text); padding: 7px 13px; border-radius: 7px; font-size: 13px; line-height: 1.2; }
+  .btn:hover { background: var(--secondary); }
+  .btn.primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+  .btn.primary:hover { opacity: .9; background: var(--primary); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--secondary); color: var(--text); }
+  .btn.danger { color: var(--err); }
+  .btn.danger:hover { background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 35%, transparent); }
+  .btn.sm { padding: 4px 9px; font-size: 12.5px; border-radius: 6px; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+
+  .banner { display: flex; gap: 10px; align-items: flex-start; padding: 11px 14px; border-radius: var(--radius); background: var(--info-bg); color: var(--info); border: 1px solid color-mix(in srgb, var(--info) 22%, transparent); font-size: 13px; margin-bottom: 16px; }
+  .banner.warn { background: var(--warn-bg); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 25%, transparent); }
+  .banner .ico { flex: 0 0 auto; }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow-sm); padding: 16px; margin-bottom: 16px; }
+  .card h2, .card h3 { margin: 0 0 8px; font-size: 15px; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 4px 0 0; }
+
+  /* computer list */
+  .comp-list { display: flex; flex-direction: column; gap: 12px; }
+  .comp { background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow-sm); padding: 14px 16px; display: grid; grid-template-columns: minmax(190px, 1.25fr) minmax(200px, 1.4fr) minmax(210px, 1.25fr) auto; gap: 16px; align-items: center; }
+  .comp.disabled { opacity: .68; }
+  .comp-name { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .comp-name strong { font-size: 14.5px; }
+  .comp-id { color: var(--muted); }
+  .tag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11.5px; background: var(--secondary); color: var(--muted); white-space: nowrap; }
+  .tag.blue { background: var(--info-bg); color: var(--info); }
+  .tag.green { background: var(--ok-bg); color: var(--ok); }
+  .tag.red { background: var(--err-bg); color: var(--err); }
+  .tag.amber { background: var(--warn-bg); color: var(--warn); }
+  .comp-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); margin-top: 3px; }
+  .status-line { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); flex: 0 0 auto; }
+  .dot.online { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+  .dot.offline { background: var(--err); box-shadow: 0 0 0 3px var(--err-bg); }
+  .dot.unauthorized, .dot.incompatible, .dot.error { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
+  .status-detail { color: var(--muted); margin-top: 3px; }
+  .status-detail.err { color: var(--err); }
+  .comp-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; align-items: center; }
+  .bound { margin-top: 7px; display: flex; gap: 4px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12px; }
+  .switch { position: relative; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12.5px; color: var(--muted); }
+  .switch input { appearance: none; width: 32px; height: 18px; border-radius: 999px; background: #d4d4d8; position: relative; transition: background .15s; cursor: pointer; margin: 0; }
+  .switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+  .switch input:checked { background: var(--primary); }
+  .switch input:checked::after { transform: translateX(14px); }
+  .inline-result { grid-column: 1 / -1; margin: 0 -2px -2px; padding: 8px 10px; border-radius: 6px; font-size: 12.5px; }
+  .inline-result.ok { background: var(--ok-bg); color: var(--ok); }
+  .inline-result.bad { background: var(--err-bg); color: var(--err); }
+  .inline-result.warn { background: var(--warn-bg); color: var(--warn); }
+  .empty { text-align: center; padding: 40px 16px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); background: var(--card); }
+
+  /* modal */
+  .mask { position: fixed; inset: 0; background: rgba(9,9,11,.42); z-index: 60; display: none; align-items: flex-start; justify-content: center; padding: 48px 16px; overflow: auto; }
+  .mask.open { display: flex; }
+  .modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-md); width: min(620px, 100%); }
+  .modal.wide { width: min(760px, 100%); }
+  .modal-head { display: flex; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+  .modal-head h3 { margin: 0; font-size: 15.5px; }
+  .modal-head .x { margin-left: auto; border: 0; background: transparent; font-size: 18px; color: var(--muted); line-height: 1; padding: 2px 6px; border-radius: 6px; }
+  .modal-head .x:hover { background: var(--secondary); color: var(--text); }
+  .modal-body { padding: 16px 18px; }
+  .modal-foot { display: flex; gap: 8px; justify-content: flex-end; align-items: center; padding: 12px 18px; border-top: 1px solid var(--border); }
+  .modal-foot .left { margin-right: auto; color: var(--muted); font-size: 12.5px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+  .field label { font-size: 12.5px; font-weight: 600; }
+  .field .req { color: var(--err); margin-left: 2px; }
+  .field input[type=text], .field input[type=url], .field input[type=password], .field select { padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--card); outline: none; }
+  .field input:focus, .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+  .field input:disabled, .field select:disabled { background: var(--secondary); color: var(--muted); }
+  .field .hint { margin-top: 1px; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .test-box { padding: 9px 11px; border-radius: 7px; font-size: 12.5px; margin-top: 4px; display: none; }
+  .test-box.show { display: block; }
+  .test-box.ok { background: var(--ok-bg); color: var(--ok); }
+  .test-box.bad { background: var(--err-bg); color: var(--err); }
+  .test-box.warn { background: var(--warn-bg); color: var(--warn); }
+  .form-error { color: var(--err); font-size: 12.5px; margin: 2px 0 8px; display: none; }
+  .form-error.show { display: block; }
+  .prep-steps { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; }
+  .prep-steps li { margin: 4px 0; }
+  .prep-steps code { background: var(--secondary); padding: 1px 5px; border-radius: 4px; color: var(--text); }
+  .collapsible { display: none; margin-top: 10px; padding: 12px 14px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; }
+  .collapsible.open { display: block; }
+  .token-mock { margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; font-size: 12.5px; }
+  .token-mock .tm-head { display: flex; gap: 12px; padding: 6px 10px; background: var(--secondary); color: var(--muted); font-weight: 600; }
+  .token-mock .tm-row { display: flex; gap: 12px; padding: 7px 10px; border-top: 1px solid var(--border); align-items: center; }
+  .token-mock .tm-row span { display: inline-flex; align-items: center; gap: 4px; width: 78px; }
+
+  /* agent settings */
+  .agents-layout { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .agent-item { display: flex; align-items: center; gap: 9px; padding: 10px 12px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; background: transparent; width: 100%; text-align: left; }
+  .agent-item:hover { background: var(--secondary); }
+  .agent-item.active { background: var(--info-bg); border-color: color-mix(in srgb, var(--info) 25%, transparent); }
+  .agent-item .av { width: 30px; height: 30px; border-radius: 8px; background: var(--secondary); display: grid; place-items: center; font-size: 16px; flex: 0 0 auto; }
+  .agent-item .meta { min-width: 0; }
+  .agent-item .nm { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .agent-item .ds { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .detail-head .big-av { width: 38px; height: 38px; border-radius: 10px; background: var(--secondary); display: grid; place-items: center; font-size: 20px; }
+  .detail-head h2 { margin: 0; font-size: 17px; }
+  .detail-head .actions { margin-left: auto; display: flex; gap: 8px; }
+  .kv-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .kv-table td { padding: 8px 6px; border-top: 1px solid var(--border); vertical-align: top; }
+  .kv-table tr:first-child td { border-top: 0; }
+  .kv-table td.k { color: var(--muted); width: 150px; white-space: nowrap; }
+  .kv-table td.v { font-weight: 500; }
+  .src { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 6px; }
+  .warn-line { color: var(--warn); font-size: 12px; margin-top: 2px; }
+  .ok-line { color: var(--ok); font-size: 12px; margin-top: 2px; }
+  .callout { padding: 10px 12px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 25%, transparent); font-size: 12.5px; margin-bottom: 12px; }
+  .row-define { display: flex; align-items: center; gap: 8px; }
+  .row-define select { flex: 1; }
+  .chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+  .chk input { margin: 0; }
+  .tabs { display: flex; gap: 4px; padding: 3px; background: var(--secondary); border-radius: 7px; width: fit-content; margin-bottom: 12px; }
+  .tabs button { border: 0; background: transparent; padding: 4px 11px; border-radius: 5px; font-size: 12.5px; color: var(--muted); }
+  .tabs button.active { background: var(--card); color: var(--text); box-shadow: var(--shadow-sm); font-weight: 600; }
+  .yaml-preview { background: #18181b; color: #e4e4e7; border-radius: 8px; padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.65; white-space: pre-wrap; overflow: auto; }
+  .yaml-preview .c { color: #8e95a2; }
+  .yaml-preview .hi { background: rgba(37,99,235,.4); border-radius: 3px; padding: 0 3px; }
+  .group-title { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 14px 0 4px; }
+
+  /* team chat */
+  .chat-shell { background: var(--card); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-sm); overflow: hidden; }
+  .chat-head { padding: 13px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .chat-head h2 { margin: 0; font-size: 15.5px; }
+  .member-strip { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+  .member-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: var(--secondary); font-size: 12px; color: var(--text); }
+  .member-pill .pc { color: var(--muted); font-size: 11.5px; }
+  .member-pill.offline { color: var(--muted); }
+  .member-pill.offline .pc { color: var(--err); }
+  .timeline { padding: 18px 20px 8px; display: flex; flex-direction: column; gap: 16px; }
+  .msg-user { align-self: flex-end; max-width: 76%; background: var(--secondary); padding: 9px 13px; border-radius: 12px 12px 4px 12px; font-size: 13.5px; }
+  .msg-row { max-width: 86%; }
+  .speaker-line { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; flex-wrap: wrap; }
+  .speaker-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px; background: var(--info-bg); color: var(--info); font-size: 12.5px; font-weight: 600; }
+  .pc-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--secondary); color: var(--text); font-size: 11.5px; border: 1px solid var(--border); }
+  .pc-chip.offline { background: var(--err-bg); color: var(--err); border-color: color-mix(in srgb, var(--err) 25%, transparent); }
+  .bubble { background: var(--card); border: 1px solid var(--border); border-radius: 4px 12px 12px 12px; padding: 10px 13px; font-size: 13.5px; }
+  .bubble.notice { background: var(--secondary); color: var(--muted); border-style: dashed; }
+  .bubble.failed { background: var(--err-bg); color: var(--err); border-color: color-mix(in srgb, var(--err) 30%, transparent); }
+  .bubble.notice.failed { background: var(--err-bg); border-style: solid; }
+  .bubble p { margin: 0 0 6px; }
+  .bubble p:last-child { margin-bottom: 0; }
+  .bubble ul { margin: 4px 0 0; padding-left: 18px; }
+  .bubble li { margin: 2px 0; }
+  .msg-meta { display: flex; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 11.5px; margin-top: 5px; padding-left: 2px; }
+  .msg-meta .stat { display: inline-flex; align-items: center; gap: 3px; }
+  .badge-fail { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: var(--err-bg); color: var(--err); font-size: 11.5px; font-weight: 600; }
+  .working { display: inline-flex; gap: 3px; align-items: center; margin-left: 4px; }
+  .working i { width: 4px; height: 4px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
+  .working i:nth-child(2) { animation-delay: .2s; }
+  .working i:nth-child(3) { animation-delay: .4s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+  .composer { margin: 10px 18px 16px; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--card); }
+  .composer .ph { color: var(--muted); font-size: 13.5px; padding: 4px 0 10px; }
+  .composer .bar { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; font-size: 12.5px; color: var(--muted); }
+  .composer .bar .send { margin-left: auto; background: var(--primary); color: var(--primary-fg); border: 0; padding: 5px 12px; border-radius: 6px; font-size: 12.5px; }
+  .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+
+  /* task detail */
+  .back { color: var(--muted); font-size: 13px; margin-bottom: 10px; display: inline-block; }
+  .task-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .status-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .status-badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .status-badge.err { background: var(--err-bg); color: var(--err); }
+  .facts { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .facts th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  .facts td { padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .facts tr:last-child td { border-bottom: 0; }
+  .table-wrap { overflow-x: auto; }
+  .files { display: flex; flex-direction: column; gap: 8px; }
+  .file-row { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; }
+  .file-row .fi { width: 28px; height: 28px; border-radius: 6px; background: var(--secondary); display: grid; place-items: center; flex: 0 0 auto; }
+  .file-row .fn { font-weight: 600; font-size: 13px; }
+  .file-row .fs { color: var(--muted); font-size: 11.5px; }
+  .file-row .dl { margin-left: auto; }
+  .result-box { background: var(--secondary); border-radius: 8px; padding: 10px 12px; font-size: 13px; white-space: pre-wrap; }
+  .err-box { background: var(--err-bg); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 25%, transparent); border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+  .pc-highlight { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+  .footnote { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: center; }
+
+  @media (max-width: 900px) {
+    .comp { grid-template-columns: 1fr; gap: 10px; }
+    .comp-actions { justify-content: flex-start; }
+    .agents-layout { grid-template-columns: 1fr; }
+    .top-tabs { overflow-x: auto; }
+    .row2 { grid-template-columns: 1fr; }
+    .legend { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header class="appbar">
+  <div class="brand">
+    <span class="logo">M</span> MRouteAgent <small>多电脑支持 · 产品原型</small>
+  </div>
+  <nav class="top-tabs" aria-label="原型页面">
+    <button class="top-tab active" data-screen="computers">① 电脑设置</button>
+    <button class="top-tab" data-screen="agents">② 多 agent · 运行电脑</button>
+    <button class="top-tab" data-screen="team">③ 团队群聊</button>
+    <button class="top-tab" data-screen="task">④ 任务详情</button>
+  </nav>
+  <div class="top-right">
+    <span class="proto-tag">离线静态原型</span>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <!-- ================= ① 电脑设置 ================= -->
+  <section id="screen-computers" class="screen active">
+    <nav class="subnav" aria-label="系统设置子标签">
+      <span>多 agent 设置</span><span class="active">电脑设置</span><span>提示词设置</span><span>对话设置</span>
+      <span>子智能体设置</span><span>接入设置</span><span>值守设置</span><span>生成</span>
+      <span>AGENTS.md 设置</span><span>MCP 设置</span><span>SKILL 设置</span><span>系统配置</span>
+    </nav>
+
+    <div class="page-head">
+      <div>
+        <h1>电脑设置</h1>
+        <p>把局域网或互联网上可达的 MRouteAgent 登记为电脑。绑定电脑的 agent，其对话 / 任务 / 接入 / 团队成员轮次会在那台电脑上执行（值守轮始终本机）；未添加电脑时，一切保持本机运行。</p>
+      </div>
+      <div class="actions">
+        <button class="btn" id="refresh-all">刷新状态</button>
+        <button class="btn primary" id="add-computer">＋ 添加电脑</button>
+      </div>
+    </div>
+
+    <div class="banner">
+      <span class="ico">🛡️</span>
+      <div>电脑凭据与管理员令牌分开：请在远程电脑的「系统配置 → 访问令牌」里新建一个<b>只勾选「电脑」</b>的令牌（电脑专用令牌，不能登录/写面板或调 MCP）。电脑不可用时，绑定它的轮次会<b>明确失败，不会自动回退到本机</b>；节点暴露到公网必须置于 HTTPS 隧道 / VPN / 带鉴权的反向代理之后。</div>
+    </div>
+
+    <div id="comp-list" class="comp-list"></div>
+
+    <div style="margin-top: 12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <button class="btn ghost sm" id="toggle-prep">如何准备一台远程电脑？▾</button>
+      <span class="muted small">远程电脑必须是可达的 MRouteAgent 节点（监听非本机地址），并有可写的远程工作目录。</span>
+    </div>
+    <div class="collapsible" id="prep-panel">
+      <h3 style="margin:0 0 4px; font-size:14px;">远程电脑侧准备（一次性）</h3>
+      <ol class="prep-steps">
+        <li>在远程机器启动 MRouteAgent 并监听可达地址，例如 <code>mrouteagent serve --host 0.0.0.0 --port 8731</code>。面板读接口维持既有约定（ADR 0044，不加读鉴权）：<b>节点暴露到公网必须置于 HTTPS 隧道 / VPN / 带鉴权的反向代理之后</b>。</li>
+        <li>在远程面板「系统配置 → 访问令牌」新建令牌，<b>只勾选「电脑」</b>（不要勾管理员/外部接入/终端/Webhook），复制令牌值（只显示一次）。</li>
+        <li>准备一个远程工作目录（如 <code>/home/me/mrouteagent-work</code>），确保服务进程可写；回到本页添加电脑并「测试连接」。</li>
+      </ol>
+      <div class="token-mock" aria-label="远程节点访问令牌界面示意">
+        <div class="tm-head"><span style="width:150px">名称</span><span>令牌</span><span>管理员</span><span>外部接入</span><span>终端</span><span>Webhook</span><span style="color:var(--info)">电脑 ✦新</span></div>
+        <div class="tm-row"><span style="width:150px">main-pc</span><span class="muted" style="flex:1">（创建时显示一次）</span><span>☐</span><span>☐</span><span>☐</span><span>☐</span><span style="color:var(--ok);font-weight:700">☑ 电脑</span></div>
+      </div>
+      <p class="hint"><b>只勾「电脑」= 电脑专用令牌</b>：只能用于电脑传输（<span class="mono">/api/computer/*</span>），不能登录面板、写面板、调 MCP、终端、外部接入或 webhook；补勾任一其它权限位后则与普通令牌一致。注意副作用：给其它全不勾的普通令牌补勾「电脑」会把它变成电脑专用。</p>
+    </div>
+  </section>
+
+  <!-- ================= ② 多 agent 设置 ================= -->
+  <section id="screen-agents" class="screen">
+    <nav class="subnav" aria-label="系统设置子标签">
+      <span class="active">多 agent 设置</span><span>电脑设置</span><span>提示词设置</span><span>对话设置</span>
+      <span>子智能体设置</span><span>接入设置</span><span>值守设置</span><span>生成</span>
+      <span>AGENTS.md 设置</span><span>MCP 设置</span><span>SKILL 设置</span><span>系统配置</span>
+    </nav>
+
+    <div class="page-head">
+      <div>
+        <h1>多 agent 设置</h1>
+        <p>每个 agent 的「运行电脑」决定它在哪台电脑执行；不定义 = 本机。绑定电脑的 agent 会在使用时提示其运行位置；值守（assistant）位置不跨机，始终本机。</p>
+      </div>
+    </div>
+
+    <div class="agents-layout">
+      <div class="card" style="padding:10px;">
+        <div class="muted small" style="padding: 4px 8px 8px; font-weight:600;">系统 agent（3）</div>
+        <div id="agent-list"></div>
+      </div>
+      <div>
+        <div class="card" id="agent-detail"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= ③ 团队群聊 ================= -->
+  <section id="screen-team" class="screen">
+    <div class="page-head">
+      <div>
+        <h1>团队群聊 · 执行电脑可见</h1>
+        <p>团队成员按其绑定电脑执行：时间线署名旁显示执行电脑；电脑不可用时落明确失败提示，不影响其他成员。</p>
+      </div>
+    </div>
+
+    <div class="chat-shell">
+      <div class="chat-head">
+        <h2>👥 agent团队</h2>
+        <span class="muted small">成员按绑定的电脑执行</span>
+        <div class="member-strip">
+          <span class="member-pill">🤖 通用成员 <span class="pc">· 本机</span></span>
+          <span class="member-pill">🏗 builder <span class="pc">🖥 办公室主机</span></span>
+          <span class="member-pill">🔍 researcher <span class="pc">· 本机</span></span>
+          <span class="member-pill offline">🧪 reviewer <span class="pc">🖥 GPU 工作站（离线）</span></span>
+        </div>
+      </div>
+      <div class="timeline">
+        <div class="msg-user">@builder 把当前分支打包并生成测试报告；顺便让 @researcher 查一下依赖风险。</div>
+
+        <div class="msg-row">
+          <div class="speaker-line">
+            <span class="speaker-chip">🏗 builder</span>
+            <span class="pc-chip" title="执行电脑：办公室主机（office-pc）· 在线">🖥 办公室主机</span>
+          </div>
+          <div class="bubble">
+            <p>已打包并生成报告，产物已回传到本机：</p>
+            <ul>
+              <li><b>dist/report.md</b> — 测试摘要与通过率</li>
+              <li><b>dist/chart.png</b> — 耗时分布图（二进制，sha256 校验一致）</li>
+            </ul>
+          </div>
+          <div class="msg-meta">
+            <span class="stat">⏱ 24.3s</span><span class="stat">🤖 openCodeGo/gpt-5.4</span><span class="stat">🔧 5 tools</span>
+            <span class="stat mono">#rcpt_9f2a</span><span class="stat">远程任务 #rt_71c2 · hop 1</span>
+          </div>
+        </div>
+
+        <div class="msg-row">
+          <div class="speaker-line">
+            <span class="speaker-chip">🔍 researcher</span>
+          </div>
+          <div class="bubble">
+            <p>依赖风险扫描完成：无高危漏洞；有 2 个中危提示建议下个迭代升级。</p>
+          </div>
+          <div class="msg-meta">
+            <span class="stat">⏱ 11.8s</span><span class="stat">🤖 openCodeGo/deepseek-v4.1-flash</span><span class="stat">🔧 2 tools</span>
+            <span class="stat mono">#rcpt_2b81</span>
+          </div>
+        </div>
+
+        <div class="msg-row">
+          <div class="speaker-line">
+            <span class="speaker-chip">🧪 reviewer</span>
+            <span class="pc-chip offline" title="执行电脑：GPU 工作站（gpu-box）· 离线">🖥 GPU 工作站</span>
+          </div>
+          <div class="bubble notice failed">
+            <span class="badge-fail">失败</span>
+            <div style="margin-top:6px;">电脑「GPU 工作站」不可用：连接超时（http://10.0.0.8:8731）。本轮未执行，也未回退本机。</div>
+          </div>
+          <div class="msg-meta">
+            <span class="stat mono">#rcpt_c40d</span><span class="stat">电脑：gpu-box</span>
+          </div>
+        </div>
+
+        <div class="msg-row">
+          <div class="speaker-line">
+            <span class="speaker-chip">🏗 builder</span>
+            <span class="pc-chip">🖥 办公室主机</span>
+            <span class="working" title="正在远程执行"><i></i><i></i><i></i></span>
+          </div>
+          <div class="bubble notice">正在「办公室主机」上执行…（状态可观测，可点群顶停止或撤回取消）</div>
+        </div>
+      </div>
+      <div class="composer">
+        <div class="ph">发消息，@成员 派活…</div>
+        <div class="bar">
+          <span>@ 点名成员按其绑定电脑执行</span>
+          <span class="send">发送</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <div class="card" style="margin:0">
+        <h3>🖥 执行电脑徽标</h3>
+        <p class="hint" style="margin:0">成员回复 / 失败提示的署名旁显示其绑定电脑；未绑定电脑的成员不显示。鼠标悬停可看电脑标识与在线状态。</p>
+      </div>
+      <div class="card" style="margin:0">
+        <h3>不可用 = 明确失败</h3>
+        <p class="hint" style="margin:0">电脑离线 / 令牌错误 / 已停用时，只影响绑定它的那个成员的轮次，写入一条带电脑名与原因的失败提示；其他成员照常在本机或各自电脑执行。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= ④ 任务详情 ================= -->
+  <section id="screen-task" class="screen">
+    <a class="back" href="#" onclick="return false">← 任务列表</a>
+    <div class="page-head">
+      <div>
+        <h1>任务详情 · 执行电脑与产物</h1>
+        <p>远端任务的本机记录包含执行电脑、远程任务 id、跳数与回传产物清单；失败原因同样可读。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="task-top">
+        <span class="status-badge ok">✓ 成功</span>
+        <span class="mono">rcpt_9f2a71c2</span>
+        <span class="pc-chip">🖥 办公室主机（office-pc）</span>
+        <span class="muted small">远程任务 rt_71c2 · hop 1</span>
+        <span style="margin-left:auto"></span>
+        <button class="btn sm" disabled title="已结束">取消任务</button>
+      </div>
+      <div class="table-wrap">
+        <table class="facts">
+          <thead>
+            <tr><th>创建时间</th><th>调用方</th><th>agent</th><th>执行电脑</th><th>模型</th><th>耗时</th><th>轮次</th><th>工具调用</th><th>tokens</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="nowrap">14:32:05</td>
+              <td>panel</td>
+              <td>🏗 builder</td>
+              <td><span class="pc-highlight">🖥 办公室主机</span> <span class="mono muted">office-pc</span></td>
+              <td>openCodeGo/gpt-5.4</td>
+              <td>24.3s</td>
+              <td>6</td>
+              <td>5</td>
+              <td>8,420 / 1,913</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="small" style="margin-top:10px"><span class="muted">本机工作目录</span> <span class="mono">/work/project-a</span> <span class="muted">· 远程工作区</span> <span class="mono">/home/me/mrouteagent-work/tasks/rcpt_9f2a71c2</span></div>
+    </div>
+
+    <div class="card">
+      <h3>指令</h3>
+      <div class="small">打包当前分支，生成测试报告，并画一张耗时分布图；产物写到 outputs/ 回传本机。</div>
+      <div class="small muted" style="margin-top:8px">📎 输入文件：<span class="mono">test-results.xml</span>（上传至远程 inputs/，sha256 校验一致）</div>
+    </div>
+
+    <div class="card">
+      <h3>结果</h3>
+      <div class="result-box">测试 372 通过 / 0 失败。已生成报告 report.md 与耗时分布图 chart.png，产物清单已回传本机并校验通过。</div>
+    </div>
+
+    <div class="card">
+      <h3>产物文件（2）</h3>
+      <div class="files">
+        <div class="file-row">
+          <div class="fi">📄</div>
+          <div><div class="fn">report.md</div><div class="fs">12.4 KB · sha256 9f3a7c…41b2 · <span class="mono">computer-outputs/office-pc/rcpt_9f2a71c2/report.md</span></div></div>
+          <button class="btn sm dl">下载</button>
+        </div>
+        <div class="file-row">
+          <div class="fi">🖼️</div>
+          <div><div class="fn">chart.png</div><div class="fs">48.1 KB · 二进制 · sha256 0c1e55…9a70 · 校验一致</div></div>
+          <button class="btn sm dl">下载</button>
+        </div>
+      </div>
+      <p class="hint">产物只从远程工作区 outputs/ 收集，逐个校验大小与 sha256 后原子落盘到本机数据目录；失败会清理临时文件并明确报错。上限：单文件 50 MB / 合计 200 MB / 200 个文件。</p>
+    </div>
+
+    <div class="card">
+      <div class="task-top">
+        <span class="status-badge err">✕ 失败</span>
+        <span class="mono">rcpt_c40d1a7e</span>
+        <span class="pc-chip offline">🖥 GPU 工作站（gpu-box）</span>
+        <span class="muted small">未执行 · 未回退本机</span>
+      </div>
+      <div class="err-box">电脑「GPU 工作站」不可用：连接超时（http://10.0.0.8:8731）。请检查电脑是否开机、地址是否可达，或到「系统设置 → 电脑设置」重新测试连接。</div>
+      <p class="hint" style="margin-top:8px">失败原因有分类（不可达 / 认证失败 / 缺少「电脑」权限 / 不兼容 / 工作目录不可用 / 成环 / 远端执行失败 / 产物回传失败 / 超时），任务与团队提示都显示同一口径。</p>
+    </div>
+  </section>
+
+  <p class="footnote">MRouteAgent 产品原型 · 多电脑支持 · 内联 CSS/JS，无外部资源 · 覆盖 P0：电脑设置 / agent 绑定 / 团队联动 / 任务详情 / 文件通道</p>
+</div>
+
+<!-- ---------- 电脑 添加/编辑 弹窗 ---------- -->
+<div class="mask" id="comp-modal" aria-hidden="true">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="comp-modal-title">
+    <div class="modal-head">
+      <h3 id="comp-modal-title">添加电脑</h3>
+      <button class="x" type="button" data-close="comp-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="row2">
+        <div class="field">
+          <label for="f-id">标识<span class="req">*</span></label>
+          <input id="f-id" type="text" placeholder="office-pc" autocomplete="off" spellcheck="false" />
+          <span class="hint">小写字母、数字、-、_；创建后不可改；YAML 里写 <span class="mono">computer: office-pc</span>。保留字：local。</span>
+        </div>
+        <div class="field">
+          <label for="f-name">显示名称<span class="req">*</span></label>
+          <input id="f-name" type="text" placeholder="办公室主机" autocomplete="off" />
+          <span class="hint">界面、任务与团队时间线里显示的名字。</span>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="f-backend">后端类型</label>
+          <select id="f-backend">
+            <option value="mrouteagent">mrouteagent（可用）</option>
+            <option value="codex" disabled>codex（后续支持）</option>
+            <option value="claude" disabled>claude（后续支持）</option>
+            <option value="dsh" disabled>dsh（后续支持）</option>
+            <option value="pi" disabled>pi（后续支持）</option>
+          </select>
+          <span class="hint">控制与文件传输统一走 MRouteAgent；其他后端由节点内部适配器提供（P1）。</span>
+        </div>
+        <div class="field">
+          <label for="f-url">地址<span class="req">*</span></label>
+          <input id="f-url" type="url" placeholder="http://192.168.1.42:8731" autocomplete="off" spellcheck="false" />
+          <span class="hint">远程 MRouteAgent 的基地址（http/https，不含路径）。</span>
+        </div>
+      </div>
+      <div class="field">
+        <label for="f-token">访问令牌<span class="req" id="token-req">*</span></label>
+        <input id="f-token" type="password" placeholder="粘贴远程电脑的「电脑」令牌" autocomplete="new-password" />
+        <span class="hint">在远程电脑的「系统配置 → 访问令牌」创建，<b>只勾选「电脑」</b>（= 电脑专用令牌，不能登录/写面板或调 MCP），不要使用管理员令牌。保存后只写不读、只显示掩码，留空表示不修改。</span>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="f-workdir">远程工作目录<span class="req">*</span></label>
+          <input id="f-workdir" type="text" placeholder="/home/me/mrouteagent-work" autocomplete="off" spellcheck="false" />
+          <span class="hint">每任务隔离工作区建在 <span class="mono">&lt;工作目录&gt;/tasks/&lt;任务id&gt;/</span>；测试连接会检查可写。</span>
+        </div>
+        <div class="field">
+          <label>启用</label>
+          <label class="switch" style="padding-top:6px"><input id="f-enabled" type="checkbox" checked /> 启用这台电脑</label>
+          <span class="hint">停用后派给它的轮次立即明确失败，不发网络请求。</span>
+        </div>
+      </div>
+      <div class="banner warn" id="public-warn" style="display:none;margin-bottom:10px;">
+        <span class="ico">⚠️</span>
+        <div>这是公网地址且使用明文 http：令牌会在网络上明文传输；且面板读接口默认不校验令牌（ADR 0044）。请将节点置于 HTTPS 隧道 / VPN / 带鉴权的反向代理之后。</div>
+      </div>
+      <div class="form-error" id="form-error"></div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <button class="btn" type="button" id="btn-test">测试连接</button>
+        <span class="hint" style="margin:0">用当前表单里的地址、令牌与工作目录测试，未保存也能测。</span>
+      </div>
+      <div class="test-box" id="test-result"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="left" id="modal-foot-hint">标识创建后不可修改</span>
+      <button class="btn" type="button" data-close="comp-modal">取消</button>
+      <button class="btn primary" type="button" id="btn-save">保存电脑</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------- 删除确认弹窗 ---------- -->
+<div class="mask" id="del-modal" aria-hidden="true">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="del-title" style="width:min(480px,100%)">
+    <div class="modal-head">
+      <h3 id="del-title">删除电脑</h3>
+      <button class="x" type="button" data-close="del-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p id="del-text" style="margin:0 0 8px;"></p>
+      <div class="banner warn" id="del-warn" style="display:none;margin:0;">
+        <span class="ico">⚠️</span>
+        <div id="del-warn-text"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" type="button" data-close="del-modal">取消</button>
+      <button class="btn danger" type="button" id="btn-del-confirm">确认删除</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------- Agent 编辑弹窗 ---------- -->
+<div class="mask" id="agent-modal" aria-hidden="true">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="agent-modal-title">
+    <div class="modal-head">
+      <h3 id="agent-modal-title">编辑 agent · 🏗 builder</h3>
+      <button class="x" type="button" data-close="agent-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="tabs" id="agent-tabs">
+        <button type="button" class="active" data-tab="form">表单</button>
+        <button type="button" data-tab="yaml">YAML</button>
+      </div>
+      <div id="agent-tab-form">
+        <p class="hint" style="margin-top:0">勾选「定义」的项覆盖系统配置并锁定；不勾选则跟随默认（运行电脑不定义 = 本机）。</p>
+        <div class="group-title">基础</div>
+        <div class="row2">
+          <div class="field"><label>显示名称</label><div class="row-define"><label class="chk"><input type="checkbox" checked disabled /> 定义</label><input type="text" value="构建机器人" /></div></div>
+          <div class="field"><label>图标</label><div class="row-define"><label class="chk"><input type="checkbox" checked disabled /> 定义</label><input type="text" value="🏗" /></div></div>
+        </div>
+        <div class="field">
+          <label>运行电脑</label>
+          <div class="row-define">
+            <label class="chk"><input type="checkbox" id="ag-computer-defined" checked /> 定义</label>
+            <select id="ag-computer-select">
+              <option value="">本机（不绑定）</option>
+              <option value="office-pc" selected>🖥 办公室主机（office-pc）· 在线</option>
+              <option value="gpu-box">🖥 GPU 工作站（gpu-box）· 离线</option>
+              <option value="cloud-1">🖥 云主机（cloud-1）· 认证失败</option>
+            </select>
+          </div>
+          <span class="hint">绑定后，该 agent 的对话 / 任务 / 接入 / 团队成员轮在该电脑执行；值守（assistant）位置不跨机，始终本机。电脑不可用时明确失败，不回退本机。不定义或选「本机」则在本机执行。</span>
+          <span class="warn-line" id="ag-computer-warn" style="display:none;">⚠ 该电脑当前离线或不可用：绑定后派给它的轮次会明确失败，直到它恢复在线。</span>
+        </div>
+        <div class="group-title">工具与委派</div>
+        <div class="row2">
+          <div class="field"><label>修改与执行（modify_exec）</label><div class="row-define"><label class="chk"><input type="checkbox" checked /> 定义</label><select><option>true</option><option>false</option></select></div></div>
+          <div class="field"><label>子智能体（subagents）</label><div class="row-define"><label class="chk"><input type="checkbox" checked /> 定义</label><select><option>true</option><option>false</option></select></div></div>
+        </div>
+        <div class="group-title">模型与限制</div>
+        <div class="row2">
+          <div class="field"><label>模型</label><div class="row-define"><label class="chk"><input type="checkbox" checked /> 定义</label><input type="text" value="pin: openCodeGo/gpt-5.4" /></div></div>
+          <div class="field"><label>超时（秒）</label><div class="row-define"><label class="chk"><input type="checkbox" checked /> 定义</label><input type="text" value="900" /></div></div>
+        </div>
+        <p class="hint">绑定电脑的提示：该 agent 在远端只能看到上传的输入文件（正文中的 [文件 …] 引用）与远程工作区，不会自动同步本机工作目录；<b>项目级上下文（AGENTS.md/项目指令、项目 skills、项目 MCP、项目 agents）不随轮下发</b>，依赖时请写进 prompt 或作为输入文件上传。对话/团队/接入用按会话持久的工作区（只回传本轮 outputs/），任务用一次性工作区。若钉死的模型在远端不存在，远端会明确失败。值守位置不跨机。</p>
+      </div>
+      <div id="agent-tab-yaml" style="display:none;">
+        <p class="hint" style="margin-top:0">YAML 页签等价于表单：<span class="mono">computer</span> 的值是电脑标识；省略该 key 表示本机。</p>
+        <div class="yaml-preview" id="yaml-preview"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" type="button" data-close="agent-modal">取消</button>
+      <button class="btn primary" type="button" id="agent-save">保存 agent</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ===================== 状态 ===================== */
+const state = {
+  computers: [
+    { id: 'office-pc', name: '办公室主机', backend: 'mrouteagent', url: 'http://192.168.1.42:8731', token: 'nat_demo_office_token_123456', workdir: '/home/me/mrouteagent-work', enabled: true,
+      status: 'online', statusError: '', latency: 23, version: 'v0.7.0', backends: ['mrouteagent'], lastChecked: '刚刚', bound: ['builder', 'reviewer'] },
+    { id: 'gpu-box', name: 'GPU 工作站', backend: 'mrouteagent', url: 'http://10.0.0.8:8731', token: 'nat_demo_gpu_token_1234567890', workdir: 'D:/work/mrouteagent', enabled: true,
+      status: 'offline', statusError: '连接超时', latency: null, version: '', backends: [], lastChecked: '2 分钟前', bound: ['coder-gpu'] },
+    { id: 'cloud-1', name: '云主机', backend: 'mrouteagent', url: 'https://agent.example.com', token: 'nat_demo_cloud_token_12345678', workdir: '/srv/mrouteagent-work', enabled: true,
+      status: 'unauthorized', statusError: '令牌无效或缺少「电脑」权限', latency: null, version: '', backends: [], lastChecked: '10 分钟前', bound: [] }
+  ],
+  agents: [
+    { name: 'builder', icon: '🏗', display: '构建机器人', desc: '打包、构建与出测试报告', computer: 'office-pc', model: 'openCodeGo/gpt-5.4', timeout: 900 },
+    { name: 'researcher', icon: '🔍', display: '调研员', desc: '查资料、看依赖风险', computer: '', model: 'openCodeGo/deepseek-v4.1-flash', timeout: 0 },
+    { name: 'reviewer', icon: '🧪', display: '评审员', desc: '代码评审与回归检查', computer: 'office-pc', model: 'openCodeGo/gpt-5.4', timeout: 600 }
+  ],
+  editingId: null,
+  deletingId: null,
+  selectedAgent: 'builder'
+};
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const STATUS_LABEL = { online: '在线', offline: '离线', unauthorized: '认证失败', incompatible: '不兼容', error: '异常', unknown: '未检测', disabled: '已停用' };
+
+function findComputer(id) { return state.computers.find((c) => c.id === id); }
+function agentBound(c) { return state.agents.filter((a) => a.computer === c.id).map((a) => a.name); }
+function computerBadge(id, cls = '') {
+  const c = findComputer(id);
+  if (!c) return '<span class="pc-chip offline">🖥 未知电脑 ' + esc(id) + '</span>';
+  const off = c.status !== 'online' || !c.enabled;
+  return '<span class="pc-chip ' + (off ? 'offline' : '') + ' ' + cls + '" title="执行电脑：' + esc(c.name) + '（' + esc(c.id) + '）· ' + esc(c.enabled ? STATUS_LABEL[c.status] : '已停用') + '">🖥 ' + esc(c.name) + '</span>';
+}
+
+/* ===================== 顶部标签切换 ===================== */
+function showScreen(name) {
+  $$('.screen').forEach((s) => s.classList.toggle('active', s.id === 'screen-' + name));
+  $$('.top-tab').forEach((b) => b.classList.toggle('active', b.dataset.screen === name));
+  window.scrollTo({ top: 0 });
+}
+$$('.top-tab').forEach((b) => b.addEventListener('click', () => showScreen(b.dataset.screen)));
+
+/* ===================== ① 电脑列表 ===================== */
+function statusHtml(c) {
+  if (!c.enabled) return '<div class="status-line"><span class="dot"></span> 已停用</div><div class="status-detail">启用后才能派发任务</div>';
+  const cls = c.status || 'unknown';
+  let detail = '';
+  if (cls === 'online') detail = 'v' + esc(String(c.version || '').replace(/^v/, '')) + ' · ' + esc(c.latency ?? '—') + 'ms · 上次检测 ' + esc(c.lastChecked || '—') + ' · 后端 ' + esc((c.backends || ['mrouteagent']).join(', '));
+  else detail = (c.statusError ? esc(c.statusError) + ' · ' : '') + '上次检测 ' + esc(c.lastChecked || '—');
+  return '<div class="status-line"><span class="dot ' + cls + '"></span> ' + esc(STATUS_LABEL[cls] || cls) + '</div>' +
+    '<div class="status-detail ' + (cls === 'online' ? '' : 'err') + '">' + detail + '</div>';
+}
+
+function renderComputers() {
+  const host = $('#comp-list');
+  if (!state.computers.length) {
+    host.innerHTML = '<div class="empty"><div style="font-size:28px;margin-bottom:8px">🖥️</div><div style="font-weight:600;color:var(--text);margin-bottom:4px">还没有添加电脑</div><div>未添加电脑时，所有 agent 的轮次都保持在本机执行，行为与今天完全一致。</div><div style="margin-top:12px"><button class="btn primary" onclick="openComputerModal()">＋ 添加电脑</button></div></div>';
+    return;
+  }
+  host.innerHTML = state.computers.map((c) => {
+    const boundNow = agentBound(c);
+    const boundHtml = boundNow.length
+      ? '<div class="bound">绑定 agent：' + boundNow.map((n) => '<span class="tag blue">' + esc(n) + '</span>').join('') + '</div>'
+      : '<div class="bound">未绑定 agent</div>';
+    const res = c._testResult ? '<div class="inline-result ' + c._testResult.tone + '">' + esc(c._testResult.text) + '</div>' : '';
+    return '<div class="comp ' + (c.enabled ? '' : 'disabled') + '" data-id="' + esc(c.id) + '">' +
+      '<div><div class="comp-name"><strong>' + esc(c.name) + '</strong><span class="tag mono">' + esc(c.id) + '</span><span class="tag blue">' + esc(c.backend) + '</span></div>' +
+      '<div class="comp-url mono" title="' + esc(c.url) + '">' + esc(c.url) + '</div>' + boundHtml + '</div>' +
+      '<div>' + statusHtml(c) + '</div>' +
+      '<div style="display:flex;flex-direction:column;gap:6px;"><div class="mono muted small">工作目录：' + esc(c.workdir) + '</div>' +
+      '<label class="switch"><input type="checkbox" data-toggle="' + esc(c.id) + '" ' + (c.enabled ? 'checked' : '') + ' /> 启用</label></div>' +
+      '<div class="comp-actions">' +
+      '  <button class="btn sm" data-test="' + esc(c.id) + '">测试连接</button>' +
+      '  <button class="btn sm" data-edit="' + esc(c.id) + '">编辑</button>' +
+      '  <button class="btn sm danger" data-del="' + esc(c.id) + '">删除</button>' +
+      '</div>' + res + '</div>';
+  }).join('');
+  host.querySelectorAll('[data-test]').forEach((b) => b.addEventListener('click', () => testSaved(b.dataset.test)));
+  host.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => openComputerModal(b.dataset.edit)));
+  host.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => openDeleteModal(b.dataset.del)));
+  host.querySelectorAll('[data-toggle]').forEach((el) => el.addEventListener('change', () => {
+    const c = findComputer(el.dataset.toggle);
+    c.enabled = el.checked;
+    renderComputers();
+  }));
+}
+
+/* 模拟：根据地址/令牌给出可区分的状态（与方案 §6.5 的失败分类一致） */
+function fakeTest(url, token, editedId, hasStoredToken) {
+  const u = (url || '').trim();
+  const t = (token || '').trim();
+  if (!/^https?:\/\/[^\s/]+/i.test(u)) return { ok: false, code: 'bad_url', message: '地址格式无效：需要 http(s)://主机:端口', tone: 'bad' };
+  let host = '';
+  try { host = new URL(u).hostname; } catch (e) { return { ok: false, code: 'bad_url', message: '地址格式无效：需要 http(s)://主机:端口', tone: 'bad' }; }
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return { ok: false, code: 'self', message: '指向本机自身：不能把本机添加为电脑', tone: 'bad' };
+  if (u.includes('10.0.0.8') || u.includes('timeout')) return { ok: false, code: 'timeout', message: '连接超时：远程电脑未响应（连接/等待上限内无响应）', tone: 'bad' };
+  if (u.includes('unreachable') || u.includes('192.168.250')) return { ok: false, code: 'unreachable', message: '无法连接到远程电脑：连接被拒绝（请确认地址、端口与防火墙）', tone: 'bad' };
+  if (u.includes('not-mra')) return { ok: false, code: 'incompatible', message: '对方不是 MRouteAgent 或版本过低：缺少电脑传输能力', tone: 'bad' };
+  if (u.includes('workdir-bad')) return { ok: false, code: 'workdir', message: '远程工作目录不可用：目录不存在或服务进程不可写', tone: 'bad' };
+  if (!t && !hasStoredToken) return { ok: false, code: 'unauthorized', message: '认证失败：未填写访问令牌（令牌无效或已失效）', tone: 'bad' };
+  if (t === 'bad' || t === 'invalid') return { ok: false, code: 'unauthorized', message: '认证失败：令牌无效或已失效（401）', tone: 'bad' };
+  if (t === 'noperm') return { ok: false, code: 'forbidden', message: '拒绝接入：令牌缺少「电脑」权限（403），请在远程令牌里勾选「电脑」而非管理员', tone: 'bad' };
+  if (editedId === 'cloud-1' && t === '') return { ok: false, code: 'unauthorized', message: '认证失败：令牌无效或缺少「电脑」权限（401/403）', tone: 'bad' };
+  const lat = 18 + Math.floor(Math.random() * 20);
+  const warning = (/^http:\/\//i.test(u) && !/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) ? ' ⚠ 公网地址使用明文 http，且面板读接口不加读鉴权；请置于 HTTPS 隧道/VPN/带鉴权反向代理后。' : '';
+  return { ok: true, code: 'online', tone: warning ? 'warn' : 'ok', latency: lat, version: 'v0.7.0', backends: ['mrouteagent'],
+    message: '连接成功 · 远程版本 v0.7.0 · 延迟 ' + lat + 'ms · 可用后端：mrouteagent' + warning };
+}
+
+function testSaved(id) {
+  const c = findComputer(id);
+  if (!c.enabled) { c._testResult = { tone: 'warn', text: '电脑已停用：启用后才能测试连接' }; renderComputers(); return; }
+  c._testResult = { tone: 'warn', text: '正在测试连接…' };
+  renderComputers();
+  setTimeout(() => {
+    const r = fakeTest(c.url, '', id, true);
+    if (r.ok) {
+      c.status = 'online'; c.statusError = ''; c.latency = r.latency; c.version = r.version; c.backends = r.backends; c.lastChecked = '刚刚';
+      c._testResult = { tone: r.tone, text: r.message };
+    } else {
+      c.status = r.code === 'timeout' || r.code === 'unreachable' ? 'offline' : (r.code === 'unauthorized' || r.code === 'forbidden' ? 'unauthorized' : (r.code === 'incompatible' ? 'incompatible' : 'error'));
+      c.statusError = r.message; c.latency = null; c.version = ''; c.backends = []; c.lastChecked = '刚刚';
+      c._testResult = { tone: 'bad', text: r.message };
+    }
+    renderComputers();
+  }, 550);
+}
+
+$('#refresh-all').addEventListener('click', () => {
+  state.computers.filter((c) => c.enabled).forEach((c, i) => setTimeout(() => testSaved(c.id), i * 180));
+});
+
+/* ---------- 添加/编辑弹窗 ---------- */
+function openComputerModal(id) {
+  state.editingId = id || null;
+  const c = id ? findComputer(id) : null;
+  $('#comp-modal-title').textContent = c ? '编辑电脑 · ' + c.name : '添加电脑';
+  $('#f-id').value = c ? c.id : '';
+  $('#f-id').disabled = !!c;
+  $('#f-name').value = c ? c.name : '';
+  $('#f-backend').value = c ? c.backend : 'mrouteagent';
+  $('#f-url').value = c ? c.url : '';
+  $('#f-token').value = '';
+  $('#f-token').placeholder = c ? '已保存 ' + '•'.repeat(12) + '（留空表示不修改）' : '粘贴远程电脑的「电脑」令牌';
+  $('#token-req').style.display = c ? 'none' : '';
+  $('#f-workdir').value = c ? c.workdir : '';
+  $('#f-enabled').checked = c ? c.enabled : true;
+  $('#modal-foot-hint').textContent = c ? '标识 ' + c.id + ' 创建后不可修改' : '保存后可随时测试连接';
+  $('#form-error').className = 'form-error';
+  const box = $('#test-result'); box.className = 'test-box'; box.textContent = '';
+  updatePublicWarning();
+  const mask = $('#comp-modal'); mask.classList.add('open'); mask.setAttribute('aria-hidden', 'false');
+  setTimeout(() => $('#f-id').focus(), 30);
+}
+window.openComputerModal = openComputerModal;
+
+function closeModal(id) {
+  const m = document.getElementById(id);
+  m.classList.remove('open'); m.setAttribute('aria-hidden', 'true');
+}
+$$('[data-close]').forEach((b) => b.addEventListener('click', () => closeModal(b.dataset.close)));
+$$('.mask').forEach((m) => m.addEventListener('mousedown', (e) => { if (e.target === m) closeModal(m.id); }));
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $$('.mask.open').forEach((m) => closeModal(m.id)); });
+
+function isPublicHttp(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:') return false;
+    const h = u.hostname;
+    if (h === 'localhost' || h === '::1' || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
+    return true;
+  } catch (e) { return false; }
+}
+function updatePublicWarning() {
+  $('#public-warn').style.display = isPublicHttp($('#f-url').value) ? '' : 'none';
+}
+$('#f-url').addEventListener('input', updatePublicWarning);
+
+function showFormError(msg) {
+  const el = $('#form-error');
+  el.textContent = msg || '';
+  el.className = 'form-error' + (msg ? ' show' : '');
+}
+
+function modalTest() {
+  const box = $('#test-result');
+  const id = state.editingId;
+  const hasStored = !!id && !!findComputer(id) && !!findComputer(id).token;
+  const token = $('#f-token').value;
+  const r = fakeTest($('#f-url').value, token, id, hasStored);
+  box.className = 'test-box show ' + (r.tone || (r.ok ? 'ok' : 'bad'));
+  box.textContent = (r.ok ? '✓ ' : '✕ ') + r.message;
+}
+$('#btn-test').addEventListener('click', () => {
+  const box = $('#test-result');
+  box.className = 'test-box show warn'; box.textContent = '正在测试连接…';
+  setTimeout(modalTest, 520);
+});
+
+function saveComputer() {
+  const id = (state.editingId || $('#f-id').value).trim();
+  const name = $('#f-name').value.trim();
+  const url = $('#f-url').value.trim();
+  const token = $('#f-token').value.trim();
+  const workdir = $('#f-workdir').value.trim();
+  const enabled = $('#f-enabled').checked;
+  const backend = $('#f-backend').value;
+  if (!id) return showFormError('请填写电脑标识');
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) return showFormError('标识只能用小写字母、数字、-、_，以字母或数字开头，最长 32 字');
+  if (id === 'local') return showFormError('标识 local 保留给本机，请换一个');
+  if (!name) return showFormError('请填写显示名称');
+  if (!/^https?:\/\/[^\s/]+/i.test(url)) return showFormError('地址格式无效：需要 http(s)://主机:端口，不含路径');
+  try { new URL(url); } catch (e) { return showFormError('地址格式无效：需要 http(s)://主机:端口'); }
+  if (/^(127\.0\.0\.1|localhost|\[?::1\]?)$/i.test(new URL(url).hostname)) return showFormError('不能把本机自己添加为电脑（指向本机自身）');
+  if (!state.editingId) {
+    if (!token) return showFormError('请填写访问令牌（远程电脑上只勾选「电脑」权限的令牌）');
+  }
+  if (!workdir) return showFormError('请填写远程工作目录');
+  if (state.computers.some((c) => c.id === id && c.id !== state.editingId)) return showFormError('电脑标识已存在，请换一个');
+  const norm = url.replace(/\/+$/, '').toLowerCase();
+  if (state.computers.some((c) => c.id !== state.editingId && c.url.replace(/\/+$/, '').toLowerCase() === norm)) return showFormError('这个地址已经登记为一台电脑了');
+
+  if (state.editingId) {
+    const c = findComputer(state.editingId);
+    c.name = name; c.url = url; c.workdir = workdir; c.enabled = enabled; c.backend = backend;
+    if (token) c.token = token;
+    c._testResult = null;
+    c.status = 'unknown'; c.statusError = ''; c.latency = null; c.version = ''; c.lastChecked = '未检测';
+  } else {
+    state.computers.push({ id, name, backend, url, token, workdir, enabled, status: 'unknown', statusError: '', latency: null, version: '', backends: [], lastChecked: '未检测', bound: [] });
+  }
+  closeModal('comp-modal');
+  renderComputers();
+}
+$('#btn-save').addEventListener('click', saveComputer);
+
+/* ---------- 删除确认 ---------- */
+function openDeleteModal(id) {
+  state.deletingId = id;
+  const c = findComputer(id);
+  const bound = agentBound(c);
+  $('#del-text').innerHTML = '删除电脑 <b>' + esc(c.name) + '</b>（<span class="mono">' + esc(c.id) + '</span>）？';
+  const warn = $('#del-warn');
+  if (bound.length) {
+    warn.style.display = '';
+    $('#del-warn-text').innerHTML = '有 ' + bound.length + ' 个 agent 绑定了这台电脑：' + bound.map((n) => '<b>' + esc(n) + '</b>').join('、') + '。删除后它们的轮次会明确失败（电脑不存在），不会回退本机；绑定关系不会自动改写。';
+  } else {
+    warn.style.display = 'none';
+  }
+  const mask = $('#del-modal'); mask.classList.add('open'); mask.setAttribute('aria-hidden', 'false');
+}
+$('#btn-del-confirm').addEventListener('click', () => {
+  state.computers = state.computers.filter((c) => c.id !== state.deletingId);
+  closeModal('del-modal');
+  renderComputers();
+  renderAgents();
+});
+
+/* ===================== ② Agents ===================== */
+function renderAgents() {
+  const list = $('#agent-list');
+  list.innerHTML = state.agents.map((a) => {
+    const bound = a.computer ? computerBadge(a.computer) : '';
+    return '<button type="button" class="agent-item ' + (a.name === state.selectedAgent ? 'active' : '') + '" data-agent="' + esc(a.name) + '">' +
+      '<span class="av">' + esc(a.icon) + '</span>' +
+      '<span class="meta"><span class="nm">' + esc(a.display) + ' <span class="muted mono" style="font-weight:400">' + esc(a.name) + '</span></span>' +
+      '<span class="ds">' + esc(a.desc) + '</span>' +
+      (bound ? '<span style="display:inline-block;margin-top:4px">' + bound + '</span>' : '<span class="ds" style="margin-top:4px">本机</span>') +
+      '</span></button>';
+  }).join('');
+  list.querySelectorAll('[data-agent]').forEach((b) => b.addEventListener('click', () => { state.selectedAgent = b.dataset.agent; renderAgents(); renderAgentDetail(); }));
+  renderAgentDetail();
+}
+
+function renderAgentDetail() {
+  const a = state.agents.find((x) => x.name === state.selectedAgent) || state.agents[0];
+  const c = a.computer ? findComputer(a.computer) : null;
+  let pcText = '本机（未绑定）', pcSub = '';
+  if (a.computer) {
+    if (!c) { pcText = '🖥 未知电脑 ' + a.computer; pcSub = '<div class="warn-line">⚠ 引用的电脑不存在（可能已被删除）；该 agent 的轮次会明确失败。</div>'; }
+    else {
+      const bad = c.status !== 'online' || !c.enabled;
+      pcText = '🖥 ' + c.name + ' <span class="mono muted" style="font-weight:400">' + c.id + '</span>';
+      pcSub = bad
+        ? '<div class="warn-line">⚠ 当前状态：' + (c.enabled ? (STATUS_LABEL[c.status] + (c.statusError ? '（' + c.statusError + '）' : '')) : '已停用') + '。派给它的轮次会明确失败，不回退本机。</div>'
+        : '<div class="ok-line">● 在线 · 延迟 ' + (c.latency ?? '—') + 'ms · ' + (c.version || 'v0.7.0') + '</div>';
+    }
+  }
+  $('#agent-detail').innerHTML =
+    '<div class="detail-head"><div class="big-av">' + esc(a.icon) + '</div><div><h2>' + esc(a.display) + ' <span class="muted mono" style="font-weight:400;font-size:12.5px">' + esc(a.name) + '</span></h2>' +
+    '<div class="muted small">系统 agent · <span class="mono">~/.mrouteagent/agents/' + esc(a.name) + '.yaml</span></div></div>' +
+    '<div class="actions"><button class="btn primary sm" id="edit-agent-btn">编辑 agent</button></div></div>' +
+    (a.computer ? '<div class="callout">该 agent 的对话 / 任务 / 接入 / 团队成员轮将在电脑上执行（值守轮不跨机）：远端只知道正文 [文件 …] 显式引用并上传的输入文件与远程工作区，不会自动同步本机工作目录；项目级上下文（AGENTS.md/项目指令、项目 skills、项目 MCP、项目 agents）不随轮下发；仅本轮 outputs/ 产物回传到本机数据目录。</div>' : '') +
+    '<table class="kv-table">' +
+    '<tr><td class="k">运行电脑</td><td class="v">' + pcText + '<span class="src">来源：' + (a.computer ? 'Agent 定义' : '默认（本机）') + '</span>' + pcSub + '</td></tr>' +
+    '<tr><td class="k">显示名称</td><td class="v">' + esc(a.display) + '<span class="src">来源：Agent 定义</span></td></tr>' +
+    '<tr><td class="k">模型</td><td class="v"><span class="mono">' + esc(a.model) + '</span><span class="src">来源：Agent 定义</span></td></tr>' +
+    '<tr><td class="k">修改与执行</td><td class="v">true<span class="src">来源：Agent 定义</span></td></tr>' +
+    '<tr><td class="k">子智能体</td><td class="v">true<span class="src">来源：Agent 定义</span></td></tr>' +
+    '<tr><td class="k">超时</td><td class="v">' + (a.timeout ? esc(a.timeout) + ' 秒' : '跟随系统配置') + '<span class="src">来源：' + (a.timeout ? 'Agent 定义' : '系统配置') + '</span></td></tr>' +
+    '<tr><td class="k">描述</td><td class="v">' + esc(a.desc) + '<span class="src">来源：Agent 定义</span></td></tr>' +
+    '<tr><td class="k">值守位置</td><td class="v">不跨机（始终本机）<span class="src">slots: chat / task / integration / team 生效</span></td></tr>' +
+    '</table>' +
+    '<p class="hint" style="margin-top:12px">绑定电脑的轮次在运行时校验电脑存在且启用；不可用即失败并显示原因，不静默回退本机（可在任务详情、对话轮次或团队时间线看到执行电脑）。</p>';
+  const btn = $('#edit-agent-btn');
+  if (btn) btn.addEventListener('click', openAgentModal);
+}
+
+function yamlFor(a) {
+  const lines = [];
+  lines.push('# ~/.mrouteagent/agents/' + a.name + '.yaml');
+  lines.push('name: ' + a.display);
+  lines.push('icon: ' + a.icon);
+  lines.push('description: ' + a.desc);
+  if (a.computer) lines.push('computer: <span class="hi">' + esc(a.computer) + '</span>'); else lines.push('<span class="c"># computer: （不写 = 本机）</span>');
+  lines.push('model:');
+  lines.push('  pin: ' + a.model);
+  lines.push('modify_exec: true');
+  lines.push('subagents: true');
+  if (a.timeout) lines.push('timeout_s: ' + a.timeout); else lines.push('<span class="c"># timeout_s: 跟随系统配置</span>');
+  return lines.join('\n');
+}
+
+let editingAgent = null;
+function openAgentModal() {
+  const a = state.agents.find((x) => x.name === state.selectedAgent) || state.agents[0];
+  editingAgent = JSON.parse(JSON.stringify(a));
+  $('#agent-modal-title').textContent = '编辑 agent · ' + a.icon + ' ' + a.display;
+  $('#ag-computer-defined').checked = !!a.computer;
+  $('#ag-computer-select').value = a.computer || '';
+  syncAgentForm();
+  switchAgentTab('form');
+  const mask = $('#agent-modal'); mask.classList.add('open'); mask.setAttribute('aria-hidden', 'false');
+}
+function switchAgentTab(tab) {
+  $$('#agent-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $('#agent-tab-form').style.display = tab === 'form' ? '' : 'none';
+  $('#agent-tab-yaml').style.display = tab === 'yaml' ? '' : 'none';
+}
+$$('#agent-tabs button').forEach((b) => b.addEventListener('click', () => switchAgentTab(b.dataset.tab)));
+function syncAgentForm() {
+  const defined = $('#ag-computer-defined').checked;
+  const sel = $('#ag-computer-select');
+  sel.disabled = !defined;
+  const val = defined ? sel.value : '';
+  $('#yaml-preview').innerHTML = yamlFor({ ...editingAgent, computer: val });
+  const c = val ? findComputer(val) : null;
+  const warn = $('#ag-computer-warn');
+  if (val && (!c || !c.enabled || c.status !== 'online')) {
+    warn.style.display = '';
+    warn.textContent = !c ? '⚠ 引用的电脑不存在：绑定后该 agent 的轮次会明确失败。'
+      : (!c.enabled ? '⚠ 该电脑已停用：绑定后派给它的轮次会明确失败，直到启用。'
+        : '⚠ 该电脑当前不可用（' + STATUS_LABEL[c.status] + (c.statusError ? '：' + c.statusError : '') + '）：绑定后派给它的轮次会明确失败，直到它恢复在线。');
+  } else {
+    warn.style.display = 'none';
+  }
+}
+$('#ag-computer-defined').addEventListener('change', syncAgentForm);
+$('#ag-computer-select').addEventListener('change', syncAgentForm);
+$('#agent-save').addEventListener('click', () => {
+  const defined = $('#ag-computer-defined').checked;
+  const val = defined ? $('#ag-computer-select').value : '';
+  const a = state.agents.find((x) => x.name === editingAgent.name);
+  a.computer = val;
+  closeModal('agent-modal');
+  renderAgents();
+  renderComputers();
+});
+
+/* ===================== 初始化 ===================== */
+renderComputers();
+renderAgents();
+</script>
+</body>
+</html>

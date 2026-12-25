@@ -8,13 +8,13 @@ service as an MCP server: `mcp__mrouteagent__submit_tasks`,
 over the network, so a call keeps what only the service knows: the turn that
 makes it and its working directory. Only top-level conversation turns whose
 sub-agents switch is on get these tools; an AgentTask never does (ADR 0035,
-ADR 0130).
+ADR 0133).
 
 `submit_tasks` takes a whole batch: tasks without `dependsOn` start at once
 and run in parallel, the others start when the tasks they name have succeeded.
 It returns the task ids immediately; `wait`, `status`, `cancel`,
 `generate_conclusion` and `send_message` work on ids. Every AgentTask runs
-under the General agent (ADR 0130), so a batch item cannot name an agent.
+under the General agent (ADR 0133), so a batch item cannot name an agent.
 """
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ def _list(value: Any, name: str) -> list:
 def parse_tasks(raw: Any) -> list[dict]:
     """Validate the `tasks` array. Returns one dict per task: prompt,
     description and depends_on (indexes). A legacy `agent` or timeout_s is
-    ignored: every AgentTask uses the General agent (ADR 0130), and limits
+    ignored: every AgentTask uses the General agent (ADR 0133), and limits
     come from the AgentTask settings, not from the submission."""
     items = _list(raw, "tasks")
     if not items:

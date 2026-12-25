@@ -248,3 +248,19 @@ test('detailKeyRows: every key the position assembled, with source, note and the
   assert.deepEqual(folded.rows.map((r) => r.key), ['description', 'model', 'schedules'])
   assert.deepEqual(folded.rest.rows.map((r) => r.key), ['skills'])
 })
+
+test('computer: key row, systemValues and empty-string omission', () => {
+  assert.ok(AGENT_KEYS.includes('computer'))
+  const rows = keyRows({ description: 'x', computer: 'office-pc' }, { description: '', computer: '' }, '对话设置')
+  const row = rows.find((r) => r.key === 'computer')
+  assert.equal(row.defined, true)
+  assert.equal(row.value, 'office-pc')
+  const sys = rows.find((r) => r.key === 'computer')
+  assert.ok(sys)
+  assert.equal(systemValues({ computer: '' }).computer, '')
+  assert.equal(systemValues({}).computer, '')
+  const out = rowsToYaml([{ key: 'computer', defined: true, value: 'office-pc' },
+    { key: 'computer', defined: true, value: '' }])
+  assert.equal(out.computer, 'office-pc')
+  assert.equal(rowsToYaml([{ key: 'computer', defined: true, value: '' }]).computer, undefined)
+})

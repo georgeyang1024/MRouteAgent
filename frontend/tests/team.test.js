@@ -120,9 +120,9 @@ test('member entries link every team member to its own chat session, in build or
     { agent: 'gone' }, // 没拉到会话 id 的不画入口
   ]
   assert.deepEqual(teamMemberEntries(members, { general: '通用 agent' }), [
-    { agent: '', session_id: 'g0', name: '通用 agent', icon: '🤖' },
-    { agent: 'writer', session_id: 's1', name: '📝 writer', icon: '📝' },
-    { agent: 'reviewer', session_id: 's2', name: 'reviewer', icon: '🤖' },
+    { agent: '', session_id: 'g0', name: '通用 agent', icon: '🤖', computer: null },
+    { agent: 'writer', session_id: 's1', name: '📝 writer', icon: '📝', computer: null },
+    { agent: 'reviewer', session_id: 's2', name: 'reviewer', icon: '🤖', computer: null },
   ])
   assert.deepEqual(teamMemberEntries(null, {}), [])
   assert.equal(teamMemberSession(members, ''), 'g0')
@@ -451,4 +451,21 @@ test('teamRows unifies notice rows: outcome badges, failed details and progress 
   assert.deepEqual(rows.map((r) => r.cancelled), [false, false, false, true, false])
   // 进度提示即使子任务后来取消也不显示「已取消」徽标
   assert.equal(rows[1].cancelled, false)
+})
+
+test('computer fields pass through members, rows, running members and the member list', () => {
+  const pc = { id: 'office-pc', name: '办公室', status: 'online', exists: true, enabled: true }
+  const members = [
+    { agent: '', name: '', session_id: 's0', icon: '🤖', computer: null },
+    { agent: 'writer', name: 'writer', session_id: 's1', icon: '📝', computer: pc },
+  ]
+  const entries = teamMemberEntries(members, { general: 'General' })
+  assert.deepEqual(entries.map((e) => e.computer), [null, pc])
+  const rows = teamRows([{ id: 2, kind: 'reply', speaker: 'writer', text: 'ok', task_id: 't1', computer: pc }], members, { general: 'General' })
+  assert.deepEqual(rows[0].computer, pc)
+  const state = { members: [{ session_id: 's1', task: { id: 't1', status: 'running' } }], queue: [{ id: 1, status: 'running', task_ids: ['t1'] }], tails: {} }
+  const runMap = teamRunByMessage(state, members, { general: 'General' })
+  assert.deepEqual(runMap.get(1).runner.computer, pc)
+  const running = teamRunningMembers({ members: [{ session_id: 's1', task: { id: 't2', status: 'running' } }], queue: [], tails: {} }, members, { general: 'General' })
+  assert.deepEqual(running[0].computer, pc)
 })

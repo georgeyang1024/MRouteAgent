@@ -1,4 +1,4 @@
-"""ADR 0130：任务子 agent 只用通用 agent。
+"""ADR 0133：任务子 agent 只用通用 agent。
 
 submit_tasks 不再有 agent 参数，工具描述不再列可用 agent；旧调用方带来的
 agent 被忽略；任务行 tasks.agent 为空；运行时任务轮（mode='task'）永远选
@@ -149,6 +149,7 @@ def test_task_is_no_longer_an_agent_slot():
     assert limits == {
         "schedules": {"key": "schedules", "scenarios": ["assistant"], "reason": limits["schedules"]["reason"]},
         "vision": {"key": "vision", "scenarios": ["integration"], "reason": limits["vision"]["reason"]},
+        "computer": {"key": "computer", "scenarios": ["assistant"], "reason": limits["computer"]["reason"]},
     }
 
 

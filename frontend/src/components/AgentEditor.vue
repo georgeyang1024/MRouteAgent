@@ -11,6 +11,7 @@ import {
   EDIT_GROUPS, catalogOptions, clampByKey, displayValue, filterCatalog, keyRows, moveItem,
   selectedChars, selectedItems, systemValues, toggleSelected,
 } from '../agentForm'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps({
   agent: { type: Object, default: null }, // 列表里被编辑的行（至少有 name/system）
@@ -35,6 +36,7 @@ const rows = ref([])
 const yaml = ref('')
 const detail = ref(null)
 const models = ref([])
+const computers = ref([])
 const busy = ref(false)
 const error = ref('')
 
@@ -44,6 +46,9 @@ onMounted(async () => {
     const list = await api.get('/models')
     models.value = Array.isArray(list) ? list : list?.models || []
   } catch { models.value = [] }
+  try {
+    computers.value = (await api.get('/computers')).items || []
+  } catch { computers.value = [] }
 })
 
 // 拉取表单数据并重建行；保存后也用它停留在当前编辑位置（不重置表单）。
@@ -69,6 +74,14 @@ async function loadForm() {
 }
 
 const rowOf = (key) => rows.value.find((r) => r.key === key)
+
+// 运行电脑（ADR 0130）：不绑定=本机，绑定后该 agent 的对话/任务/接入/团队成员轮在对应电脑执行。
+const computerOptions = computed(() => computers.value.map((c) => ({
+  value: c.id,
+  label: `${c.name}（${c.id}）· ${t('computers.status.' + (c.enabled ? c.status : 'disabled'))}`,
+})))
+const computerMissing = (row) => !!row.value && !computers.value.some((c) => c.id === row.value)
+
 const iconRow = computed(() => rowOf('icon'))
 const nameRow = computed(() => rowOf('name'))
 const label = (key) => { const v = t('agentKeys.' + key); return v === 'agentKeys.' + key ? key : v }
@@ -223,7 +236,7 @@ async function save() {
 </script>
 
 <template>
-  <div class="modal-mask fit agent-editor-mask" @click.self="emit('close')">
+  <div class="modal-mask fit agent-editor-mask">
     <form class="modal agent-editor" @submit.prevent="save">
       <div class="modal-head">
         <h3 style="margin: 0; min-width: 0">{{ (agent?.icon || '🤖') + ' ' }}{{ t('agentSettings.detailTitle', { name: display }) }}
@@ -232,6 +245,8 @@ async function save() {
         <button type="button" class="ghost" @click="emit('close')">{{ t('common.cancel') }}</button>
         <button type="submit" :disabled="busy">{{ t('agentSettings.confirmBtn') }}</button>
       </div>
+      <!-- 错误提示放弹窗界面上（2026-12-25）：表单很长，放底部会被卷出视野。 -->
+      <p v-if="error" class="error-text small">{{ error }}</p>
       <div class="edit-tabs">
         <button type="button" class="ghost" :class="{ on: tab === 'form' }" @click="tab = 'form'">{{ t('agentSettings.formTab') }}</button>
         <button type="button" class="ghost" :class="{ on: tab === 'yaml' }" @click="tab = 'yaml'">{{ t('agentSettings.yamlTab') }}</button>
@@ -277,8 +292,22 @@ async function save() {
               <span class="ovr-label">{{ label(row.key) }} <span class="mono muted small">{{ row.key }}</span>
                 <span v-if="limits[row.key]" class="clamp-mark" :title="clampTitle(row.key)">⚠</span></span>
               <div class="ovr-control">
+                <!-- 运行电脑：本机（不绑定）或一台已登记的电脑 -->
+                <div v-if="row.key === 'computer'" style="width: 100%">
+                  <div class="pc-bind-row">
+                    <select :disabled="!row.defined" :value="row.value || ''" @change="row.value = $event.target.value">
+                      <option value="">{{ t('agentSettings.computerLocal') }}</option>
+                      <option v-for="opt in computerOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                      <option v-if="computerMissing(row)" :value="row.value">⚠ {{ row.value }}（{{ t('agentSettings.computerUnknown') }}）</option>
+                    </select>
+                    <span v-if="limits[row.key]" class="clamp-mark" :title="clampTitle(row.key)">⚠</span>
+                  </div>
+                  <p v-if="computerMissing(row)" class="pc-warn"><UiIcon name="alert" :size="13" /> {{ t('agentSettings.computerUnknown') }}</p>
+                  <p v-if="limits[row.key]" class="pc-warn"><UiIcon name="alert" :size="13" /> {{ t('agentSettings.computerClamped') }}</p>
+                  <p class="hint" style="margin-top: 4px">{{ t('agentSettings.computerHint') }}</p>
+                </div>
                 <!-- 提示词：加长的多行输入框；没勾时显示系统模板的前段 -->
-                <textarea v-if="row.key === 'prompt'" v-model="row.value" rows="14" spellcheck="false"
+                <textarea v-else-if="row.key === 'prompt'" v-model="row.value" rows="14" spellcheck="false"
                           class="prompt-box" :disabled="!row.defined" :placeholder="t('agentSettings.promptPlaceholder')"></textarea>
                 <!-- 模型：auto 排序 + pin: 供应商/模型 -->
                 <select v-else-if="row.key === 'model'" :disabled="!row.defined"
@@ -336,12 +365,10 @@ async function save() {
             {{ t('agentSettings.emptyChosen') }}</p>
         </template>
       </template>
-
-      <p v-if="error" class="error-text small">{{ error }}</p>
     </form>
 
     <!-- Skill / MCP 多选弹窗（沿用本页原来的目录与已选双栏） -->
-    <div v-if="picker" class="modal-mask fit" @click.self="picker = ''">
+    <div v-if="picker" class="modal-mask fit">
       <div class="modal wide agent-picker-modal">
         <div class="modal-head"><h3>{{ t('agentSettings.pickTitle.' + picker) }}</h3>
           <button class="ghost" @click="picker = ''">{{ t('common.cancel') }}</button></div>

@@ -8,6 +8,7 @@ import DirPicker from '../components/DirPicker.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import UiSelect from '../components/UiSelect.vue'
+import UiIcon from '../components/UiIcon.vue'
 import { copyText } from '../clipboard'
 
 // Rows per page: 20 unless the viewer picked another size, which is remembered.
@@ -221,6 +222,7 @@ async function copyPreview() {
             <th>{{ t('models.state') }}</th>
             <th>{{ t('tasks.instruction') }}</th>
             <th>{{ t('tasks.caller') }}</th>
+            <th>{{ t('tasks.computer') }}</th>
             <th>{{ t('tasks.model') }}</th>
             <th>{{ t('tasks.duration') }}</th>
             <th>{{ t('detail.speed') }}</th>
@@ -233,6 +235,8 @@ async function copyPreview() {
             <td><StatusBadge :status="task.status" /></td>
             <td class="clip" :title="task.instruction">{{ task.instruction }}</td>
             <td class="nowrap">{{ task.caller }}</td>
+            <td class="nowrap"><span v-if="task.computer" class="pc-chip" :class="{ offline: task.computer.status === 'offline', missing: !task.computer.exists || task.computer.status === 'missing' }"
+                  :title="task.computer.name + '（' + task.computer.id + '）'"><UiIcon name="monitor" :size="12" /> {{ task.computer.name }}</span><span v-else class="muted">—</span></td>
             <td class="nowrap">{{ task.models.join(' → ') }}</td>
             <td class="nowrap">{{ taskDuration(task, now) }}</td>
             <td class="nowrap">{{ fmtSpeed(task.completion_tokens, task.gen_ms) }}</td>
@@ -314,7 +318,7 @@ async function copyPreview() {
       </div>
     </form>
   </div>
-  <div v-if="preview" class="modal-mask fit" @click.self="preview = null">
+  <div v-if="preview" class="modal-mask fit">
     <div class="modal info-modal preview-modal">
       <div class="row" style="margin-bottom: 8px; flex-wrap: nowrap">
         <h2 style="margin: 0">{{ t('tasks.promptPreview') }}<span v-if="preview.tokens" class="muted small"> · {{ t('tasks.previewTokens', { n: preview.tokens.toLocaleString() }) }}</span></h2>

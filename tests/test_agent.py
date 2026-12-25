@@ -3,6 +3,7 @@ import itertools
 from types import SimpleNamespace
 import json
 import random
+import ssl
 import time
 
 import httpx
@@ -520,6 +521,7 @@ async def test_tool_errors_go_back_to_the_model(db, tmp_path):
 @pytest.mark.parametrize("failure", [
     httpx.ReadTimeout("silent"),
     httpx.ConnectError("refused"),
+    ssl.SSLError(ssl.SSL_ERROR_EOF, "EOF occurred in violation of protocol"),
     sse(""),  # empty reply
 ])
 async def test_one_retryable_failure_retries_the_same_model_without_a_cooldown(db, tmp_path, failure):
