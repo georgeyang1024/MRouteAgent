@@ -46,11 +46,12 @@
 - 前端：`frontend/src/views/ComputersSettings.vue`（新）、`frontend/src/computerForm.js`（新）、`frontend/src/computers.css`（设计师）、`frontend/src/assets/computer-monitor.svg`（设计师）、`frontend/src/{main.js,i18n.js,api.js,agentForm.js,team.js}` 与相关视图/组件（改）
 - 测试：`tests/computer_fixtures.py`、`tests/test_computers.py`、`tests/test_computer_transport.py`、`tests/test_computer_files.py`、`tests/test_tasks_remote.py`（新）；`tests/test_agents_api.py`、`tests/test_tokens.py`（改）；`frontend/tests/computerForm.test.js`（新）等
 - 文档：`docs/adr/0130-多电脑-电脑绑定与电脑传输.md`、`docs/specs/0130-多电脑-电脑绑定与电脑传输.md`、`docs/design/ui-spec.md`、`docs/qa/`、`docs/security/`、`docs/architecture/`、`docs/releases/acceptance-MRouteAgent.md`、本记录、README 中英、`CONTEXT.md`、`stages/00–09`
-- 产物校验值（sha256）：**未生成**——代码未提交、未打 tag、未构建源码包/桌面包。待老板决定提交并发布时，按项目既有流程执行：
-  1. 合并到 `main` 后打附注 tag `V0.7.0` 指向 merge 提交；
-  2. 构建 `MRouteAgent-0.7.0-source.zip` / `.tar.gz`（`git archive`，注意把已构建 `src/mrouteagent/static` 拷入）与 `mrouteagent-desktop-0.7.0-windows-x64.zip` / `-linux-x64.tar.gz`；
-  3. 按 GitHub Releases 流程上传并在此记录资产大小与 sha256 校验值；同步版本号四处（`pyproject.toml`、`src/mrouteagent/__init__.py`、README 两份标题、桌面/前端版本按既有约定）。
-- 部署：未执行；部署 `deploy.sh` 会重启服务并中断在跑轮次，需避开活跃成员轮由老板决定。
+- 产物校验值（sha256）：已按 GitHub Releases 流程发布（2026-12-25，tag `V0.7.0` 指向 `5311994`，含桌面测试「无 pystray」固定修复）：
+  - `mrouteagent-desktop-0.7.0-windows-x64.zip`：74,128,961 B — `b7ccf44349b0a6a9916c68dc0df737cabb12bbf4e3fa0307ba49884f4622dbfa`
+  - `mrouteagent-desktop-0.7.0-linux-x64.tar.gz`：54,214,454 B — `a20d003902a34b1c41b1f44b6fba0b9afc8a532a84f6d70fc35da565e5a72437`
+  - `MRouteAgent-0.7.0-source.zip`：3,051,776 B — `0ef151e2931307404b2e9c9a34dda722a891ccfc8d6fe5f5bb61de06080b4290`
+  - `MRouteAgent-0.7.0-source.tar.gz`：2,706,394 B — `0a78446025c1ed15a3fd94bddf531635de97ad6f397485ac0036470c0b441d57`
+- 部署：已执行（2026-12-25，WSL 服务与 Windows 桌面两包，两侧 0.7.0）。
 
 ## 四、已知限制 / 后续
 
