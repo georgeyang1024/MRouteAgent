@@ -8,6 +8,7 @@ import { computed } from 'vue'
 import { t } from '../i18n'
 import { fmtDuration, fmtStamp, turnText } from '../util'
 import { briefLine } from '../turnBriefs'
+import { modelPathText } from '../modelPath'
 import { taskImages } from '../images'
 import ChatTurn from './ChatTurn.vue'
 import ImageThumb from './ImageThumb.vue'
@@ -33,6 +34,8 @@ const images = computed(() => taskImages(props.brief))
 const failed = computed(() => props.brief.status === 'failed' || (['over_limit', 'timeout'].includes(props.brief.status) && !props.brief.result))
 // 信息行的时间只到「月-日 时:分」，鼠标悬停看完整时间。不用 fmtTime：它显示「5分前」，还读每秒变的时钟，会让每一轮每秒重画一次
 const shortTime = (ts) => fmtStamp(ts).slice(5, 16)
+// 模型显示口径：开始模型 → 轮换 N 次 → 最终模型（2026-12-27）
+const modelLabel = (p) => modelPathText(p, (n) => t('common.switches', { n }))
 
 // 列表行：点行的任意位置都切换展开/收起，行内按钮和输入卡片里的链接不重复算一次（ADR 0076）
 function onRowClick(e) {
@@ -70,7 +73,7 @@ function onRowClick(e) {
         <span v-if="brief.status !== 'queued'" class="stat" :title="fmtStamp(brief.created_at)"><UiIcon name="clock" :size="13" /> {{ shortTime(brief.created_at) }}</span>
         <template v-if="brief.status !== 'queued' && brief.status !== 'cancelled'">
           <span v-if="line.duration != null" class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(line.duration) }}</span>
-          <span v-if="line.models" class="stat models-stat" :title="line.models"><UiIcon name="bot" :size="13" /><span class="models-path mono"><span class="models-head">{{ line.modelsHead }}</span><span v-if="line.modelsTail" class="models-tail">{{ line.modelsTail }}</span></span><span v-if="line.switches">（{{ t('viewer.switches', { n: line.switches }) }}）</span></span>
+          <span v-if="line.modelPath" class="stat models-stat" :title="line.models"><UiIcon name="bot" :size="13" /><span class="models-path mono">{{ modelLabel(line.modelPath) }}</span></span>
           <span v-if="line.compactions" class="stat"><UiIcon name="layers" :size="13" /> {{ t('viewer.compactions', { n: line.compactions }) }}</span>
           <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('viewer.tools', { n: line.tools }) }}</span>
         </template>
@@ -98,7 +101,7 @@ function onRowClick(e) {
         </template>
         <template v-else-if="brief.status !== 'queued' && brief.status !== 'cancelled'">
           <span v-if="line.duration != null" class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(line.duration) }}</span>
-          <span v-if="line.models" class="stat models-stat" :title="line.models"><UiIcon name="bot" :size="13" /><span class="models-path mono"><span class="models-head">{{ line.modelsHead }}</span><span v-if="line.modelsTail" class="models-tail">{{ line.modelsTail }}</span></span><span v-if="line.switches">（{{ t('viewer.switches', { n: line.switches }) }}）</span></span>
+          <span v-if="line.modelPath" class="stat models-stat" :title="line.models"><UiIcon name="bot" :size="13" /><span class="models-path mono">{{ modelLabel(line.modelPath) }}</span></span>
           <span v-if="line.compactions" class="stat"><UiIcon name="layers" :size="13" /> {{ t('viewer.compactions', { n: line.compactions }) }}</span>
           <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('viewer.tools', { n: line.tools }) }}</span>
         </template>

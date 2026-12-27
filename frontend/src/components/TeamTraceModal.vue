@@ -16,6 +16,7 @@ const props = defineProps({
   status: { type: String, default: '' }, // loading | ready | error
   error: { type: String, default: '' },
   live: { type: Object, default: null },
+  mentions: { type: Object, default: null }, // 群里 @ 点名的渲染表（mentionLookup）
 })
 const emit = defineEmits(['close', 'diff', 'retry'])
 
@@ -33,7 +34,7 @@ const result = computed(() => props.turn ? teamTraceResult(props.turn.task, prop
           <span class="spacer"></span>
           <button class="ghost" @click="emit('close')">{{ t('common.close') }}</button>
         </div>
-        <div v-if="result" class="bubble assistant team-trace-result"><MarkdownView :text="result" /></div>
+        <div v-if="result" class="bubble assistant team-trace-result"><MarkdownView :text="result" :mentions="mentions" /></div>
         <div v-if="status === 'error'" class="error-text">
           {{ t('chat.teamTraceFailed', { error }) }}
           <button type="button" class="link" @click="emit('retry')">{{ t('viewer.retry') }}</button>
@@ -41,7 +42,7 @@ const result = computed(() => props.turn ? teamTraceResult(props.turn.task, prop
         <div v-else-if="status === 'loading' || !turn" class="muted team-trace-loading">
           <UiIcon name="loader" :size="14" /> {{ t('chat.teamTraceLoading') }}
         </div>
-        <ChatTurn v-else :turn="turn" :live="live || {}" @diff="emit('diff', $event)" />
+        <ChatTurn v-else :turn="turn" :live="live || {}" :mentions="mentions" @diff="emit('diff', $event)" />
       </div>
     </div>
   </Teleport>

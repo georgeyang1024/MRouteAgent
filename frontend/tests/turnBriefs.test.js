@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  applyFrom, briefLine, createBriefViewer, keepScroll, mergeEvents, modelsPath, refreshAnchor,
+  applyFrom, briefLine, createBriefViewer, keepScroll, mergeEvents, refreshAnchor,
 } from '../src/turnBriefs.js'
 
 // 一轮的概要：默认已成功，字段按接口返回的样子
@@ -251,12 +251,14 @@ test('events merge by id, in order, without duplicates', () => {
   assert.deepEqual(mergeEvents([], []), [])
 })
 
-test('the model path splits so that only its middle is cut when it does not fit', () => {
-  assert.deepEqual(modelsPath([]), { modelsHead: '', modelsTail: '' })
-  assert.deepEqual(modelsPath(['GLM-5']), { modelsHead: 'GLM-5', modelsTail: '' })
-  assert.deepEqual(modelsPath(['GLM-5', 'Kimi-K2', 'Qwen3']), { modelsHead: 'GLM-5 → Kimi-K2', modelsTail: ' → Qwen3' })
-  const line = briefLine(brief('t1', { models: ['GLM-5', 'Kimi-K2', 'Qwen3'] }))
-  assert.equal(line.modelsHead + line.modelsTail, line.models)
+test('the model path shows start model, switch count and final model (2026-12-27)', () => {
+  assert.equal(briefLine(brief('t0', { models: [] })).modelPath, null)
+  assert.deepEqual(briefLine(brief('t1', { models: ['GLM-5'] })).modelPath,
+    { start: 'GLM-5', end: 'GLM-5', switches: 0, all: 'GLM-5' })
+  assert.deepEqual(briefLine(brief('t2', { models: ['GLM-5', 'Kimi-K2', 'Qwen3'] })).modelPath,
+    { start: 'GLM-5', end: 'Qwen3', switches: 2, all: 'GLM-5 → Kimi-K2 → Qwen3' })
+  // 有 trace 的 failover 次数时以它为准
+  assert.equal(briefLine(brief('t3', { models: ['GLM-5', 'Qwen3'], switches: 3 })).modelPath.switches, 3)
 })
 
 test('the info line says what happened in one row', () => {

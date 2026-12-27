@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { t } from './i18n'
+import { t } from './i18n.js'
 
 // `timeout` is the name before ADR 0103; old trace events still carry it.
 export const FINAL = ['succeeded', 'failed', 'over_limit', 'cancelled', 'timeout']
@@ -40,11 +40,27 @@ export function modelSwitchRange(evs) {
   return { from, to: to || from }
 }
 
-/** The folded line of a model_switch group: "from → to", or, when the call
- *  went back to the same model after a failure, "retried: model". */
+/** How many model switches a model_switch group holds: failover / busy / escalation
+ *  events that moved the call to another model (a retry of the same model is not one). */
+export function modelSwitchCount(evs) {
+  let n = 0
+  for (const ev of evs) {
+    if (ev.type === 'failover' || ev.type === 'model_busy' || ev.type === 'escalation') {
+      const d = ev.data || {}
+      if (d.from !== d.to) n++
+    }
+  }
+  return n
+}
+
+/** The folded line of a model_switch group: "start → N switches → end" when the call
+ *  changed model two or more times, "start → end" for a single switch (2026-12-27),
+ *  or, when the call went back to the same model after a failure, "retried: model". */
 export function modelSwitchSummary(evs) {
   const { from, to } = modelSwitchRange(evs)
   if (from === to && evs.some((ev) => ev.type === 'retry')) return t('detail.modelRetried', { model: to })
+  const n = modelSwitchCount(evs)
+  if (n > 1) return t('detail.modelSwitchCount', { from, to, switches: t('common.switches', { n }) })
   return t('detail.modelSwitch', { from, to })
 }
 
@@ -84,7 +100,9 @@ export function midEllipsis(s, max = 60) {
 // Ticks once a second; fmtTime reads it, so every relative time on screen stays current.
 // Whatever reads it re-renders every second: keep it in small components (ADR 0048).
 export const clock = ref(Date.now())
-setInterval(() => (clock.value = Date.now()), 1000)
+const clockTimer = setInterval(() => (clock.value = Date.now()), 1000)
+// node --test 里导入本模块时别让这个每秒定时器拖住进程退出（浏览器里 setInterval 返回数字，没有 unref）
+clockTimer?.unref?.()
 
 const WEEK = 7 * 86400
 

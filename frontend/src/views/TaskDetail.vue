@@ -6,6 +6,7 @@ import { findCall } from '../turnRows'
 import { t } from '../i18n'
 import { FINAL, fmtContext, fmtDuration, fmtSpeed, fmtTime, groupModelEvents, hasDiff, modelSwitchSummary, prettyArgs, taskDuration } from '../util'
 import { taskImages } from '../images'
+import { modelsLabel } from '../modelPath'
 import DiffModal from '../components/DiffModal.vue'
 import ImageThumb from '../components/ImageThumb.vue'
 import MarkdownView from '../components/MarkdownView.vue'
@@ -24,6 +25,8 @@ function closeDiff() {
   diffId.value = ''
 }
 const outputHref = (o) => o.url || outputUrl(props.id, o.name)
+// 模型显示口径：开始模型 → 轮换 N 次 → 最终模型（2026-12-27）
+const modelText = (ms) => modelsLabel(ms, null, (n) => t('common.switches', { n })) || '—'
 const diffCall = computed(() => diffId.value ? findCall(rows.value, diffId.value) : null)
 
 const props = defineProps({ id: String })
@@ -216,7 +219,7 @@ async function cancel() {
                 <span v-else>—</span>
               </td>
               <td class="nowrap mono small">{{ task.remote_task_id || '—' }}</td>
-              <td>{{ task.models.join(' → ') || '—' }}</td>
+              <td :title="(task.models || []).join(' → ')">{{ modelText(task.models) }}</td>
               <td class="nowrap">{{ taskDuration(task, now) || '—' }}</td>
               <td class="nowrap">{{ task.timeout_s ? fmtDuration(task.timeout_s) : t('tasks.defaultLimit') }}</td>
               <td>{{ task.rounds }}</td>

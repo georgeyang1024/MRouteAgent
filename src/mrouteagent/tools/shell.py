@@ -21,6 +21,7 @@ import sys
 import tempfile
 
 from ..defaults import DEFAULT_SETTINGS
+from ..winproc import hidden_creationflags
 from .base import Tool, ToolContext, ToolError
 
 MAX_LINES = 2000
@@ -57,7 +58,8 @@ def wsl_available() -> bool:
         return False
     try:
         out = subprocess.run(
-            ["wsl.exe", "-l", "-q"], capture_output=True, timeout=15, stdin=subprocess.DEVNULL
+            ["wsl.exe", "-l", "-q"], capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+            **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {}),
         )
     except (OSError, subprocess.SubprocessError):
         _wsl_available_cache = False
@@ -78,6 +80,7 @@ def kill_tree(proc: asyncio.subprocess.Process) -> None:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+                creationflags=hidden_creationflags(),
             )
         else:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -157,7 +160,8 @@ async def _run(argv: list[str], cwd: str, timeout: float | None, by_default: boo
         raise ToolError(f"Working directory does not exist: {cwd}")
     kwargs: dict = {}
     if IS_WINDOWS:
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+        # ADR 0137: a hidden console, and the process group kill_tree targets.
+        kwargs["creationflags"] = hidden_creationflags(group=True)
     else:
         kwargs["start_new_session"] = True
     try:
@@ -514,6 +518,7 @@ async def _version_of(program: str) -> str | None:
         proc = await asyncio.create_subprocess_exec(
             *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             stdin=subprocess.DEVNULL,
+            **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {}),
         )
     except OSError:
         return None

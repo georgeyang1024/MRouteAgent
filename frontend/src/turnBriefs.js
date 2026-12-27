@@ -3,6 +3,7 @@
 // node --test 直接测它。只给接入页用；对话页（Chat.vue）有自己的一份按轮缓存（ADR 0048）。
 // 时间：2026-11-22
 import { singleFlight } from './traceStream.js'
+import { modelPath } from './modelPath.js'
 
 // 轮次的终态。和 util.js 的 FINAL 相同；util.js 依赖 Vue，node 测试里引不进来，所以这里另列一份。
 const FINISHED = ['succeeded', 'failed', 'over_limit', 'cancelled', 'timeout']
@@ -38,18 +39,9 @@ export function refreshAnchor(items) {
 }
 
 /**
- * 模型路径拆成两段给信息行显示：放不下时头段从末尾缩成「…」，尾段（最后一个模型）始终可见，
- * 看上去就是中间缩略，如「GLM-5 → Kimi-K2 → De… → Qwen3」。只有一个模型时全在头段。
- */
-export function modelsPath(models) {
-  if (models.length < 2) return { modelsHead: models[0] || '', modelsTail: '' }
-  return { modelsHead: models.slice(0, -1).join(' → '), modelsTail: ' → ' + models[models.length - 1] }
-}
-
-/**
  * 收起时信息行要显示的内容，结构化给组件翻译成文字：
  * kind 是 compact（压缩轮）或轮次状态；models 是用过的模型按顺序用箭头连起来（鼠标悬停看全），
- * modelsHead / modelsTail 是它拆成的两段（见 modelsPath）；
+ * modelPath 是「开始模型 → 轮换 N 次 → 最终模型」的显示口径（见 modelPath.js）；
  * duration 单位秒，没开始或没结束时为 null；error 只取第一行，errorFull 给鼠标悬停。
  */
 export function briefLine(b) {
@@ -58,7 +50,7 @@ export function briefLine(b) {
     kind: b.mode === 'compact' ? 'compact' : b.status,
     status: b.status,
     models: (b.models || []).join(' → '),
-    ...modelsPath(b.models || []),
+    modelPath: modelPath(b.models, b.switches),
     switches: b.switches || 0,
     compactions: b.compactions || 0,
     tools: b.tool_calls || 0,

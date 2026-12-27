@@ -1,7 +1,9 @@
 STATUS: DONE
 
-调研阶段：多"电脑"支持（远程执行节点 + 电脑设置 + agent 指定运行电脑）。门控已解除（模型配置 json 侧 `checked: 2026-12-20`、`usd_cny: 6.7` 已核在位），需求见 `docs/briefs/MRouteAgent-computers-brief.md`。
+调研阶段：三项功能调整（① PowerShell 黑窗消除 ② 排队信息自动整合 ③「agent团队」按可用自定义 agent 显隐）。需求来自老板群聊转述，**本轮未创建 `docs/briefs/` 新 brief、未改写 `stages/00-brief.md`**（仍为多电脑需求的 DONE 状态），留给下一棒补全。
 
-结论与依据见 `docs/research/research-MRouteAgent.md`：现状盘点（agent 配置内核/设置页/downstream 防绕回闸/任务派发/鉴权/文件/迁移的 file:line）、需求核对、外部参考（Promptise、AgentScope、NIST SP 800-207、OWASP、tus 等，含 URL）、风险 R1–R9、测试与文档改动清单、给产品与架构师的具体建议。
+结论与依据见 `docs/research/research-MRouteAgent-queue-prompt-team.md`（新建文件，未覆盖 2026-12-20 的多电脑调研）：现状盘点（`shell.py:155-167`/`bgshell.py:273-281` 缺 `CREATE_NO_WINDOW`；`tasks.py` 排队机器与 ADR 0013/0036 冲突；`team.js:20-27` `teamOptions` 无条件前置且只被 `Chat.vue:844` 使用）、需求核对、外部参考（Artemis #172、Hermes #54220、Substructure/Cloudflare 队列合并，含 URL）、风险 R1–R9、给产品经理与架构师的具体建议（建议 ADR 0137/0138/0139 拆分）。
 
-关键结论：①现有 downstream 拒绝自报 mrouteagent 的下游，与本需求互派冲突，须独立传输通道 + 防环；②读接口无令牌、默认只监听回环，远程节点暴露面需每机独立凭据 + 公网令牌/来源校验；③"多 AI 后端"现仅配置读取器，须由 ADR 定死语义；④竞品通行做法（每机 runtime + 受保护管理 API + 健康检查 + 显式放置、不自动故障转移）支持 brief"不可用即失败、不回退本机"的默认。本阶段只做调研，未改代码、未建分支、未提交。下一棒交产品经理出方案与决策。
+关键结论：①黑窗根因是 Windows 子进程缺 `CREATE_NO_WINDOW`，仓内 `desktop/mrouteagent_desktop/main.py:99-136`（ADR 0065）已有先例，方向确定、只差覆盖范围；②排队整合与 ADR 0013「不打断，不合并，各自成一轮」正面冲突，且涉及人发/定时任务/exec_run_then 回送/智能体任务追加消息/值守未处理队列五条路径，须先 ADR 定死合并格式与边界；③显隐判定口径现成（`/agents` 返回的 `ok` 候选），但设置对话下拉目前根本没有该选项、坏 YAML 是否计入与失败态需 PM 定。
+
+本轮实跑：`tests/test_bgshell.py` 28 passed；前端 `npm test` 202 pass；全量后端未重跑。本阶段只做调研，未改代码、未建 brief、未写 ADR、未提交。下一棒交产品经理补 brief 并出方案。

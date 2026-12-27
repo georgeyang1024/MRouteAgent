@@ -557,6 +557,10 @@ details.fold > summary::before { margin-right: 0; }
 .md pre code { background: none; padding: 0; }
 .md pre[data-lang]:not([data-lang=""])::before { content: attr(data-lang); display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
 .md a { text-decoration: underline; }
+/* 群里 @ 点名（2026-12-27）：@id(显示名) 整块像 a 标签一样可点击，带颜色、手形光标 */
+.md a.mention { color: var(--accent); text-decoration: none; cursor: pointer; }
+.md a.mention:hover { text-decoration: underline; }
+.md span.mention { color: var(--accent); }
 .md hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
 .md img { max-width: 100%; border-radius: 6px; }
 .md .task-box { font-size: 1.1em; }
@@ -862,6 +866,11 @@ main.wide { max-width: none; padding: 0; }
 .stat .mono, .stat.mono { font-size: inherit; }
 .bubble { border-radius: 10px; padding: 10px 14px; margin: 6px 0; }
 .bubble.user { background: var(--user-bubble-bg); border: 1px solid var(--border); margin-left: 15%; }
+/* 合并轮用户气泡的子行（ADR 0138）：每条排队消息一行，来源徽标 + 本地时间 + 各自 Markdown */
+.merged-item + .merged-item { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.merged-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 2px; }
+.merged-source { font-size: 11px; line-height: 16px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; white-space: nowrap; }
+.merged-time { font-size: 11px; color: var(--muted); }
 .bubble.assistant { background: var(--panel); border: 1px solid var(--border); box-shadow: var(--shadow-xs); }
 .round { display: flex; flex-direction: column; gap: 2px; }
 .round .tool { margin-top: 4px; }
@@ -1372,15 +1381,11 @@ button.thumb:hover { filter: brightness(0.94); }
 .turn-brief > .brief-line { max-width: 900px; margin: -16px auto 22px; }
 .brief-line.bad, .brief-line .brief-error { color: var(--err); }
 .brief-line .brief-error { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 模型路径：轮换多了一行放不下时先换行，仍放不下就中间缩略——头段末尾出「…」，最后一个模型和
-   轮换次数始终可见，不撑出横向滚动条；鼠标悬停看全路径。white-space: pre 保住尾段开头的空格 */
+/* 模型显示口径（2026-12-27）：开始模型 → 轮换 N 次 → 最终模型；放不下时末尾出「…」，
+   鼠标悬停看全路径，不撑出横向滚动条 */
 .brief-line .models-stat { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
 .models-stat > * { flex: none; }
-.models-stat > .models-path { flex: 0 1 auto; display: flex; align-items: center; min-width: 0; overflow: hidden; }
-.models-head, .models-tail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-.models-head { flex: 0 1 auto; }
-/* 尾段不参与收缩（哪怕分到零点几像素也会出省略号），只在最后一个模型名本身就超宽时截断 */
-.models-tail { flex: none; max-width: 100%; }
+.models-stat > .models-path { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 值守页（ADR 0074）：整页 flex 铺满剩余高度，轮次列表占满中段自己滚，输入框贴底同对话页 */
 .auto-page { display: flex; flex-direction: column; height: calc(100vh - 50px); padding: 12px 20px; min-height: 0; }
 /* 顶栏标题条：底色区别于页面，宽度与下面的轮次列表列对齐（900px 居中，ADR 0075）。
@@ -1464,6 +1469,8 @@ button.thumb:hover { filter: brightness(0.94); }
 /* 提示行统一卡片（ADR 0125）：左对齐署名 + 状态徽标；失败带错误色，进度为中性信息 */
 .team-row.team-cancelled { text-align: left; }
 .team-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 4px; align-items: baseline; }
+/* 群时间线信息行的模型列表可能很长（一轮里换过多个模型）：允许换行，不撑出横向滚动条；悬停看全（2026-12-27） */
+.team-meta .stat.model { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
 .team-row.team-notice { max-width: 85%; }
 .bubble.team-notice-bubble { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px;
   background: var(--secondary); border: 1px solid var(--border); color: var(--muted); padding: 8px 12px; }

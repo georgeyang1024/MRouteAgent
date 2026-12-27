@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import random
+import re
 
 import httpx
 import pytest
@@ -997,12 +998,15 @@ async def test_waiting_messages_keep_their_order_over_a_restart(db, tmp_path):
     await until(lambda: (tmp_path / "started").exists())
     tm.send(sid, "two")
     tm.send(sid, "three")
-    # a restart of the service: the waiting turns are still queued afterwards
+    # a restart of the service: the waiting messages survive, and the release
+    # point at startup merges them into one turn in send order (ADR 0138)
     await tm.stop()
     tm2 = manager(db, FakeLLM({"m": [sse("second out"), sse("third out")]}))
     await tm2.start()
     rows = db.all("SELECT id, instruction FROM tasks WHERE session_id = ? ORDER BY rowid", (sid,))
-    assert [r["instruction"] for r in rows] == ["one", "two", "three"]
+    assert len(rows) == 2 and rows[0]["instruction"] == "one"
+    assert merged_index(rows[1]["instruction"]) == ["two", "three"]
+    assert (await tm2.wait(rows[1]["id"], 5))["result"] == "second out"
     await tm2.stop()
 
 
@@ -1060,6 +1064,12 @@ def turn_order(db, sid):
     return [t["instruction"] for t in db.all("SELECT instruction FROM tasks WHERE session_id = ? ORDER BY created_at", (sid,))]
 
 
+def merged_index(instruction):
+    """The original message texts inside a <queued-messages> block, in index order (ADR 0138)."""
+    return re.findall(r'<queued-message index="\d+" caller="[^"]*" time="[^"]*">\n(.*?)\n</queued-message>',
+                      instruction, re.S)
+
+
 async def test_waiting_message_cuts_in_and_the_others_stay_in_line(db, tmp_path):
     add_model(db, "m")
     fake = FakeLLM({"m": [sse(tool_calls=[SLOW]), sse("first out"), sse("second out"), sse("third out")]})
@@ -1072,15 +1082,17 @@ async def test_waiting_message_cuts_in_and_the_others_stay_in_line(db, tmp_path)
     assert tm.interrupt(two)["status"] == "queued"
     # the turn in progress is stopped the way "stop" stops it
     assert (await tm.wait(running, 5))["status"] == "cancelled"
-    assert (await tm.wait(two, 5))["result"] == "first out"
-    # the messages it passed keep their order behind it
-    assert (await tm.wait(one, 5))["result"] == "second out"
-    assert (await tm.wait(three, 5))["result"] == "third out"
-    assert turn_order(db, sid) == ["go", "two", "one", "three"]
+    # the release point folds the message that cut in (now at the head) and the
+    # ones it passed into one merged block, in that order (ADR 0138)
+    done = await tm.wait(two, 5)
+    assert done["result"] == "first out"
+    assert merged_index(done["instruction"]) == ["two", "one", "three"]
+    assert db.get_task(one) is None and db.get_task(three) is None  # merged away
+    assert turn_order(db, sid) == ["go", done["instruction"]]
     # the turn that cut in saw what the interrupted one had done
     history = fake.requests[1]["messages"]
     assert [m["role"] for m in history] == ["system", "user", "assistant", "tool", "user"]
-    assert history[3]["content"] == INTERRUPTED and history[4]["content"] == "two"
+    assert history[3]["content"] == INTERRUPTED and history[4]["content"] == done["instruction"]
     assert tm.interrupt(two)["status"] == "succeeded"  # long started: nothing happens
     assert tm.interrupt("rcpt_unknown") is None
     await tm.stop()
@@ -1096,10 +1108,14 @@ async def test_the_message_that_cut_in_last_goes_first(db, tmp_path):
     one, two, three = (tm.send(sid, text) for text in ("one", "two", "three"))
     tm.interrupt(three)
     tm.interrupt(two)  # while the first turn is still being stopped
-    for receipt in (running, one, two, three):
-        await tm.wait(receipt, 5)
-    assert turn_order(db, sid) == ["go", "two", "three", "one"]
-    assert [tm.get(r)["status"] for r in (running, one, two, three)] == ["cancelled", "succeeded", "succeeded", "succeeded"]
+    assert (await tm.wait(running, 5))["status"] == "cancelled"
+    done = await tm.wait(two, 5)
+    assert done["status"] == "succeeded"
+    # the last one to cut in leads the merged block, then the one before it,
+    # then the message none of them passed (ADR 0138)
+    assert merged_index(done["instruction"]) == ["two", "three", "one"]
+    assert db.get_task(one) is None and db.get_task(three) is None
+    assert turn_order(db, sid) == ["go", done["instruction"]]
     await tm.stop()
 
 
@@ -1113,8 +1129,10 @@ async def test_message_sent_to_cut_in_passes_the_waiting_ones(db, tmp_path):
     waiting = tm.send(sid, "typed in the panel")
     urgent = tm.send(sid, "typed in the terminal", interrupt=True)
     assert (await tm.wait(idle, 5))["status"] == "cancelled"
-    assert (await tm.wait(urgent, 5))["result"] == "now"
-    assert (await tm.wait(waiting, 5))["result"] == "later"
+    done = await tm.wait(urgent, 5)
+    assert done["result"] == "now"
+    assert merged_index(done["instruction"]) == ["typed in the terminal", "typed in the panel"]
+    assert db.get_task(waiting) is None  # merged into the urgent turn
     await tm.stop()
 
 
@@ -1141,8 +1159,12 @@ async def test_compaction_in_progress_is_not_interrupted(db, tmp_path):
     agent.release()
     await tm.wait(compaction, 5)
     assert tm.get(compaction)["status"] != "cancelled"
-    assert (await tm.wait(x, 5))["result"] == "x out"
-    assert (await tm.wait(y, 5))["result"] == "y out"
+    # the compaction runs alone; the messages that waited behind it are folded
+    # into one merged turn afterwards (ADR 0138)
+    done = await tm.wait(x, 5)
+    assert done["result"] == "x out"
+    assert merged_index(done["instruction"]) == ["x", "y"]
+    assert db.get_task(y) is None
     await tm.stop()
 
 
@@ -1195,10 +1217,13 @@ def test_api_lets_a_waiting_message_cut_in(client, tmp_path):
     assert client.post(f"/api/tasks/{urgent['task_id']}/interrupt").json() == {"ok": True}
     wait_for(lambda: client.get(f"/api/tasks/{urgent['task_id']}").json()["status"] == "succeeded")
     assert client.get(f"/api/tasks/{first}").json()["status"] == "cancelled"
-    assert [t["instruction"] for t in tasks()[:2]] == ["go", "urgent"]
+    got = tasks()
+    assert [t["instruction"] for t in got] == ["go", got[1]["instruction"]]
+    assert merged_index(got[1]["instruction"]) == ["urgent", "in line"]
+    assert client.get(f"/api/tasks/{in_line['task_id']}").status_code == 404  # merged away
     assert client.post("/api/tasks/rcpt_unknown/interrupt").status_code == 404
     wait_for(lambda: all(t["status"] in ("succeeded", "cancelled") for t in tasks()))
-    assert client.get(f"/api/tasks/{in_line['task_id']}").json()["result"] == "in line out"
+    assert client.get(f"/api/tasks/{urgent['task_id']}").json()["result"] == "cut in"
     # the terminal's way of sending: with nothing in progress it is an ordinary send
     sent = client.post(f"/api/sessions/{sid}/messages", json={"text": "more", "interrupt": True}).json()
     assert sent["waiting"] is False

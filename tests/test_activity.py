@@ -246,6 +246,13 @@ def test_tui_lists_details_and_counts():
                                       now=1000)
     assert "npm run dev" in detail and "ready on :5173" in detail and "bg_1" in detail
     assert "查前端的入口" in view_mod.activity_detail(items[0], now=1000)
+    # 模型显示口径（2026-12-27）：轮换 ≥2 次写次数，轮换 1 次只显示 开始 → 最终，单模型原样
+    multi = {**items[0], "models": ["a/m1", "b/m2", "c/m3"]}
+    assert "模型：a/m1 → 轮换 2 次 → c/m3" in view_mod.activity_detail(multi, now=1000)
+    pair = {**items[0], "models": ["a/m1", "c/m3"]}
+    assert "模型：a/m1 → c/m3 ·" in view_mod.activity_detail(pair, now=1000)
+    single = {**items[0], "models": ["a/m1"]}
+    assert "模型：a/m1 ·" in view_mod.activity_detail(single, now=1000)
 
     view = view_mod.SessionView()
     assert "后台活动" not in view.status_text(True)  # nothing alive: not shown

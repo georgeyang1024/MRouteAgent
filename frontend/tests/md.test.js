@@ -49,3 +49,45 @@ test('a blank line followed by a non-list block still ends the list', () => {
   assert.equal(renderMarkdown('- a\n\n# h'), '<ul><li>a</li></ul><h1>h</h1>')
   assert.equal(renderMarkdown('- a\n\n\n'), '<ul><li>a</li></ul>')
 })
+
+// 2026-12-27：群里 @ 点名的显示——文本里存 @id（agent 文件名），渲染成
+// 「@显示名(id)」的可点击链接（像 a 标签），点进该成员的对话。
+const MENTIONS = {
+  qa: { agent: 'qa', name: '测试工程师', href: '#/chat/s3' },
+  main: { agent: 'main', name: '通用 agent', href: '#/chat/g0' },
+  writer: { agent: 'writer', name: 'writer', href: '#/chat/s4' },
+  '数据分析师': { agent: 'data-analyst', name: '数据分析师', href: '#/chat/s2' },
+}
+
+test('mentions render as clickable @id(display) anchors', () => {
+  assert.equal(
+    renderMarkdown('@qa 请测试', { mentions: MENTIONS }),
+    '<p><a class="mention" href="#/chat/s3">@测试工程师(qa)</a> 请测试</p>',
+  )
+  // 句首、空白后、中文后都算点名；没有不同显示名时只写 @id；邮箱样子的 @ 不算
+  assert.equal(
+    renderMarkdown('请@main 看，@writer 写，x@qa.com 不算', { mentions: MENTIONS }),
+    '<p>请<a class="mention" href="#/chat/g0">@通用 agent(main)</a> 看，<a class="mention" href="#/chat/s4">@writer</a> 写，x@qa.com 不算</p>',
+  )
+  // 旧消息里的显示名也识别，统一显示成 @显示名(id)
+  assert.equal(
+    renderMarkdown('交给你 @数据分析师 了', { mentions: MENTIONS }),
+    '<p>交给你 <a class="mention" href="#/chat/s2">@数据分析师(data-analyst)</a> 了</p>',
+  )
+  // 行内代码、代码块、链接里与普通链接里的 @ 不替换
+  assert.equal(renderMarkdown('`@qa`', { mentions: MENTIONS }), '<p><code>@qa</code></p>')
+  assert.equal(renderMarkdown('```\n@qa\n```', { mentions: MENTIONS }), '<pre data-lang=""><code>@qa</code></pre>')
+  assert.equal(renderMarkdown('[x](https://e.com/@qa)', { mentions: MENTIONS }),
+    '<p><a href="https://e.com/@qa" target="_blank" rel="noopener noreferrer">x</a></p>')
+  // 不在成员表里的 @ 原样保留；没有 mentions 表时什么都不改
+  assert.equal(renderMarkdown('@nobody hi', { mentions: MENTIONS }), '<p>@nobody hi</p>')
+  assert.equal(renderMarkdown('@qa hi'), '<p>@qa hi</p>')
+  // 列表、表格、标题里同样渲染
+  assert.equal(renderMarkdown('- @qa 测', { mentions: MENTIONS }),
+    '<ul><li><a class="mention" href="#/chat/s3">@测试工程师(qa)</a> 测</li></ul>')
+  assert.equal(renderMarkdown('# @qa 测'), '<h1>@qa 测</h1>')
+  assert.equal(renderMarkdown('# @qa 测', { mentions: MENTIONS }),
+    '<h1><a class="mention" href="#/chat/s3">@测试工程师(qa)</a> 测</h1>')
+  assert.equal(renderMarkdown('| a |\n| - |\n| @qa |', { mentions: MENTIONS }),
+    '<table><thead><tr><th>a</th></tr></thead><tbody><tr><td><a class="mention" href="#/chat/s3">@测试工程师(qa)</a></td></tr></tbody></table>')
+})

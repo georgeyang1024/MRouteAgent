@@ -1,6 +1,7 @@
 // agent 团队（票 02，ADR 0121）：建群入口、列表徽章与群时间线的纯逻辑。
 // 这里不碰浏览器和 Vue，便于 node --test 直接覆盖；Chat.vue 只负责把结果画出来。
 import { MAIN_AGENT_NAME } from './agentComplete.js'
+import { modelPath } from './modelPath.js'
 
 // 群聊 @ 点名的补全项与单聊的 agent 列表同住一个模块；这里再导出一次，方便群相关代码从 team 取。
 export { mentionList } from './agentComplete.js'
@@ -17,13 +18,43 @@ export function isTeamSession(session) {
 }
 
 // 新建对话下拉的第一项：通用 agent 与各 agent 原样跟在后面。
-export function teamOptions(options, label) {
+// showTeam=false（当前目录没有可用自定义 agent）时不插「agent团队」项（ADR 0139）；
+// 缺省 true 保持旧调用兼容。
+export function teamOptions(options, label, showTeam = true) {
+  const rest = [...(options || [])]
+  if (!showTeam) return rest
   return [
     // 弹窗把 icon 与 label 拼起来显示，所以图标已含在 label 里，icon 留空避免重复。
     { name: TEAM_VALUE, label: label || '👥 agent团队', icon: '', source: 'team',
       description: '', status: 'ok', error: '' },
-    ...(options || []),
+    ...rest,
   ]
+}
+
+// 当前目录有没有可用的自定义 agent（ADR 0139）：入参是 /agents?cwd= 的原始 items；
+// 坏 YAML（ok=false）不算，与建群用的 agents.available 同口径。
+export function hasUsableAgent(items) {
+  return (items || []).some((a) => a && a.ok === true)
+}
+
+// 合并轮历史气泡的子行（ADR 0138）：读 API 给出的 task.merged_from（不是 meta 原串），
+// 每条 { index, id, caller, created_at, text }；校验 index 为正整数、text 非空字符串，
+// 有坏数据整体回退（返回 null，调用方按 instruction 原文渲染）；按 index 升序返回。
+export function mergedEntries(task) {
+  const raw = task?.merged_from
+  if (!Array.isArray(raw) || !raw.length) return null
+  const out = []
+  for (const e of raw) {
+    if (!e || typeof e !== 'object') return null
+    const { index, id, caller, created_at, text } = e
+    if (!Number.isInteger(index) || index < 1) return null
+    if (typeof id !== 'string' || !id) return null
+    if (typeof caller !== 'string') return null
+    if (typeof created_at !== 'number' || !Number.isFinite(created_at)) return null
+    if (typeof text !== 'string' || !text) return null
+    out.push({ index, id, caller, created_at, text })
+  }
+  return out.sort((a, b) => a.index - b.index)
 }
 
 // 建群请求：带 team:true、不带 agent；模型、开关、限额等字段原样保留。
@@ -253,10 +284,9 @@ export function teamTraceResult(task, rowText) {
 // 轮次还没跑完或已被清理时没有可画的数据，返回 null 隐藏这一行。
 function teamTaskMeta(raw) {
   if (!raw || !raw.started_at || !raw.finished_at) return null
-  let model = ''
+  let model = null
   try {
-    const names = JSON.parse(raw.models || '[]')
-    if (Array.isArray(names)) model = names.filter(Boolean).join(', ')
+    model = modelPath(JSON.parse(raw.models || '[]'))
   } catch { /* 坏数据就不显示模型，不拦其它两项 */ }
   return { seconds: Math.max(0, Number(raw.finished_at) - Number(raw.started_at)),
     model, tools: Number(raw.tool_calls) || 0 }
@@ -335,16 +365,19 @@ export function memberTimeline(turns, items, members, labels) {
 
 // 输入框上方的排队列表（票 06，2026-12-16 改版）：只画还没开跑的排队消息，
 // 正在跑的那条收进时间线的用户消息条目（teamRunByMessage），不再上卡。
-// @ 标记按成员缓存取名，通用成员沿用 @main。
+// @ 标记（2026-12-27）：文本与存储里用 agent 名（YAML 文件名）点名，显示成
+// `@显示名(id)`；没有单独显示名时只显示 @id，通用成员沿用 @main，未知成员沿用文本里的名字。
 export function teamQueueView(state, members, labels) {
   const byAgent = new Map((members || []).filter((m) => m && m.session_id)
     .map((m) => [m.agent || '', m]))
+  const general = labels?.general || MAIN_AGENT_NAME
   return (state?.queue || []).filter((item) => item && item.id != null && item.status !== 'running')
     .map((item) => {
     const mentions = (item.mentions || []).map((agent) => {
-      if (!agent) return MAIN_AGENT_NAME
-      const info = byAgent.get(agent)
-      return (info && (info.display_name || info.name || info.agent)) || agent
+      const id = agent || MAIN_AGENT_NAME
+      const info = byAgent.get(agent || '')
+      const name = agent ? ((info && (info.display_name || info.name || info.agent)) || '') : general
+      return mentionText(id, name)
     })
     return {
       id: item.id, text: item.text || '', created_at: item.created_at || 0,
@@ -352,4 +385,33 @@ export function teamQueueView(state, members, labels) {
       task_ids: item.task_ids || [], relay: !!item.relay,
     }
   })
+}
+
+// 一个 @ 点名在界面上显示的纯文本（不带 @）：显示名加括号里的 id
+// `显示名(id)`；显示名与 id 相同或没有时只显示 id。
+export function mentionText(id, name) {
+  const key = id || MAIN_AGENT_NAME
+  return name && name !== key ? `${name}(${key})` : key
+}
+
+// 对话里 @ 点名的渲染表（2026-12-27）：文本与存储里用 agent 名（YAML 文件名）
+// 作为点名词，渲染时显示成 `@显示名(id)` 并做成可点击的链接（进该成员的对话）。
+// 键是消息文本里可能出现的 @ 词：agent 名优先，旧消息里的显示名也认（显示名
+// 是一个 @ 词、不是 main、不与已有名字冲突时）；值是 { agent, name, href }。
+// 成员的会话 id 还没拉到（成员表为空）时返回空表，调用方据此不做替换。
+export function mentionLookup(members, labels) {
+  const general = labels?.general || MAIN_AGENT_NAME
+  const out = {}
+  for (const m of members || []) {
+    if (!m) continue
+    const agent = m.agent || ''
+    const id = agent || MAIN_AGENT_NAME
+    const name = agent ? (m.display_name || m.name || agent) : general
+    const entry = { agent: id, name, href: m.session_id ? '#/chat/' + m.session_id : '' }
+    if (!(id in out)) out[id] = entry
+    if (agent && name && name !== id && name !== MAIN_AGENT_NAME && !/\s/.test(name) && !(name in out)) {
+      out[name] = entry
+    }
+  }
+  return out
 }

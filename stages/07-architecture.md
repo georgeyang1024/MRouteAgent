@@ -1,24 +1,25 @@
 STATUS: PASS
 
-架构复检（多电脑 / ADR 0130 / 规格 0130，分支 `feat/computers`）—— 两轮，最终 **PASS**。
-- 报告：`docs/architecture/architecture-review-MRouteAgent.md`（首行 `STATUS: PASS`，§七为第二轮复检记录）。
-- ADR：`docs/adr/0130-多电脑-电脑绑定与电脑传输.md` 已同步「复检修订」（P0 远端不转发、无时限 `computer_deadline`、产物取回失败不清理远端、请求体上限、追加消息拒绝、握手分类、路径/workdir 收紧、读面接受 ADR 0044）。
+架构复检（规格 0137 / ADR 0137、0138、0139，2026-12-27）—— 第 1 轮，**PASS**。
 
-## 第一轮（FAIL）→ 主要问题均已修复
-1. **M1 产物取回失败仍 release 远端**：`computer_transport.py:696-711` 仅在 `fetch_err is None` 时 release 并记 `computer_released=True`；失败保留远端 `outputs/` 交 7 天清扫。测试 `test_output_fetch_failure_keeps_remote_workspace` 通过。
-2. **M2 `timeout_s: 0` 远端被默认时限覆盖**：远端任务 meta 记 `computer_deadline`（`null`=不限），`tasks.py:1774-1792` `_time_limit` 优先读取；控制器 `time_limit<=0` 取消 24h 轮询上限。测试 `test_remote_timeout_zero_is_unlimited_not_remote_default` 通过。
+## 复检范围与结论
 
-## 第二轮核对（次要项）
-- S2 `send_message` 对已绑定/远端任务抛 `TaskMessageError`（`tasks.py:1249-1256`，测试通过）；残余：尚在排队、未派发的绑定任务 meta 尚无 `computer_id`，追加消息仍会滞留（P1 范围，不阻塞）。
-- S3 握手 404/缺端点归 `incompatible`（`computer_transport.py:254-261`，测试通过）。
-- S4 请求体流式上限：JSON 1 MB、输入 50 MB（`computer_transport.py:928-943,1170`，测试通过）。
-- S5 `task_output_dir` 全匹配+拒 `.`/`..`、输入逐段 symlink 检查、拒根目录 workdir（`computers.py:113-127,456-460`、`computer_transport.py:126-139,353`，测试通过）。
-- S1 已裁定并写入 ADR：P0 远端不转发，多跳列 P1；**待产品同步规格 AC5（:295）与 QA 临时报告文本**（文档同步，不阻塞）。
-- S6 `GET /api/computers` 读面沿用 ADR 0044 接受现状并写入 ADR；A1–A5 维持已知限制/建议。
+- 对象：本轮全部改动面——`winproc.py` 黑窗旗标与 8 处启动点、`tasks.py` 合并轮内核（`merge_texts`/`_mergeable_session`/`_merge_queued`/`_drop_queued`/`withdraw`/`interrupt`/`_settle_next_turn`/`start()`）、`agent.py`+`skills.py` 的 `/skill` 合并挂载、`api.py::_decorate_task_view`、前端 `team.js`/`Chat.vue`/`ChatTurn.vue`/`i18n.js`/`modelPath.js`，以及追加的群会话 `updated_at` 排序修复（`db.py:1188-1194`、`tasks.py:2089-2096`、`db.py:738-750` 迁移）。
+- 对照：ADR 0137/0138/0139、规格 `docs/specs/0137-queue-prompt-team.md`、QA 逐票 PASS 报告、安全 PASS 报告。
+- 结论：实现与 ADR/规格逐条相符（含规格注明「以 ADR 为准」的 5 处偏离全部落地并被测试锁定）；无严重/主要问题；次要 1 条（规格 AC4-B1/B4 数字与轮换 1 次口径未回写）、建议 4 条（caller 属性白名单、合并块上限、emit 每事件 team_id 查询、`skills.py` 平台判定一致性）、信息 2 条（AC1-W6 实机人工确认、后端未部署/未提交），均不阻塞。
+- 详报：`docs/architecture/architecture-review-MRouteAgent.md`（本报告首行 STATUS: PASS）。
 
-## 实跑（本轮）
-- `tests/test_computers.py test_computer_transport.py test_computer_files.py test_tasks_remote.py` → **23 passed**（42.21s）
-- `tests/test_tasks.py test_task_agent.py test_task_messages.py test_team.py` → **118 passed**（103.53s）
-- 工程师报告全量 1082 passed/3 skipped、前端 205 + build、desktop 62 未重跑（未见相反证据）；`downstream.py`/依赖文件未改。
+## 实测
 
-下一步：交产品经理登记验收与发布（发布前请同步规格 AC5 与 QA 文本到 ADR 0130 复检修订口径）。
+- `pytest tests/test_team.py tests/test_sessions.py tests/test_merge_turn.py tests/test_winproc.py -q` → 140 passed（本人复检实跑）。
+- 引用 QA：`pytest tests -q` 1134 passed/3 skipped；`pytest desktop/tests -q` 62 passed；`npm test` 216 passed；`npm run build` 成功。
+
+三路检查（测试、安全、架构）全部 PASS，进入验收与发布。
+
+---
+
+## 复检二记录（2026-12-27，追加项「群会话排不到最前」）
+
+安全工程师针对该修复做了复检二并维持 PASS（`docs/security/security-report-MRouteAgent.md` §五）：`db.py:1183-1196`、`tasks.py:2091-2096`、`db.py:741-749` 全参数化、无外部输入、回填幂等，无新增安全发现。本报告第一轮已将该修复纳入 §一「第 4 项（模型显示统一 + 群会话排序修复）」逐条核对（含线上回填实测与 2 条新测试），本轮无新发现、无需改动结论：**架构复检维持 PASS**。
+
+本轮实跑复核：`pytest tests/test_team.py tests/test_sessions.py -q` → 107 passed（两条新用例在内）。

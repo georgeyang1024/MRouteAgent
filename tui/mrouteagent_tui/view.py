@@ -481,7 +481,17 @@ def activity_detail(item: dict, peek: dict | None = None, now: float | None = No
                 if peek.get("truncated") else ""
             lines += [f"输出{note}：", peek.get("output") or "（没有输出）"]
         return "\n".join(lines)
-    models = " → ".join(item.get("models") or []) or "—"
+    # 模型显示口径（2026-12-27）：轮换 1 次（前后两个模型）只显示「开始 → 最终」，
+    # 轮换 ≥2 次显示「开始模型 → 轮换 N 次 → 最终模型」，单个模型原样显示
+    labels = [str(m) for m in (item.get("models") or []) if m]
+    if not labels:
+        models = "—"
+    elif len(labels) == 1:
+        models = labels[0]
+    elif len(labels) == 2:
+        models = f"{labels[0]} → {labels[-1]}"
+    else:
+        models = f"{labels[0]} → 轮换 {len(labels) - 1} 次 → {labels[-1]}"
     when = (f"已运行 {_span(now - item['started_at'])}" if item.get("started_at")
             else f"提交于 {_clock(item.get('created_at'))}")
     return "\n".join([head, f"模型：{models} · {when}", "指令：", item.get("instruction") or item.get("title") or ""])

@@ -6,7 +6,8 @@
 // (the streamed reply and thinking line), RunClock, RelTime.
 import { computed, reactive } from 'vue'
 import { t } from '../i18n'
-import { fmtContext, fmtDuration, fmtSpeed, groupModelEvents, modelSwitchSummary, prettyArgs, taskDuration, turnText } from '../util'
+import { fmtContext, fmtDuration, fmtSpeed, fmtStamp, groupModelEvents, modelSwitchSummary, prettyArgs, taskDuration, turnText } from '../util'
+import { mergedEntries } from '../team'
 import { taskImages } from '../images'
 import { onReplyMenu } from '../copyMenu'
 import ImageThumb from './ImageThumb.vue'
@@ -20,6 +21,7 @@ import UiIcon from './UiIcon.vue'
 const props = defineProps({
   turn: Object, // { task, rows, running }
   live: Object, // the chat's streamed-text store, passed through to LiveTail
+  mentions: { type: Object, default: null }, // 群里 @ 点名的渲染表（mentionLookup），透传给气泡与 LiveTail
 })
 const emit = defineEmits(['diff'])
 
@@ -38,6 +40,11 @@ function onToggle(id, e) {
 
 // A finished turn's duration needs no clock.
 const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000)
+// 合并轮（ADR 0138）：用户气泡按 task.merged_from 拆成 N 条子行分别渲染，
+// 不把 <queued-messages> 内部标记露给用户；缺失或坏数据回退为 instruction 原文。
+const merged = computed(() => mergedEntries(props.turn.task))
+const MERGED_SOURCES = { panel: 'mergedSource.panel', schedule: 'mergedSource.schedule', delivery: 'mergedSource.delivery' }
+const mergedSource = (caller) => (MERGED_SOURCES[caller] ? t(MERGED_SOURCES[caller]) : caller)
 </script>
 
 <template>
@@ -46,7 +53,16 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
       <div v-if="images.length" class="thumbs">
         <ImageThumb v-for="(im, i) in images" :key="i + im.id" v-bind="im" />
       </div>
-      <MarkdownView :text="turnText(turn.task)" />
+      <template v-if="merged">
+        <div v-for="e in merged" :key="e.index" class="merged-item">
+          <div class="merged-head">
+            <span v-if="mergedSource(e.caller)" class="merged-source">{{ mergedSource(e.caller) }}</span>
+            <span class="merged-time" :title="fmtStamp(e.created_at)">{{ fmtStamp(e.created_at) }}</span>
+          </div>
+          <MarkdownView :text="e.text" :mentions="mentions" />
+        </div>
+      </template>
+      <MarkdownView v-else :text="turnText(turn.task)" :mentions="mentions" />
     </div>
     <div class="trace">
       <!-- 本轮跑在哪个 agent 下（ADR 0116）：主 agent 是空串，不显示 -->
@@ -108,7 +124,7 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
             <pre>{{ ev.data.reasoning }}</pre>
           </details>
           <!-- Some models put only newlines before a tool call: no words, no bubble (as the TUI does). -->
-          <div v-if="ev.data.content?.trim()" class="bubble assistant" @contextmenu="onReplyMenu($event, () => ev.data.content)"><MarkdownView :text="ev.data.content" /></div>
+          <div v-if="ev.data.content?.trim()" class="bubble assistant" @contextmenu="onReplyMenu($event, () => ev.data.content)"><MarkdownView :text="ev.data.content" :mentions="mentions" /></div>
           <template v-for="call in ev.calls" :key="call.id">
           <details class="tool" :class="{ bad: call.result?.is_error }" @toggle="onToggle(call.id, $event)">
             <summary>
@@ -146,7 +162,7 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
           </div>
         </div>
       </template>
-      <LiveTail :live="live" :task="turn.task" :running="turn.running" />
+      <LiveTail :live="live" :task="turn.task" :running="turn.running" :mentions="mentions" />
     </div>
     <div v-if="!turn.running" class="turn-foot" :class="{ bad: turn.task.status === 'failed' || (['over_limit', 'timeout'].includes(turn.task.status) && !turn.task.result) }">
       <StatusBadge v-if="turn.task.status !== 'succeeded'" :status="turn.task.status" />

@@ -2306,6 +2306,13 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def _decorate_task_view(task: dict) -> dict:
         """Add the computer view and returned-output download links (ADR 0130)."""
         meta = _task_meta_of(task)
+        # 合并轮（ADR 0138）：把 meta.merged_from 解析成结构化字段给前端，
+        # 缺失或坏数据给 []，前端不再自己 parse meta 字符串。
+        required = ("index", "id", "caller", "created_at", "text")
+        raw = meta.get("merged_from")
+        entries = raw if isinstance(raw, list) else []
+        task["merged_from"] = [dict(e) for e in entries
+                               if isinstance(e, dict) and all(k in e for k in required)]
         task["computer"] = computers.task_computer_view(db, meta)
         task["remote_task_id"] = str(meta.get("remote_task_id") or "")
         task["computer_hop"] = int(meta.get("computer_hop") or 0)

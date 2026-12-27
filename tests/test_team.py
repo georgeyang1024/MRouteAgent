@@ -154,6 +154,61 @@ def test_team_session_list_shows_member_working_status(client, work):
     assert row_in_list()["status"] != "running"
 
 
+def test_team_activity_puts_the_group_first_in_the_session_list(client, work):
+    """群活动把群会话顶到会话列表前面（2026-12-27）：群时间线有新消息、成员轮有动静时
+    群容器的 updated_at 跟着更新；它此前一直停在建群时间，列表里排不到最前。"""
+    gid, _members = team(client, work)
+    # 先让一条更新的普通对话排第一
+    other = client.post("/api/sessions", json={"cwd": str(work)}).json()
+    client.fake.scripts["m"] = [sse("普通回复"), sse("群里回复")]
+    got = client.post(f"/api/sessions/{other['id']}/messages", json={"text": "普通对话"}).json()
+    wait_task(client, got["task_id"])
+    ids = [x["id"] for x in client.get("/api/sessions").json()["items"]]
+    assert ids[0] == other["id"]
+
+    def group_row():
+        return next(x for x in client.get("/api/sessions").json()["items"] if x["id"] == gid)
+
+    created = group_row()["updated_at"]
+    # 人在群里发一条：群会话立刻排到最前面，updated_at 不早于群时间线最后一条
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "群里说话"}).json()["task_id"]
+    wait_task(client, sent)
+    assert client.get("/api/sessions").json()["items"][0]["id"] == gid
+    after = group_row()
+    assert after["updated_at"] > created
+    assert after["updated_at"] >= timeline(client, gid)[-1]["created_at"]
+
+
+def test_migration_bumps_stale_team_session_updated_at(tmp_path):
+    import sqlite3
+
+    from mrouteagent.db import Database
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL,
+          source TEXT NOT NULL, caller TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
+          model_id INTEGER, auto_order TEXT, last_model_id INTEGER, marker TEXT NOT NULL DEFAULT '',
+          flag TEXT NOT NULL DEFAULT '', ext_source TEXT NOT NULL DEFAULT '', ext_conversation TEXT NOT NULL DEFAULT '',
+          options TEXT NOT NULL DEFAULT '{}', messages TEXT NOT NULL DEFAULT '[]',
+          created_at REAL NOT NULL, updated_at REAL NOT NULL, deleted_at REAL);
+        INSERT INTO sessions(id, title, cwd, source, created_at, updated_at)
+          VALUES('g1', '群', '/r', 'team', 100, 100);
+        INSERT INTO sessions(id, title, cwd, source, created_at, updated_at)
+          VALUES('m1', '普通', '/r', 'chat', 100, 100);
+        CREATE TABLE team_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'user', speaker TEXT NOT NULL DEFAULT '',
+          task_id TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+        INSERT INTO team_messages(group_id, kind, created_at) VALUES('g1', 'user', 150);
+    """)
+    con.close()
+    db = Database(path)
+    assert db.one("SELECT updated_at FROM sessions WHERE id = 'g1'")["updated_at"] == 150
+    assert db.one("SELECT updated_at FROM sessions WHERE id = 'm1'")["updated_at"] == 100
+    db.close()
+
+
 def test_team_message_runs_in_the_general_member_and_the_reply_flows_back(client, work):
     """票 03 的主链路：无有效点名（含无效 @）的消息投给通用成员会话跑一轮，
     轮次终态的最终回复写回群时间线；@ 原样保留不剔除。
@@ -1502,7 +1557,8 @@ def test_cancelled_member_turn_carries_status_for_the_badge(client, work):
 
 def test_member_mode_has_no_subagent_tools_and_prompts_team_mentions(client, work):
     """成员会话是 team_member 模式：即使 agent 开了 subagents 也拿不到子智能体工具；
-    提示词追加 <agent_team>；普通会话仍保留子智能体工具。"""
+    提示词的 <mode> 段就是团队协作段（不再是 chat 段，也没有 <agent_team>）；
+    普通会话仍保留子智能体工具。"""
     (work / ".agents" / "agents" / "a1.yaml").write_text(
         "description: 测试 agent\nsubagents: true\n", encoding="utf-8")
     gid, members = team(client, work)
@@ -1517,9 +1573,12 @@ def test_member_mode_has_no_subagent_tools_and_prompts_team_mentions(client, wor
         assert view["mode"] == "team_member"
         info = client.get(f"/api/sessions/{mid}/info").json()
         assert not any(t.startswith("mcp__mrouteagent__") for t in info["tools"]), info["tools"]
-        assert "<agent_team>" in info["system_prompt"]
-        assert "@b2" in info["system_prompt"] and "@main" in info["system_prompt"]
-        assert "<parallel_tasks>" not in info["system_prompt"]
+        prompt = info["system_prompt"]
+        assert "<mode>" in prompt and "Mode: team member" in prompt and "</mode>" in prompt
+        assert "Your teammates:" in prompt and "@b2" in prompt and "@main" in prompt
+        assert "A person is talking with you in a chat panel" not in prompt
+        assert "<agent_team>" not in prompt
+        assert "<parallel_tasks>" not in prompt
 
     # 实际一轮发给模型的工具与提示词同样收口
     client.fake.scripts["m"] = [sse("好的")]
@@ -1528,21 +1587,26 @@ def test_member_mode_has_no_subagent_tools_and_prompts_team_mentions(client, wor
     req = client.fake.requests[-1]
     names = [t["function"]["name"] for t in req.get("tools", [])]
     assert "mcp__mrouteagent__submit_tasks" not in names
-    assert "<agent_team>" in req["messages"][0]["content"]
-    assert "<parallel_tasks>" not in req["messages"][0]["content"]
+    system = req["messages"][0]["content"]
+    assert "Mode: team member" in system and "Your teammates:" in system
+    assert "<agent_team>" not in system
+    assert "<parallel_tasks>" not in system
 
 
 def test_team_members_use_the_yaml_display_name_for_lists_and_mentions(client, work):
-    """agent YAML 的 name 是显示名：成员清单带 display_name，@显示名 能路由到该成员，
-    成员提示词也按显示名列出成员；内部 speaker 与任务仍记 agent 名。"""
+    """agent YAML 的 name 是显示名：成员清单带 display_name，@显示名 能路由到该成员；
+    成员提示词按 agent 名（YAML 文件名）点名，显示名只放括号里给人看（2026-12-27），
+    内部 speaker 与任务仍记 agent 名。"""
     (work / ".agents" / "agents" / "a1.yaml").write_text(
         "name: 数据分析师\ndescription: 测试 agent\n", encoding="utf-8")
     client.fake.scripts["m"] = [sse("收到")]
     gid, members = team(client, work)
     assert members["a1"]["name"] == "a1" and members["a1"]["display_name"] == "数据分析师"
-    # 成员提示词按显示名列成员（带空格的显示名退回 agent 名）
+    # 成员提示词按 agent 名点名、显示名只在括号里（带空格的显示名不列）；@显示名 仍能路由
     info = client.get(f"/api/sessions/{members['a1']['session_id']}/info").json()
-    assert "@数据分析师" in info["system_prompt"] and "@b2" in info["system_prompt"]
+    assert "@a1(数据分析师)" in info["system_prompt"] and "@b2" in info["system_prompt"]
+    assert "@数据分析师" not in info["system_prompt"]
+    assert "by their @id" in info["system_prompt"]
     sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@数据分析师 请开始"}).json()
     task = wait_task(client, sent["task_id"])
     assert task["session_id"] == members["a1"]["session_id"] and task["status"] == "succeeded"
@@ -1618,23 +1682,84 @@ def test_agent_reply_self_or_invalid_mentions_do_not_route(client, work):
 
 
 def test_agent_mentions_stop_after_max_hops_loop_guard(client, work):
-    """A/B 互 @：自动接力到第 3 跳为止，不无限循环。"""
+    """A/B 互 @：识别到循环后停止自动接力，显示提示并交给通用 agent 给出结论。"""
     gid, members = team(client, work)
     client.fake.scripts["m"] = [
-        sse("@b2 ping1"), sse("@a1 ping2"), sse("@b2 ping3"), sse("@a1 ping4")]
+        sse("@b2 ping1"), sse("@a1 ping2"), sse("@b2 ping3"), sse("@a1 ping4"),
+        sse("互聊已停止，结论如下")]
     sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 开始互聊"}).json()
+    assert wait_task(client, sent["task_id"])["status"] == "succeeded"
+    wait_for(lambda: len(timeline(client, gid)) == 7, timeout=15)
+    wait_for(lambda: not client.state.db.team_unfinished_tasks(gid), timeout=15)
+    time.sleep(0.2)
+    items = timeline(client, gid)
+    assert [(i["kind"], i["speaker"]) for i in items] == [
+        ("user", ""), ("reply", "a1"), ("reply", "b2"), ("reply", "a1"),
+        ("reply", "b2"), ("notice", "b2"), ("reply", "")]
+    assert "接力已停止" in items[5]["text"] and "互 @ 循环" in items[5]["text"]
+    assert items[6]["text"] == "互聊已停止，结论如下"
+    hops = [json.loads(client.state.db.get_task(i["task_id"])["meta"] or "{}").get("team_hop", 0)
+            for i in items[1:5]]
+    assert hops == [0, 1, 2, 3]
+    wrap = client.state.db.get_task(items[6]["task_id"])
+    assert json.loads(wrap["meta"] or "{}").get("team_wrap_up") is True
+    assert client.state.db.team_jobs_for_group(gid) == []
+
+
+def test_agent_mentions_hop_full_shows_notice_and_general_conclusion(client, work, monkeypatch):
+    """接力到 hop 上限：显示停止提示，并由通用 agent 给出收尾结论（收尾轮不再接力）。"""
+    from mrouteagent import tasks as tasks_mod
+    monkeypatch.setattr(tasks_mod, "TEAM_MENTION_MAX_HOPS", 1)
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [
+        sse("请 @b2 复核"), sse("请 @a1 确认"), sse("通用结论：已完成复核，待确认一项")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 开始"}).json()
     assert wait_task(client, sent["task_id"])["status"] == "succeeded"
     wait_for(lambda: len(timeline(client, gid)) == 5, timeout=15)
     wait_for(lambda: not client.state.db.team_unfinished_tasks(gid), timeout=15)
     time.sleep(0.2)
     items = timeline(client, gid)
-    assert len(items) == 5
     assert [(i["kind"], i["speaker"]) for i in items] == [
-        ("user", ""), ("reply", "a1"), ("reply", "b2"), ("reply", "a1"), ("reply", "b2")]
+        ("user", ""), ("reply", "a1"), ("reply", "b2"), ("notice", "b2"), ("reply", "")]
+    notice = items[3]
+    assert "已达接力上限（1 跳）" in notice["text"] and "@a1" in notice["text"]
+    assert "通用Agent" in notice["text"]
+    general_task = client.state.db.get_task(items[4]["task_id"])
+    assert general_task["session_id"] == members[""]["session_id"]
+    assert general_task["result"] == "通用结论：已完成复核，待确认一项"
+    meta = json.loads(general_task["meta"] or "{}")
+    assert meta.get("team_wrap_up") is True
+    assert "接力已停止" in general_task["instruction"] and "@a1" in general_task["instruction"]
+    # a1 没有被再次派发：一轮 a1、一轮 b2、一轮通用 agent 收尾
+    assert len(client.fake.requests) == 3
+
+
+def test_agent_reply_mentions_relay_past_three_hops_without_loop(client, work):
+    """成员回复 @ 的自动接力不再按固定 3 跳截断（ADR 0124 2026-12-27 修订）：
+    a1→b2→a1→c3→a1 这种正常回访要能继续接力。"""
+    (work / ".agents" / "agents" / "c3.yaml").write_text(
+        "description: 第三个测试 agent\n", encoding="utf-8")
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [
+        sse("请 @b2 复核"),
+        sse("请 @a1 确认"),
+        sse("请 @c3 汇总"),
+        sse("请 @a1 验收"),
+        sse("验收完成"),
+    ]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 开始"}).json()
+    assert wait_task(client, sent["task_id"])["status"] == "succeeded"
+    wait_for(lambda: len(timeline(client, gid)) == 6, timeout=20)
+    wait_for(lambda: not client.state.db.team_unfinished_tasks(gid), timeout=20)
+    items = timeline(client, gid)
+    assert [(i["kind"], i["speaker"]) for i in items] == [
+        ("user", ""), ("reply", "a1"), ("reply", "b2"), ("reply", "a1"),
+        ("reply", "c3"), ("reply", "a1")]
     hops = [json.loads(client.state.db.get_task(i["task_id"])["meta"] or "{}").get("team_hop", 0)
             for i in items[1:]]
-    assert hops == [0, 1, 2, 3]
-    assert client.state.db.team_jobs_for_group(gid) == []
+    assert hops == [0, 1, 2, 3, 4]
+    last = wait_task(client, items[-1]["task_id"])
+    assert last["result"] == "验收完成"
 
 
 def test_direct_member_chat_reply_mention_routes_into_team(client, work):

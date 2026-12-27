@@ -4,7 +4,7 @@
 // or a broken agent is shown.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MAIN_AGENT_NAME, agentQuery, filterAgents, completionList, applyAgent, applyMention, mentionList,
+import { MAIN_AGENT_NAME, agentQuery, filterAgents, completionList, applyAgent, applyMention, mentionList, mentionTarget,
   chipName, chipText, chipTitle, agentModelText } from '../src/agentComplete.js'
 
 const agents = [
@@ -84,7 +84,7 @@ test('the team mention list is general first, members with icon, broken ones dis
   assert.deepEqual(filterAgents(list, 'writer').map((a) => a.name), ['writer'])
   assert.deepEqual(filterAgents(list, '通').map((a) => a.name), [MAIN_AGENT_NAME])
   assert.deepEqual(mentionList(null).map((a) => a.name), [MAIN_AGENT_NAME])
-  assert.equal(mentionList([{ agent: 'w', status: 'ok' }])[0].label, '通用 agent') // 默认中文文案
+  assert.equal(mentionList([{ agent: 'w', status: 'ok' }])[0].label, '通用Agent') // 默认中文文案
 })
 
 test('display_name (YAML name) is shown while the agent key stays the identity', () => {
@@ -93,11 +93,14 @@ test('display_name (YAML name) is shown while the agent key stays the identity',
   const list = mentionList([{ agent: 'a1', name: 'a1', display_name: '数据分析师', icon: '📊', status: 'ok' }], {})
   assert.equal(list[1].name, 'a1')
   assert.equal(list[1].label, '数据分析师')
-  assert.equal(list[1].mention, '数据分析师')
+  // 2026-12-27：@ 点名词固定用 agent 名（YAML 文件名），显示名只用于列表标签与气泡渲染
+  assert.equal(list[1].mention, 'a1')
   assert.equal(filterAgents(list, '数据')[0].name, 'a1')
-  // 带空格或保留名 main 的显示名不能当一个 @ 词点名：退回 agent 名
   assert.equal(mentionList([{ agent: 'a2', display_name: 'Data Analyst', status: 'ok' }], {})[1].mention, 'a2')
   assert.equal(mentionList([{ agent: 'a3', display_name: 'main', status: 'ok' }], {})[1].mention, 'a3')
+  // 通用成员的点名地址固定是 @main
+  assert.equal(mentionTarget({ agent: '' }), MAIN_AGENT_NAME)
+  assert.equal(mentionTarget({ agent: 'a1', display_name: '数据分析师' }), 'a1')
 })
 
 test('a long name is cut with an ellipsis for the chip', () => {

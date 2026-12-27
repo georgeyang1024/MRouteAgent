@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { MAIN_AGENT_NAME } from '../src/agentComplete.js'
-import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mentionList, mergeSessions, mergeTeamMessages, teamAfter,
+import { emptyTeamStreamState, hasUsableAgent, isTeamChoice, isTeamSession, memberTimeline, mentionList, mentionLookup, mentionText, mergeSessions, mergeTeamMessages, mergedEntries, teamAfter,
   teamCreateBody, teamMemberEntries, teamMemberSession, teamOptions, teamQueueView, teamRows, teamRunByMessage,
   teamRunTailText, teamRunThinkingText, teamRunningMembers, teamStreamApply, teamSummaryView, teamTaskMessageId,
   teamTracePaths, teamTraceResult, teamTraceView, TEAM_VALUE } from '../src/team.js'
@@ -22,6 +22,30 @@ test('the new-chat dropdown starts with the team, then general and every agent',
   assert.equal(isTeamChoice(options[0].name), true)
   assert.equal(isTeamChoice(''), false)
   assert.equal(isTeamChoice('writer'), false)
+})
+
+test('the team entry is left out when the folder has no usable custom agent (ADR 0139)', () => {
+  assert.deepEqual(teamOptions(agents, '👥 agent团队', false), agents)
+  assert.equal(teamOptions(agents, '👥 agent团队', true)[0].name, TEAM_VALUE)
+  assert.equal(teamOptions([], 'x', false).length, 0)
+  assert.equal(teamOptions([], 'x')[0].name, TEAM_VALUE) // 缺省仍插，旧调用兼容
+  // 有可用自定义 agent：至少一条 ok===true（坏 YAML 的 ok=false 不算）
+  assert.equal(hasUsableAgent([{ name: 'bad', ok: false }, { name: 'good', ok: true }]), true)
+  assert.equal(hasUsableAgent([{ name: 'bad', ok: false }]), false)
+  assert.equal(hasUsableAgent([]), false)
+  assert.equal(hasUsableAgent(null), false)
+  assert.equal(hasUsableAgent([null, {}, { ok: 'true' }]), false)
+})
+
+test('merged turn entries are validated and sorted by index (ADR 0138)', () => {
+  const ok = (i, text, caller = 'panel') => ({ index: i, id: 'rcpt_' + i, caller, created_at: 1000 + i, text })
+  const task = { merged_from: [ok(2, 'second', 'schedule'), ok(1, 'first')] }
+  assert.deepEqual(mergedEntries(task).map((e) => [e.index, e.text]), [[1, 'first'], [2, 'second']])
+  // 缺字段、空文本、非正整数 index、类型不对：整体回退（null）
+  for (const bad of [undefined, [], 'x', [null], [ok(0, 't')], [ok(1.5, 't')], [ok(1, '')], [{ ...ok(1, 't'), caller: undefined }],
+    [{ ...ok(1, 't'), id: '' }], [{ ...ok(1, 't'), created_at: 'x' }], [{ ...ok(1, 't'), text: 1 }]]) {
+    assert.equal(mergedEntries({ merged_from: bad }), null, JSON.stringify(bad))
+  }
 })
 
 test('teamCreateBody sends team:true, removes agent and keeps model/switches/limits', () => {
@@ -98,7 +122,7 @@ test('teamRows names general and member replies, and leaves user messages unname
 test('a reply bubble carries one meta line (duration, model, tools) from its task row', () => {
   const reply = (task) => teamRows([{ id: 5, kind: 'reply', speaker: '', text: 'x', task }], [], [])[0]
   assert.deepEqual(reply({ started_at: 100, finished_at: 103.5, models: '["fake/m"]', tool_calls: 2 }).meta,
-    { seconds: 3.5, model: 'fake/m', tools: 2 })
+    { seconds: 3.5, model: { start: 'fake/m', end: 'fake/m', switches: 0, all: 'fake/m' }, tools: 2 })
   // 轮次没跑完或已被清理：没有这一行，不编数字
   assert.equal(reply(null).meta, null)
   assert.equal(reply({ started_at: 100, finished_at: null, models: '[]', tool_calls: 0 }).meta, null)
@@ -107,9 +131,10 @@ test('a reply bubble carries one meta line (duration, model, tools) from its tas
     task: { started_at: 1, finished_at: 2, models: '[]', tool_calls: 1 } }], [], [])[0]
   assert.equal(notice.meta, null)
   assert.deepEqual(reply({ started_at: 1, finished_at: 2, models: 'oops', tool_calls: 1 }).meta,
-    { seconds: 1, model: '', tools: 1 })
-  // 多个模型标签（failover）都列出来
-  assert.equal(reply({ started_at: 1, finished_at: 2, models: '["a","b"]', tool_calls: 0 }).meta.model, 'a, b')
+    { seconds: 1, model: null, tools: 1 })
+  // 多个模型（failover）：只显示开始模型 → 轮换 N 次 → 最终模型（2026-12-27）
+  assert.deepEqual(reply({ started_at: 1, finished_at: 2, models: '["a","b","c","d","e"]', tool_calls: 0 }).meta.model,
+    { start: 'a', end: 'e', switches: 4, all: 'a → b → c → d → e' })
 })
 
 test('member entries link every team member to its own chat session, in build order', () => {
@@ -307,7 +332,34 @@ test('member display_name is shown in rows, entries and queue mentions', () => {
   assert.equal(teamMemberEntries(members, { general: '通用' })[1].name, '数据分析师')
   const queue = teamQueueView({ queue: [{ id: 3, text: '@analyst 来', mentions: ['analyst'], status: 'queued' }] },
     members, { general: '通用' })
-  assert.deepEqual(queue[0].mentions, ['数据分析师'])
+  // 2026-12-27：点名标记显示 @显示名(id)，id 是 agent 名（YAML 文件名）
+  assert.deepEqual(queue[0].mentions, ['数据分析师(analyst)'])
+})
+
+test('mentionText shows @display(id) and leaves out a missing display name', () => {
+  assert.equal(mentionText('analyst', '数据分析师'), '数据分析师(analyst)')
+  assert.equal(mentionText('writer', 'writer'), 'writer')
+  assert.equal(mentionText('writer', ''), 'writer')
+  assert.equal(mentionText('', '通用 agent'), '通用 agent(main)')
+  assert.equal(mentionText('', ''), 'main')
+})
+
+test('mentionLookup maps @id (and legacy display names) to a clickable member entry', () => {
+  const members = [
+    { session_id: 'g0', agent: '', icon: '🤖' },
+    { session_id: 's1', agent: 'analyst', name: 'analyst', display_name: '数据分析师', icon: '📊' },
+    { session_id: 's2', agent: 'writer', name: 'writer', display_name: '码字 的', icon: '📝' },
+  ]
+  const map = mentionLookup(members, { general: '通用 agent' })
+  assert.deepEqual(map.analyst, { agent: 'analyst', name: '数据分析师', href: '#/chat/s1' })
+  assert.deepEqual(map['数据分析师'], map.analyst) // 旧消息里的中文点名也认
+  assert.deepEqual(map.main, { agent: 'main', name: '通用 agent', href: '#/chat/g0' })
+  assert.deepEqual(map.writer, { agent: 'writer', name: '码字 的', href: '#/chat/s2' })
+  assert.equal(map['码字 的'], undefined) // 带空格的显示名不是一个 @ 词
+  assert.deepEqual(mentionLookup([], { general: '通用 agent' }), {})
+  assert.deepEqual(mentionLookup(null), {})
+  // 成员表还没拉到时没有 href，也不该让别的名字撞掉已有的 agent 名
+  assert.deepEqual(mentionLookup([{ agent: 'x' }, { agent: 'y', display_name: 'x' }]).x.agent, 'x')
 })
 
 // -- 票 06：停止与队列控制 ---------------------------------------------------
@@ -324,7 +376,7 @@ test('teamQueueView names @ mentions and keeps the pending message ids for withd
   ] }
   const items = teamQueueView(state, members)
   assert.equal(items.length, 1) // 正在跑的那条不进排队卡，它收进时间线的消息条目
-  assert.deepEqual(items[0].mentions, ['📝 writer', 'main'])
+  assert.deepEqual(items[0].mentions, ['📝 writer(writer)', 'main'])
   assert.equal(items[0].id, 7) // 撤回/插话按群消息 id，不按成员回执
   assert.equal(items[0].status, 'queued')
   assert.equal(items[0].relay, true)
