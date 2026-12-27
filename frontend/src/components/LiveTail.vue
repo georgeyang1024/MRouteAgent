@@ -14,6 +14,7 @@ const props = defineProps({
   live: Object, // task id -> { content, reasoning }: the chat's reactive store of streamed text
   task: Object,
   running: Boolean,
+  mentions: { type: Object, default: null }, // 群里 @ 点名的渲染表（mentionLookup）
 })
 const cur = computed(() => props.live[props.task.id])
 
@@ -37,7 +38,7 @@ const thinking = computed(() => {
     <span class="thinking-tag"><UiIcon name="brain" :size="13" /> {{ t('detail.thinkingNow') }}</span>
     <span class="thinking-line">{{ thinking }}</span>
   </div>
-  <div v-if="cur?.content?.trim()" class="bubble assistant" @contextmenu="onReplyMenu($event, () => cur?.content || '')"><MarkdownView :text="cur.content" /><span class="cursor">▍</span></div>
+  <div v-if="cur?.content?.trim()" class="bubble assistant" @contextmenu="onReplyMenu($event, () => cur?.content || '')"><MarkdownView :text="cur.content" :mentions="mentions" /><span class="cursor">▍</span></div>
   <div v-else-if="running" class="note">
     <StatusBadge :status="task.status" />
     <span v-if="task.queue_position"> {{ t('detail.queuePosition', { n: task.queue_position }) }}</span>

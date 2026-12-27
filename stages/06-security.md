@@ -1,13 +1,14 @@
 STATUS: PASS
 
-# 06 安全复检（多电脑 / ADR 0130）
+# 阶段 06 · 安全复检
 
-- 复检人：安全工程师 · 日期 2026-12-20 · 分支 `feat/computers`
-- 报告：`docs/security/security-report-MRouteAgent.md`（首行 STATUS: PASS）
-- 结论：**PASS**。ADR 0130 / 规格 0130 的安全约束逐条核对落实（凭据门 `ComputerGate`、电脑专用令牌、Origin 一律 403、令牌只写不读、防环/自指、`downstream.py` 防绕回闸未动、值守钳制、文件通道路径/符号链接/sha256/限额、失败不回退、公网 http 警告、前端无 XSS 新增面）。
-- 实跑证据：`pytest tests/test_computers.py tests/test_computer_transport.py tests/test_computer_files.py tests/test_tasks_remote.py tests/test_tokens.py -q` → 31 passed。
-- 发现：0 高危 / 0 中危 / 4 低危（均不阻塞，已在报告给修复建议）：
-  - L1 远端输入上传/提交请求体无预读上限（chunked 场景，受电脑令牌信任级别限制）；
-  - L2 `GET /api/computers` 读面无令牌会暴露已登记电脑清单（与 ADR 0044 读面策略一致，属新增暴露面，建议后续拆票）；
-  - L3 `task_output_dir` task_id 正则未锚定结尾（当前不可达，补 `\Z`）；
-  - L4 `prepare_inputs` 只检查末段符号链接，建议逐组件检查。
+- 结论：**PASS**——本轮 0137 改动面（winproc 黑窗旗标、合并轮内核、/skill 合并挂载、merged_from 暴露、前端四件套与 modelPath）未发现高危/中危安全问题。
+- 报告：`docs/security/security-report-MRouteAgent.md`（首行 STATUS: PASS，含检查项逐条结论、grep 证据与实跑输出）。
+- 关键证据：
+  - XSS 面：`ChatTurn.vue` 合并子行走 `MarkdownView`（`md.js` 先全量转义 + `safeUrl` 白名单 + `rel="noopener noreferrer"`），插值渲染徽标/时间；无新增 `v-html`。
+  - 提示词面：`tasks.py::merge_texts` 与 ADR 0138 §3 一致——只中和 `</queued-message(s)>` 闭合标签，原文逐字保留，`merged_from[].text` 存未转义原文仅作界面数据。
+  - 注入/鉴权/密钥/依赖：SQL 全参数化、写端点保留 token 鉴权（`api.py:620-623`）、无写死密钥、无新依赖（`pyproject.toml`/`package-lock` 未动）。
+  - 实跑 `pytest tests/test_winproc.py tests/test_merge_turn.py -q` → 33 passed。
+- 低危/信息项（非阻塞，已列入报告 §二）：①`body.caller` 未做枚举/长度校验，可拼入合并块属性并伪装来源（既有行为，建议枚举校验）；②合并块无条数/字节上限（建议 ADR 0138 补边界说明）；③`skills.py:324` 用 `sys.platform` 而非 `IS_WINDOWS`（一致性差异）。
+- 遗留：AC1-W6 Windows 实机黑窗需人工确认（WSL 无法代验）。
+- **复检二（2026-12-27）**：追加修复「群会话 `updated_at` 不随群消息/成员轮更新导致排不到最前」（`db.py::add_team_message`、`tasks.py::_publish` status 分支、`_migrate` 启动回填）重新复检——三处 SQL 全参数化、无外部可控输入进入命令/路径、回填 `MAX(updated_at,…)` 幂等；实跑 `pytest tests/test_team.py tests/test_sessions.py -q` → 107 passed（含两条新用例）。无新增安全发现，维持 **PASS**（详见报告 §五）。

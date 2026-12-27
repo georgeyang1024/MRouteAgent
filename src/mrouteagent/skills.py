@@ -18,8 +18,10 @@ from __future__ import annotations
 import math
 import os
 import re
+import sys
 
 from .defaults import COMPACTION_THRESHOLD_MAX, COMPACTION_THRESHOLD_MIN
+from .winproc import hidden_creationflags
 
 SKILL_DIRS = (os.path.join(".claude", "skills"), os.path.join(".agents", "skills"))
 SKILL_FILE = "SKILL.md"
@@ -319,6 +321,7 @@ def install_system_skill(source: str, value: str) -> list[str]:
         proc = subprocess.run(
             ["git", "clone", "--depth", "1", value, str(target)],
             capture_output=True, text=True,
+            **({"creationflags": hidden_creationflags()} if sys.platform == "win32" else {}),
         )
         if proc.returncode != 0:
             raise ValueError(proc.stderr.strip() or "git clone failed")
@@ -505,6 +508,22 @@ def mentioned(text: str, found: list[dict]) -> list[dict]:
     return [skill for skill in found if skill["name"] == m.group(1)]
 
 
+def _skill_pool(cwd: str, opts2: dict, system_off: set[str] | list[str] | None) -> list[dict]:
+    """The skills a message in this session may name: the cached pool when the
+    switches have one, else a fresh discovery, with the switched-off ones out."""
+    cached = cached_skills(opts2)
+    if cached is not None:
+        return _drop_system_off([s for s in cached if (not s.get("system") or opts2["system"])], system_off)
+    return discover(cwd, opts2["system"], system_off=system_off)
+
+
+def _requested_skills_wrap(blocks: list[str]) -> str:
+    return ("<requested_skills>\n"
+            "The message above starts with a slash command that names a skill. Its instructions follow "
+            "in full: follow them for this request; the rest of the message is what to apply them to. "
+            "It is loaded already, so do not load it again.\n\n" + "\n\n".join(blocks) + "\n</requested_skills>")
+
+
 def attach(text: str, cwd: str, opts: dict | None = None,
            system_off: set[str] | list[str] | None = None) -> tuple[str, list[dict]]:
     """A message as the model gets it: when it starts with `/name` of a skill
@@ -516,12 +535,7 @@ def attach(text: str, cwd: str, opts: dict | None = None,
     the global one (system_off): a skill switched off on the System skills
     page cannot be named either. Returns (content, the skills attached)."""
     blocks, used = [], []
-    opts2 = options(opts)
-    cached = cached_skills(opts2)
-    if cached is not None:
-        pool = _drop_system_off([s for s in cached if (not s.get("system") or opts2["system"])], system_off)
-    else:
-        pool = discover(cwd, opts2["system"], system_off=system_off)
+    pool = _skill_pool(cwd, options(opts), system_off)
     for skill in mentioned(text, pool):
         try:
             blocks.append(load(skill))
@@ -530,9 +544,29 @@ def attach(text: str, cwd: str, opts: dict | None = None,
         used.append(skill)
     if not blocks:
         return text, []
-    return (
-        f"{text}\n\n<requested_skills>\n"
-        "The message above starts with a slash command that names a skill. Its instructions follow "
-        "in full: follow them for this request; the rest of the message is what to apply them to. "
-        "It is loaded already, so do not load it again.\n\n" + "\n\n".join(blocks) + "\n</requested_skills>"
-    ), used
+    return f"{text}\n\n{_requested_skills_wrap(blocks)}", used
+
+
+def attach_merged(texts: list[str], cwd: str, opts: dict | None = None,
+                  system_off: set[str] | list[str] | None = None) -> tuple[str, list[dict]]:
+    """A merged turn (ADR 0138) as the model gets it: every queued original is
+    checked for a named skill with the same pool and switches as `attach`; the
+    skills found are a union, each loaded once, and one `<requested_skills>`
+    block carries them all. Returns (suffix to append to the merged block, the
+    skills attached); the suffix is empty when nothing is named. The stored
+    instruction and `meta.merged_from[].text` keep the bare originals."""
+    blocks, used, seen = [], [], set()
+    pool = _skill_pool(cwd, options(opts), system_off)
+    for text in texts:
+        for skill in mentioned(text, pool):
+            if skill["name"] in seen:
+                continue  # 并集去重：一条技能只附一次
+            seen.add(skill["name"])
+            try:
+                blocks.append(load(skill))
+            except OSError:
+                continue
+            used.append(skill)
+    if not blocks:
+        return "", []
+    return "\n\n" + _requested_skills_wrap(blocks), used

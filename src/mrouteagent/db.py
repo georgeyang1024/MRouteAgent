@@ -735,6 +735,20 @@ class Database:
                 if "messages" in session_cols_now:
                     for gone in (mid, *derived):
                         self.drop_team_broadcast(gid, gone)
+        # 群会话的 updated_at 跟上群时间线（2026-12-27）：旧库里 source='team' 的
+        # updated_at 一直停在建群时间，会话列表排不到前面。按最近一条群消息和最近
+        # 一轮成员任务的动静补齐（只往后推，不往回改；重复启动幂等）。
+        if {"sessions", "team_messages"} <= tables and "team_id" in session_cols_now:
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = MAX(updated_at,"
+                "  COALESCE((SELECT MAX(tm.created_at) FROM team_messages tm WHERE tm.group_id = sessions.id), 0))"
+                " WHERE source = 'team'")
+            if "tasks" in tables:
+                self._conn.execute(
+                    "UPDATE sessions SET updated_at = MAX(updated_at,"
+                    "  COALESCE((SELECT MAX(COALESCE(t.finished_at, t.started_at, t.created_at)) FROM tasks t "
+                    "            JOIN sessions ms ON ms.id = t.session_id WHERE ms.team_id = sessions.id), 0))"
+                    " WHERE source = 'team'")
         tjob_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(team_jobs)")]
         if "id" not in tjob_cols:
             self._conn.execute("""CREATE TABLE IF NOT EXISTS team_jobs (
@@ -1168,11 +1182,15 @@ class Database:
     # team_id 指向群容器）。群时间线只存用户消息与成员最终回复。
     def add_team_message(self, group_id: str, kind: str, speaker: str, task_id: str, text: str) -> int:
         """群里的一条消息：用户消息 kind='user'（speaker 空）、成员回复 kind='reply'、
-        系统提示 kind='notice'。返回自增 id，供前端增量拉取。"""
+        系统提示 kind='notice'。返回自增 id，供前端增量拉取。
+        群会话的 updated_at 跟着群时间线走（2026-12-27）：群里有新消息就把群容器
+        排到会话列表前面（列表按 updated_at 倒序；此前群容器一直停在建群时间）。"""
+        now = time.time()
         row = self.one(
             "INSERT INTO team_messages (group_id, kind, speaker, task_id, text, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-            (group_id, kind, speaker, task_id, text, time.time()))
+            (group_id, kind, speaker, task_id, text, now))
+        self.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, group_id))
         return int(row["id"])
 
     def _team_item(self, row: dict) -> dict:

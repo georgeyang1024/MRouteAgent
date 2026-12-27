@@ -35,6 +35,7 @@ import time
 from datetime import datetime
 
 from .base import Tool, ToolContext, ToolError
+from ..winproc import hidden_creationflags
 from .shell import (
     IS_WINDOWS, _Output, _PS_PREFIX, find_bash, find_powershell, kill_tree,
     resolve_wait_s, shell_timeout_note, tail_text,
@@ -271,7 +272,8 @@ async def _register(argv: list[str], shell: str, ctx: ToolContext, command: str,
         reg.pop(ended.pop(0), None)
     kwargs: dict = {}
     if IS_WINDOWS:
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+        # ADR 0137: a hidden console, and the process group kill_tree targets.
+        kwargs["creationflags"] = hidden_creationflags(group=True)
     else:
         kwargs["start_new_session"] = True
     try:

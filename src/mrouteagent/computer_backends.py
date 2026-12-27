@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -25,6 +26,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import yaml
+
+from .winproc import hidden_creationflags
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +42,7 @@ BASE_ENV_KEYS = (
 MAX_PROMPT_CHARS = 40_000
 MAX_ERROR_CHARS = 300
 MODELS_TIMEOUT_S = 30.0
+IS_WINDOWS = sys.platform == "win32"
 DETECT_CACHE_TTL_S = 30.0
 _DETECT_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
 
@@ -131,7 +135,8 @@ def _opencode_executable() -> str:
     if candidate.is_file() and os.access(candidate, os.X_OK):
         try:
             done = subprocess.run([str(candidate), "--version"], capture_output=True,
-                                  timeout=5, check=False)
+                                  timeout=5, check=False,
+                                  **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {}))
             if done.returncode == 0:
                 return str(candidate)
         except (OSError, subprocess.SubprocessError):
@@ -584,7 +589,7 @@ async def _execute(spec: BackendSpec, proc_registry: dict[str, Any],
             *argv, cwd=spec.cwd, env=_child_env(spec.backend),
             stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            start_new_session=True)
+            **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {"start_new_session": True}))
     except (OSError, ValueError) as e:
         return BackendResult(False, error=sanitize_error(f"无法启动后端 {spec.backend}：{e}"),
                              error_code="remote_error", stats=stats)
@@ -687,7 +692,7 @@ async def _capture(argv: list[str], env: dict[str, str], timeout: float = MODELS
         proc = await asyncio.create_subprocess_exec(
             *argv, cwd=str(Path.home()), env=env, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            start_new_session=True)
+            **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {"start_new_session": True}))
     except (OSError, ValueError):
         return ""
     try:

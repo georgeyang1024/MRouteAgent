@@ -178,3 +178,166 @@
 - Q12 定稿传输协议/错误体/轮询方式，替换方案原「建议前缀/草案」措辞。
 - Q13 细化了 Q3 的每轮目录与产物回传规则；Q15 补充方案「状态只在测试连接刷新」为派发结果也回写状态。
 - Q14 新增已知边界：项目级上下文不随轮走。
+
+---
+
+# 决策记录：PowerShell 黑窗消除 + 排队信息自动整合 + 「agent团队」按可用自定义 agent 显隐（2026-12-27）
+
+方案：`docs/pm/plan-MRouteAgent-queue-prompt-team.md`；调研：`docs/research/research-MRouteAgent-queue-prompt-team.md`；原型：`docs/pm/prototype-queue-prompt-team.html`。
+需求来源：老板群聊 3 项功能调整（助手/数据分析师转述）；**本轮无 `docs/briefs/` 新 brief**，以老板原话 + 调研文档为输入。
+
+## 7.0 需求口径与现状的三处对齐
+
+1. 「**自动插入**」按「**自动排队、不打断正在运行的命令**」理解，不是「硬插话」：普通发送（人 / 定时任务 / `exec_run_then` 回送）在会话忙时一律进队列等当前轮结束；只有用户显式点「插话」才停当前轮（ADR 0036 保留）。依据：老板原话同句写明「不要掐断正在运行的命令」。
+2. 「**整合后再发给 llm**」＝当前轮结束的放行点，把会话内已排队的全部 `chat` 行按入队顺序收拢成**一条** user 消息、只开一轮（合并轮），不是每条各成一轮。
+3. 「**创建和设置对话时不要出现 agent团队**」与现状：新建对话弹窗有该项（`teamOptions` 无条件前置），设置对话弹窗**本来就没有**该项。决定：新建弹窗按口径显隐；设置弹窗不做新增入口，维持不出现——已满足老板「设置对话不要出现」。
+
+## 7.1 逐条回应调研风险 R1–R9
+
+| # | 结论 | 取舍与理由 |
+| --- | --- | --- |
+| R1 合并后分不清各条结果 | **采纳** | 合并块每条保留 `index`/`caller`/`time` + 原文；主行 `meta.merged_from` 留来源清单；合并轮只记一次统计、结果在该轮回复里逐条处理。ADR 0013 否决合并的两条理由（分不清结果、撤回复杂）由「来源标注 + 撤回仅限合并前」正面化解，ADR 0138 显式记录推翻/修订。 |
+| R2 合并边界/收拢时机 | **采纳「放行点瞬时快照，不攒窗」** | 不引入额外等待与配置项，不延迟开跑；快照后新到的消息自然进入下一批。 |
+| R3 插话/撤回/停止与合并交互 | **采纳** | 插话仍立即停当前轮并提到队首（0036 不变），它成为随后合并块第 1 条、其余同时排队的按序并入；撤回只对未合并排队行有效，已开跑不可撤回；停止＝整块停、不重跑被并入条目。 |
+| R4 压缩轮冲突 | **采纳** | `compact` 永不参与合并；若队首未完成轮次是压缩轮，该放行点不合并，压缩结束后的放行点再合并在它之后排队的 chat 消息。 |
+| R5 附件归属 | **采纳** | 合并轮附件＝各条按序并集去重；先把并集挂到主行、再删被并入行且不 unlink 主行引用的附件；带图沿用 ADR 0053 视觉模型规则。 |
+| R6 团队/值守是否同口径 | **部分采纳**：只合并 `sessions.team_id` 为空的普通对话会话的 `mode='chat'` 行 | 群接力、群时间线、群排队区/撤回/插话以「逐条轮」为锚，合并会改变群语义且非本次诉求场景；团队成员会话（team_id 非空）继续逐条成轮；智能体任务追加消息（ADR 0126）与值守未处理队列（ADR 0086/0104）不动。 |
+| R7 黑窗修复误伤 | **采纳并扩面** | 只在 Windows 分支 OR `CREATE_NO_WINDOW`，绝不同用 `DETACHED_PROCESS`；统一一个 helper，覆盖 `shell.py`×4、`bgshell.py`、`computer_backends.py`×3、`changes.py`、`skills.py` 的 git clone（`homes.py` 已有，保持）。理由：根因同源（无控制台服务启动控制台子进程），只修 powershell 会留下后台/探测/切目录的同类黑窗。 |
+| R8 前端误隐藏 | **采纳 fail-open** | `/agents` 未回或失败时保持显示；只有该 cwd 成功返回且 0 个 `ok=true` 自定义 agent 才隐藏。 |
+| R9 GLOSSARY 缺词 | **采纳** | 请架构师在 ADR 用 domain-modeling 补「合并轮」等词条。 |
+
+## 7.2 产品自行决定的决策
+
+- **D1** 三项同轮交付、分三篇 ADR（建议 0137 黑窗 / 0138 排队合并 / 0139 agent团队显隐），不塞一篇。
+- **D2** 提示词文案不改（不向模型承诺「无窗运行」）；`powershell` 工具 schema 不变。
+- **D3** 黑窗覆盖清单按方案 §4.1 P0-1（8 项，含 computer_backends / changes / skills）。桌面启动器（ADR 0065）不动。
+- **D4** 普通发送永不隐式打断；显式插话才打断。
+- **D5** 合并落库复用队首主行（receipt/rowid 不变），其余删除（走撤回同一路径 + `withdrawn` 事件）；沟通次数/模型调用/限额只记主行一次。
+- **D6** 队列只有 1 条时原样成轮、不套 `<queued-messages>` 壳（与今天零差异）。
+- **D7** 合并文案用 `<queued-messages count="N">` + `<queued-message index caller time>`（webhook 攒窗 XML 先例），原文逐字保留，需转义防闭合标签注入。
+- **D8** 合并时机＝放行点（轮次终态后 / 撤回后 / 插话后 / 重启恢复的放行），瞬时快照不攒窗。
+- **D9** 适用范围：仅普通对话（`team_id` 空）的 `chat` 行；团队/成员会话、task 追加消息、值守队列不动。
+- **D10** 「有自定义 agent」判定＝`/agents?cwd=` 候选中至少一条 `ok===true`；通用 agent（合成首项）不算，坏 YAML（`ok=false`）不计入——与建群用 `agents.available(cwd)` 完全一致。
+- **D11** 设置对话弹窗不新增 agent团队入口（现状本无）；agent 胶囊与 `@` 补全维持不含。
+- **D12** 显隐失败态 fail-open；切换 cwd 后新结果回来再判，选中的 `__team__` 若被隐藏则重置回通用 agent。
+- **D13** `/skill` 边界：合并轮（≥2 条）不触发首条 `/skill-name` 挂载（原文保留），单条成轮时不变。
+- **D14** 不提供「合并开/关」设置项。
+- **D15** 本轮未建 `docs/briefs/` 新 brief、未改 `stages/00-brief.md`（非产品经理写权限）；老板原话与调研文档已足够定稿，留待助手补录。
+- **D16** 三项均为功能调整，不新增对外数据面/外发，无需法务风控前置。
+
+## 7.3 交互体验师评审逐条回应（2026-12-27）
+
+评审文档：`docs/ux/ux-review-MRouteAgent.md`，总体结论 **UX: 建议先优化**；已读并逐条回应如下。**采纳 P0-1、P1-1、P1-2、P1-3、P2-1（推荐方案）、P2-2（拆分采纳）**，全部回写进方案（§4/§5/§6/§7/§9）与原型（`docs/pm/prototype-queue-prompt-team.html` 重做为 7 态）。本回写对前文决策的修订：**D13（合并轮不挂载 `/skill`）被下面 U6 替代**；**E19（合并块原样渲染）被 U1 替代**；§4.2 的 P1 项按 U2/U7 调整。
+
+| # | 评审意见 | 决定 | 采纳后的口径（已回写方案） |
+| --- | --- | --- | --- |
+| U1 | **P0-1** 合并块原样显示（`<queued-messages>`/英文 caller 露出、未闭合 ``` 吞后续） | **采纳（P0）** | 发给 LLM 的 `instruction` 保持 R4 不动；`meta.merged_from` 扩为 `[{index,id,caller,created_at,text}]`；历史气泡按 `merged_from` 渲 **N 条子行**（来源徽标 + 本地时间 + 各自 `MarkdownView`），不显示外壳与英文 caller；`merged_from` 缺失/损坏时回退纯文本渲染 `instruction`。单条原文独立渲染，未闭合 ``` 不会影响其它子行。新增 R8、§6.1、E19/E22、AC2-Q13；原型补「合并后的历史」屏。 |
+| U2 | **P1-1** 现有文案与新行为矛盾（zh/en） | **采纳（P1，文案按 n 区分）** | `waitingTitle`：n=1 保持现状；n≥2「…（{n} 条，结束后合并为一条发送）」。`placeholderBusy`：n=1 保持现状；n≥2「agent 正在处理。现在发送的消息会排队，本轮结束后合并发给模型（Enter 发送）」。`interjectHint` 对齐 R6：「停掉当前这一轮，这条消息作为合并块第一条马上发送；其余排队消息按顺序一并发送」。静态合并提示仅 `waiting.length ≥ 2` 显示（n=1 不显示）。zh/en 同步改，新增 AC2-Q16。 |
+| U3 | **P1-2** `/agents` 加载中/失败/切目录竞态与空白选中 | **采纳（P1，写入 AC3）** | `loadAgents` 带自增请求序号（或按当前 `form.cwd` 校验），过期响应丢弃（A→B 慢响应不覆盖 B）；cwd 变化立即进 loading 态（fail-open 显示、旧候选不参与判定）；**隐藏即重置**：不论触发原因是切目录、首次加载完成还是失败后重试成功，只要判定隐藏且 `form.agent === '__team__'` 就立即重置为通用 agent（不空白选中、不按 `team:true` 提交）；失败不隐藏（fail-open）。新增 E15/E21、AC3-T7/T8/T9；原型补「加载中/失败」「仅坏 YAML」屏。 |
+| U4 | **P1-3** 原型与真实控件不符、缺关键状态 | **采纳** | 原型下拉改回**原生 `<select>`**（选项只显示 `icon + label`，不画描述、不画红色报错项；坏 YAML 与普通 option 同外观），排队区去掉现状不存在的来源标签；补齐 7 态：①无自定义 agent ②有自定义 agent ③仅坏 YAML ④加载中/失败 fail-open ⑤合并后的历史（N 子行） ⑥单条排队不合并 ⑦多来源排队（真实排队区样式 + n≥2 合并提示 + 真实按钮文案「排队发送」）。「不升级下拉为自定义控件」写入 §4.3 明确不做；新增 AC3-T10。 |
+| U5 | **P2-1** 合并块里 `/skill` 静默失效 | **采纳（取推荐方案）** | 合并轮（≥2 条）对**每一条**以已知 `/skill-name` 开头的原文都挂载对应技能（并集、去重），技能说明按现有 `<requested_skills>` 样式汇总在合并块末尾，原文逐字保留；`skills_attached` 事件列出全部命中技能；单条成轮时与今天一致。修改 R9/E9（替代 D13）、新增 AC2-Q14；实现位置（放行点合并前逐条 attach 或 `Agent.run` 装配时解析）交架构师定（§10 #4）。 |
+| U6 | **P2-2** 排队区多来源混排缺来源标识 | **部分采纳** | 合并子行的**来源徽标为 P0-1 必需**（`panel`→人发、`schedule`→定时任务、`delivery`→程序回送，未知 caller 显示原值，zh/en i18n）；排队区每条加来源徽标 + 悬停看全文列为 **P1**（§4.2）；不阻塞 P0。 |
+
+**评审提出的「做得好的点」**（判定口径与 `agents.available` 一致、fail-open、单条不包裹、`meta.merged_from` 可重建界面、黑窗不改界面、设置对话不提供）全部保持。
+
+**关联问题（老板另报）**：`rcpt_eba2ec80c475a1be` 会话出现左右滑动条。经查该问题由另一并行任务（`rcpt_8fa50ac1c70975be`，另一会话）在处理（群时间线信息行模型名不换行撑出横向滚动条，改为可换行）；本方案不重复实现，但补一条通用验收 E23 / AC2-Q15：合并子行、历史气泡、群时间线在长文本/长路径/长模型名/代码块下不得撑出页面级横向滚动条（只允许代码块内部横向滚动）。
+
+**回写状态**：方案 §4.1（R5/R8/R9/P0-3 竞态）、§4.2（P1 文案与徽标）、§4.3、§5.2/5.3、§6.1/6.3、§7（E9/E13-E15/E19/E21-E23）、§9（AC2-Q12..Q16、AC3-T7..T10）已更新；原型已重做。待 UX 复评（如需）后进入架构师访谈。
+
+**回填定稿备注（2026-12-27）**：数据分析师补录的 `docs/briefs/MRouteAgent-queue-prompt-team-brief.md` 与 `stages/00-brief.md` 中验收编号汇总（AC1-W1..W6 / AC2-Q1..Q12 / AC3-T1..T6 / AC-G1..G2）为 UX 评审回应前版本；brief 已写明「详细逐条口径以定稿方案 §9 为准」，**以方案 §9（含 UX 采纳后的 AC2-Q13..Q16、AC3-T7..T10）为验收唯一口径**。§7.3 回填完成，方案/原型定稿，进入架构师访谈（ADR 0137/0138/0139）。
+
+## 7.4 老板追加第 4 项：群时间线信息行模型列表撑出横向滚动条（bug 修复，2026-12-27）
+
+需求：老板在群聊指出「这个会话：rcpt_eba2ec80c475a1be，现在目前出现左右滑动条，是有问题的，也要修复它」。列为**本轮第 4 项**（P0-5，bug 修复），不新增 ADR 编号（随本轮实现/验收覆盖，归入前端修复记录）。
+
+- **根因（已查明）**：`frontend/src/team.js:258` 把一轮用过的全部模型用 `, ` 拼成一个字符串（如 `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, openCodeGo/hy4-flash, ...`）；群时间线与成员会话回复下方信息行的模型 `stat` 继承 `.stat { white-space: nowrap }`。一轮换过 6 个模型时该行宽达 1127px，超出 900px 对话列，把 `.messages` 滚动区撑出横向滚动条（Chromium 实测 `scrollWidth 1162 > clientWidth 936`）。群聊「调整功能」与成员会话 `s_c3b802087c2cb900` 均受 `rcpt_db223e0fff88ce10` 等行影响；老板报的 `rcpt_eba2ec80c475a1be` 不是回复正文本身问题，而是同一信息行。
+- **修复（已由并行任务 `rcpt_8fa50ac1c70975be` 落盘，非产品经理实现）**：`frontend/src/views/Chat.vue:3186` 与 `:3244` 两处模型信息 `stat` 加 `model` 类与 `title`（悬停看完整模型列表）；`frontend/src/style.css:1473` 新增 `.team-meta .stat.model { white-space: normal; overflow-wrap: anywhere; min-width: 0; }`，长模型列表在信息行内换行。不改 `team.js` 的模型拼接内容与其他信息行。
+- **验证（并行任务实测）**：`npm test` 205 pass；`Chat.vue` 模板用 `@vue/compiler-sfc` 编译 0 错误；Chromium 实测修复后 `.messages` `scrollWidth == clientWidth`（936/936），群聊与成员会话均无横向溢出元素；重新构建的前端静态资源已同步到运行中服务（仅静态，无重启，刷新即生效）。仓库改动在未提交工作区（保持 CRLF 原样）；本机 `npm run build` 因缺 Linux 版 rollup 依赖改用 `~/mrouteagent/src` 构建。
+- **验收口径**：方案 §4.1 P0-5、§7 E23、§9 AC4-B1..B4（模型 `stat` 可换行 + `title`；群聊与成员会话无页面级横向滚动条；拼接内容不变、其它信息行不变、`npm test` 全绿）；与 AC2-Q15 通用防回归并存。
+- **brief 同步**：`docs/briefs/MRouteAgent-queue-prompt-team-brief.md` 已补第 4 项（原话、背景、场景 S9、P0-6、验收 AC16–AC18、工作流/交付物）；`stages/02-pm-plan.md` 已追加记录。
+
+## 7.5 老板再次调整第 4 项：模型切换显示统一为「开始模型 · 轮换次数 · 最终模型」（2026-12-27）
+
+老板原话：「`rcpt_db223e0fff88ce10` 这个撑出左右滑动条，这样修改：开始模型、中间轮换次数、最终模型，后续的模型切换显示都以这个为准」。该口径**替代 §7.4 的「仅加换行」展示**（换行与 `title` 保留作兜底）。
+
+- **显示规则**：模型序列按顺序**相邻去重**得 `S`；开始=`S[0]`，最终=`S[-1]`，中间轮换次数=`len(S)-1`。`len(S)==1` 只显示模型名；`len(S)>=2` 显示 `开始模型 →（轮换 N 次）→ 最终模型`（en：`start → (switched N times) → end`）；悬停 `title` 给完整序列 `A → B → C …`。数据取任务行现有 `models` 数组，不新增 API 字段；前端共享纯函数（最终落地名为 `modelPath`/`modelPathText`/`modelsLabel`，见 §7.6）。
+- **「后续模型切换显示都以这个为准」的范围（5 处，同一纯函数同一文案）**：① 群时间线/成员会话信息行（`team.js::teamTaskMeta`，本次入口）；② 接入会话查看器/助手行 `TurnBrief`（`turnBriefs.js`，原「全部中间模型 + 轮换 n 次」→ 同格式）；③ 任务详情 `TaskDetail`；④ 任务列表 `TaskList`；⑤ 对话后台活动弹窗 `actModels`。不属切换序列的保持现状：会话信息「用过的模型」去重清单、单次 `model_switch` 条（from → to）。
+- **回写**：方案 §1 第 4 条、用户故事 29、§4.1 P0-5（重写为显示规则 + 5 处适用范围 + 原初版修复状态）、E23、§9 AC4-B1..B4；brief §1/§3/§4 S9/§6.1/§8 AC16–AC18/§11 已同步。
+
+## 8. 架构师访谈第一轮（Q1–Q8）逐条答复与回写（2026-12-27）
+
+全部**同意**，并已回写方案：
+
+| # | 答复 | 回写位置 |
+| --- | --- | --- |
+| Q1 | 同意：合并范围收窄为四项会话谓词（`source=='chat'`、`team_id==''`、`ext_source==''`、`session_id != settings.assistant_session_id`）；值守（含 `hold()`）、接入（保 `integration_turns` 回执映射）、团队/成员会话均不合并；取代原 D9「仅 team_id 为空」表述。 | 方案 P0-2 新增「适用会话」段、E10、AC2-Q9、§4.3 |
+| Q2 | 同意：合并在 `_settle_next_turn` 做（队首为 `compact` 或已带 `merged_from` → 只放它不合并；否则收拢该会话全部 queued `chat` 未合并行）；补 `start()` 启动放行点（只有 queued 没有 running 的会话）；删并入行走从 `withdraw` 抽出的内部函数（发 `withdrawn`、清内存映射与在途流、不 unlink 附件），不递归 `withdraw()`；已合并行 `withdraw()` 返回 `None`；`interrupt` 把已合并行当队列一轮，被打断整块取消。 | 方案 R2/R5/R6、AC2-Q8/Q10、§6.1 |
+| Q3 | 同意：`meta.merged_from = [{index:1..N, id, caller, created_at, text}]` 含主行自身（index=1）、不可变；`_decorate_task_view` 解析并附 `task.merged_from`（缺省 `[]`），会话/任务详情同一字段，前端不 parse `meta`，保留 E22 回退。 | 方案 R5、§6.1、AC2-Q3/Q13 |
+| Q4 | 同意：只把大小写不敏感的 `</queued-message>`、`</queued-messages>` 中和为 `&lt;/…&gt;`，其余逐字保留（HTML/比较符/代码块/换行）；`merged_from[].text` 存未转义原文。 | 方案 R4、E1、AC2-Q11 |
+| Q5 | 同意：`/skill` 在 `Agent.run` 装配层按条命中挂载（并集去重），技能块附合并块末尾，`skills_attached` 列出全部；`instruction` 与 `merged_from[].text` 不含技能全文；单条与远程行为不变。 | 方案 R9、AC2-Q14、§10 #4 |
+| Q6 | 同意：新建 `src/mrouteagent/winproc.py` 纯函数 `hidden_creationflags(group: bool=False) -> int`（Windows=`CREATE_NO_WINDOW` 按需按位或 `CREATE_NEW_PROCESS_GROUP`；非 Windows=0；不做 `DETACHED_PROCESS`）；调用点保留自己的 `IS_WINDOWS`；`shell.py:159`/`bgshell.py:273` 用 `group=True`，其余探测/git 用 `group=False`；`computer_backends._execute`/`_capture` 在 Windows 分支用 `creationflags=hidden_creationflags()` 取代 `start_new_session=True`；`homes.py` 与桌面启动器不动。 | 方案 §6.2、P0-1 清单 |
+| Q7 | 同意：`hasUsableAgent(items)` + `teamOptions(options,label,showTeam=true)`；`agentLoad={seq,cwd,status}`三态 + `showTeam` 公式 + `seq/cwd` 防竞态 + `watch(showTeam)` 隐藏即重置；合并子行用纯函数 `mergedEntries(task)` + `ChatTurn.vue` 内联渲染；另按 §7.5 增共享纯函数 `modelSummary(models)` 供 5 处模型显示复用。 | 方案 P0-3、§6.1、§6.3、AC3-T7..T10、P0-5 |
+| Q8 | 同意：向 `GLOSSARY.md` 写入「自动排队 / 合并轮 (Merged Turn) / 排队消息来源 / 可用自定义agent」4 条，既有术语不动，`CONTEXT.md` 不动。另建议把「模型切换简洁显示（开始模型 →（轮换 N 次）→ 最终模型）」的措辞一并记入 ADR 0138 的展示后果/验收（第 4 项仍不单独立 ADR）。 | 方案 §10 #5、brief §5 |
+
+**对架构师重列 Q1–Q8 的正式答复（2026-12-27，逐题）：**
+
+- **Q1 同意**：合并适用范围收窄为 `source=='chat'` 且 `team_id==''` 且 `ext_source==''` 且非值守会话（`session_id != settings.assistant_session_id`）；请同步改 D9/R6/E10/E11/AC2-Q9 表述——方案正文已改（「适用会话」段、E10、AC2-Q9、§4.3），D9 表述以本条为准。
+- **Q2 同意**：合并只在 TaskManager 放行点（`_settle_next_turn`）发生，并补 `start()` 启动恢复放行点；并入行走抽出的内部删行函数（发 `withdrawn`、不 unlink 附件、不调 `withdraw()`）；已合并行 `withdraw` 返回 `None`；被插话打断整块取消。
+- **Q3 同意**：`meta.merged_from` 固定 5 键（`index/id/caller/created_at/text`）、含主行自身共 N 条（index=1..N）；`_decorate_task_view` 解析并暴露 `task.merged_from`；已合并行不可变、重启不二次合并。
+- **Q4 同意**：合并块只中和闭合标签（大小写不敏感的 `</queued-message>`、`</queued-messages>` → `&lt;/…&gt;`），其余逐字保留；`meta.merged_from[].text` 存原文。方案 E1 已按此改为单一口径，取消「XML 转义或等价」双选。
+- **Q5 同意**：`/skill` 合并挂载留在 `Agent.run` 装配层：按每条原文 `skills.mentioned/attach` 并集去重，`<requested_skills>` 汇总附在合并块末尾，`skills_attached` 列全部命中；落库 `instruction` 与 `merged_from` 不写技能全文。
+- **Q6 同意**：新建 `src/mrouteagent/winproc.py` 放纯函数 `hidden_creationflags(group=False)`（非 Windows 返回 0，绝不 `DETACHED_PROCESS`）；各调用点保留自己的 `IS_WINDOWS` 与现有 monkeypatch 测试面；`_run`/`_register` 用 `group=True`，探测/`taskkill`/`git`/`_opencode_executable` 用 `group=False`；`computer_backends._execute/_capture` 在 Windows 分支用它取代 `start_new_session=True`；`homes.py` 与桌面启动器不动。
+- **Q7 同意**：`hasUsableAgent(items)` + `teamOptions(options, label, showTeam = true)`；`agentLoad = {seq, cwd, status}`；`showTeam = status !== 'ready' || hasUsableAgent(candidates)`；`loadAgents` 带 seq + cwd 校验丢弃过期响应，切 cwd 清旧候选置 loading，`watch(showTeam)` 隐藏即重置 `__team__`；历史子行用纯函数 `mergedEntries(task)` + `ChatTurn.vue` 内联 `v-for`，不新建组件。
+- **Q8 同意**：术语 4 条写入 `GLOSSARY.md`（自动排队、合并轮 (Merged Turn)、排队消息来源、可用自定义agent）；既有术语与 `CONTEXT.md` 不动。
+
+**两点确认**：第 4 项左右滑动条沿用并行修复，本轮只在 ADR 0138 后果里保留 E23/AC2-Q15，不单独立 ADR——同意；老板对第 4 项的新显示口径（§7.5「开始模型 →（轮换 N 次）→ 最终模型」+ 5 处统一）建议作为 ADR 0138 的「后果」一节单独决策条目收录（它是第 4 项的最终形态，随本轮实现），如架构师认为它更像独立 UI 决策，也可以放进 ADR 0139 或按你判断归类，PM 无异议。
+
+以上 Q1–Q8 全部按推荐答复，无一处改动。请据此出 ADR 0137 / 0138 / 0139。
+
+## 7.6 模型切换显示口径定稿并全量落地（2026-12-27，第 4 项最终形态）
+
+老板口径：「开始模型、中间轮换次数、最终模型，后续的模型切换显示都以这个为准」（单模型原样显示）。开发工程师已按此统一实现（`frontend/src/modelPath.js` 纯函数 `modelPath` / `modelPathText` / `modelsLabel`，`npm test` 209 passed、静态已同步运行服务，Chromium 实测群聊 `scrollWidth == clientWidth` 936/936），替换本记录 §7.5 里的占位口径（`modelSummary` 实际落地为 `modelPath*` 三函数；轮换次数优先取 trace failover 次数，缺省取不同模型数减 1——`rcpt_db223e0fff88ce10` 5 个模型 4 次轮换，与 4 条 failover 一致）。
+
+**「各处模型切换显示统一、单模型原样」的适用位置（全部按 `modelPath` 口径）**：
+
+| # | 位置 | 之前 | 现在 |
+| --- | --- | --- | --- |
+| 1 | 群时间线/成员会话信息行（`team.js::teamTaskMeta` → `Chat.vue:3189/:3247`） | 全部模型 `, ` 拼接（bug 入口） | `开始模型 →（轮换 N 次）→ 最终模型`；`title` 完整路径；`.team-meta .stat.model` 换行兜底保留 |
+| 2 | 接入会话查看器（`turnBriefs.js::briefLine` → `TurnBrief.vue:76/:104`） | 全部模型中缩略 + 单独「轮换 N 次」 | 同新格式 |
+| 3 | 任务列表 `TaskList.vue`、任务详情 `TaskDetail.vue`、对话活动详情 `Chat.vue` 的模型字段 | `join(' → ')` 全量 | 同新格式 |
+| 4 | 模型切换折叠条 `util.js::modelSwitchSummary`（ChatTurn / TaskDetail 共用） | `from → to` | `模型切换：开始 →（轮换 N 次）→ 最终`；折叠条内逐条「轮换：from → to」保持为过程明细 |
+| 5 | TUI `/activity` 详情模型行（`tui/mrouteagent_tui/view.py:485-494`） | 全量 | `labels[0]`（单模型）或 `开始 → 轮换 N 次 → 最终` |
+
+**保持现状**：单步展开的逐条 `model_switch` 明细；会话信息「用过的模型」去重清单。**不新增 API**；数据仍来自任务行 `models` 数组与 trace 的 failover 计数。
+
+**验收对齐（AC4-B1..B4 按最终实现锁定）**：纯函数单测 = `frontend/tests/modelPath.test.js`（单模型原样、多模型折叠、显式 failover 次数优先、坏输入返回 null，4 条已过）；5 处 + 折叠条 + TUI 统一格式；群聊/成员会话无页面级横向滚动条（`scrollWidth == clientWidth`）；`npm test` 全绿、模板编译 0 错误。
+
+## 7.7 口径补充：轮换 1 次省略次数段（2026-12-27，老板口播）
+
+老板原话：「还有这种轮换一次的『open-go/muse-ember-1.1-free → 轮换 1 次 → cpa/gpt-5.6-luna』，只需要显示前后就行，不需要显示中间轮换 1 次，只有轮换 2 次及以上才需要显示中间的轮换几次」。
+
+- **规则（并入 §7.6 模型切换显示口径）**：`switches == 1`（只有前后两个模型）→ 只显示 `开始模型 → 最终模型`，不写次数；`switches >= 2` → `开始模型 →（轮换 N 次）→ 最终模型`；单模型原样显示；悬停 `title` 完整序列；轮换次数取值规则不变（优先 trace failover 次数，缺省取不同模型数减 1）。
+- **已落地**（开发复测随票 04 一并核过）：`frontend/src/modelPath.js`（`modelPathText` 对 `start === end` 与 `switches <= 1` 省略次数段）、`util.js::modelSwitchSummary`、TUI `view.py::activity_detail`；单测 `modelPath.test.js` 5 条（新增 `switches=1` 用例）、`util.test.js`、`tests/test_activity.py`；`npm test` 216 passed。
+- **验收对齐**：AC4-B1/B2 按「switches ≤ 1 省略次数段」执行；规格/方案/brief 已同步（QA 复检报告 §六 指出的旧「209 passed/4 条」「总是显示轮换 N 次」字样已全部更新）。
+
+## 7.8 追加 bug 修复（第 5 项）：群会话在会话列表排不到最前（2026-12-27）
+
+老板原话：「还有当前这个群会话，rcpt_898925ea95539beb，内部成员有消息、人也有发消息，但是在会话列表里面没有排到最前面，是有问题的，继续修复」。
+
+- **根因**：会话列表按 `sessions.updated_at` 倒序；群容器（`source='team'`，如「调整功能」`s_dc0a53e8571de223`）的 `updated_at` 只在建群时写入，之后群内人发消息、成员回复与成员轮状态变化都不更新它，群会话一直沿用建群时间被压在后面（`rcpt_898925ea95539beb` 属成员会话 `s_0ace5730c7a7ec87`，成员会话不进列表）。
+- **修复（开发已落盘，非产品实现）**：
+  1. `db.py::add_team_message`：插入群消息（人发/成员回复/提示）后 `UPDATE sessions SET updated_at = now WHERE id = group_id`；
+  2. `tasks.py::_publish` 的 `status` 分支：任务所在会话有 `team_id` 时同步更新群容器 `updated_at`（成员开始/结束/排队都把群会话排前）；
+  3. `db.py::_migrate` 启动回填：对 `source='team'` 取最近 `team_messages.created_at` 与成员任务 `COALESCE(finished_at, started_at, created_at)` 最大值，`MAX(updated_at, …)` 幂等更新旧库。
+- **验证**：新增 `tests/test_team.py::test_team_activity_puts_the_group_first_in_the_session_list`、`test_migration_bumps_stale_team_session_updated_at`；`pytest tests/test_team.py tests/test_sessions.py -q` → 107 passed；线上库已回填，`/api/sessions?source=team` 第一条为「调整功能」。注意：8731 运行进程为旧代码，「后续新群活动自动更新排序」待下次部署/重启生效。
+- **验收口径（新 AC-G3）**：群容器会话随群时间线新消息与成员轮状态更新 `updated_at`，会话列表按倒序排到最前；旧库启动回填幂等；成员会话本身不进列表（现状）；普通会话排序不受影响。
+- **范围**：不单独立 ADR（与第 4 项同类：实现型 bug 修复，根因/修复/验证证据齐全，随本轮票 05 回归覆盖）；`stages/04-implementation.md` 已追加记录。
+
+## 7.9 对抗与风控审查（RISK: 高）核对与文档回写（2026-12-27）
+
+风控定级 **RISK: 高**，未发现虚假部署陈述；主要风险为「已验收」与「已上线生效」混同（8731 仍是 12:58 旧后端，仅前端静态与线上库回填生效）、Windows 实机黑窗（AC1-W6）未验证、`body.caller` 未校验与合并块无软上限/合并原文进入外部 LLM 的数据范围、附件 unlink 文档字面与实现相反、brief/QA 报告旧口径残留、第 3 项仅前端显隐（后端仍可建空壳群）。
+
+产品经理核对处置（详见 `stages/10-report.md` §六）：
+- 汇报口径限定「已实现并通过验收，待部署生效」；AC1-W6 保持人工确认项；`stages/10-report.md` 已重写为 STATUS: DONE。
+- 已回写：ADR 0138 §4/§8/Consequences、规格 §3/§4/AC2-Q5（不删文件；先 `link_attachments` 主行再对被删行 `unlink_attachments`；`_drop_queued` 自身不碰附件；`tests/test_merge_turn.py` 已断言 `task_ids == [主行]`）；brief §6.1 目标与 AC6、QA 报告 §六（`modelPath.test.js` 5 条 / `npm test` 216 passed / 轮换 1 次省略次数段 / 次数优先取 trace failover 次数）；验收与发布记录同步附件措辞。
+- 记录并交老板/后续：caller 白名单与合并块条数/字节软上限（安全/架构非阻塞建议）、合并原文进入第三方 LLM 的数据范围由老板知悉、第 3 项仅前端隐藏入口（后端建群逻辑不变）、`_publish` 每事件查询缓存等低危。

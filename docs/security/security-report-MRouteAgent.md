@@ -1,89 +1,74 @@
 STATUS: PASS
 
-# 安全复检报告：多电脑（电脑 / 电脑绑定 / 电脑传输）
+# 安全报告：Windows 无黑窗 + 排队合并轮 + agent团队显隐 + 模型显示统一
 
-项目代号：MRouteAgent · 分支 `feat/computers` · 日期 2026-12-20
-复检对象：ADR 0130、规格 0130（票 01–09、AC1–AC16）、PM 方案/决策记录、QA 报告（`docs/qa/test-report-MRouteAgent.md`）与 `feat/computers` 上的实际实现。
-复检方式：逐文件读实现 + `grep` 检索 + 实跑测试（非仅凭口头结论）。
+项目代号：MRouteAgent · 规格 0137 / ADR 0137、0138、0139 · 日期 2026-12-27
+复核对象：本轮改动面——`src/mrouteagent/winproc.py`（新）、8 处 Windows 启动点、`tasks.py` 合并轮内核（`merge_texts`/`_mergeable_session`/`_merge_queued`/`_drop_queued`/`withdraw`/`interrupt`/`_settle_next_turn`/`start()`）、`agent.py` + `skills.py` 的 `/skill` 合并挂载、`api.py::_decorate_task_view`、前端 `team.js`/`Chat.vue`/`ChatTurn.vue`/`i18n.js`/`modelPath.js`/`style.css`。
+参考：QA 报告 `docs/qa/test-report-MRouteAgent.md`（首行 PASS，1134 passed 后端 / 62 passed 桌面 / 216 pass 前端）。
 
-**结论：PASS（无高危/中危发现；4 条低危均不阻塞，已给出修复建议）**
+## 一、检查项与结论
 
----
+### 1. 注入类
 
-## 一、实跑命令与结果
+- **前端 XSS**：本轮合并子行新增渲染路径 `ChatTurn.vue:57-60`——子行文本走各自的 `MarkdownView`，来源徽标/时间走 `{{ }}` 插值，无任何 `v-html` 直拼用户数据。`MarkdownView.vue:15` 的 `v-html` 依赖 `md.js`：`md.js:6` 对输入**先全量 HTML 转义**再做 Markdown 结构，`safeUrl`（`md.js:8-11`）白名单仅 `http(s)://|mailto:|/|#`，外链统一 `target="_blank" rel="noopener noreferrer"`（`md.js:62`）。实测合并块原文含 `</queued-message>`、`<div>`、``` 未闭合码块时均按纯文本安全渲染（QA 命令 6 + `tests/test_merge_turn.py` 中和用例）。**结论：无 XSS。**
+- **既有 `v-html` 面**：全仓仅 `ChangesDrawer.vue:318/338`、`DiffModal.vue:43` 使用 `v-html`，其数据源 `util.js::diffHtml`（`util.js:262-278`）逐行转义（`esc` 覆盖 `& < >`），本轮未触碰。**结论：无变化、无风险。**
+- **`javascript:` 注入 / 开放重定向**：`grep -rn "javascript:" frontend/src` 零命中；本轮未新增任何 URL 拼接或跳转逻辑。**结论：无。**
+- **提示词注入（LLM 侧）**：合并块**只中和**大小写不敏感的 `</queued-message>`、`</queued-messages>` 闭合标签（`tasks.py:343-361 merge_texts`，`re.sub(..., flags=re.IGNORECASE)`），其余原文逐字保留（含 `<div>`、`a > b`）——这是 ADR 0138 §3 明确定稿的口径（保住代码块/比较符语义），排队消息本就是用户自己的输入、模型可读原文属功能语义而非提权面。已核实实现与 ADR 一致，且关键点"原文不能闭合块结构"落实。**结论：符合定稿设计；无超范围风险。**
+- **SQL / 命令 / 路径注入**：本轮后端改动全部走参数化 SQL（`tasks.py:1167 SELECT * ... session_id = ?`、`db.link_attachments`/`unlink_attachments` 均参数化，`tasks.py:1211` 的 `"SELECT ? AS id"` 为占位传参）；`winproc` 与 8 处启动点只改 `creationflags`，不触碰命令拼接、路径或 shell 语义。**结论：无。**
 
-| 命令 | 结果 |
-| --- | --- |
-| `python -m pytest tests/test_computers.py tests/test_computer_transport.py tests/test_computer_files.py tests/test_tasks_remote.py tests/test_tokens.py -q` | **31 passed**（36.5s） |
-| `grep -rn "v-html\|innerHTML\|insertAdjacentHTML\|document.write" frontend/src/` | 仅既有 3 处（ChangesDrawer/DiffModal 的 diff 渲染、MarkdownView，均非本轮改动，且 MarkdownView 先转义） |
-| `grep -nE "eval(\|exec(\|os.system\|subprocess\|pickle\|yaml.load(\|shell=True" computers.py computer_transport.py` | 0 命中；agent YAML 用 `yaml.safe_load`（agents.py:128） |
-| `grep token`（computer_transport.py 日志/输出） | 令牌只进 `Authorization` 头，不进日志、事件、载荷、提示词 |
-| `git status --porcelain` | 全部改动未提交、在 `feat/computers` 分支工作区（符合流程） |
+### 2. 输入与数据校验
 
-## 二、ADR/规格安全约束落实核对（逐条）
+- `merged_from` 双端防御：后端 `_merged_from_of`（`tasks.py:368-375`，坏 JSON 返回 None）+ `api.py::_decorate_task_view`（`api.py:2309-2316`，逐条校验五键，缺省 `[]`，坏数据容忍）；前端 `team.js::mergedEntries`（`team.js:43-59`）再校验 index 为正整数、text 非空字符串，坏数据整体返回 `null` 回退渲染 `instruction`。实测坏数据不抛错（QA 命令 6：`mergedEntries bad: null`）。**结论：通过。**
+- API 入参鉴权：发送消息端点（`api.py:1835/1840`）属写操作，`auth.py` + `api.py:620-623`（写请求需 token，读请求放开）不变；本轮未新增无鉴权端点。**结论：通过。**
 
-| # | 约束 | 结论 | 证据 |
+### 3. 链接、重定向与请求安全
+
+- 本轮无新外链、无重定向、无新增对外请求；`loadAgents` 仅调本服务 `/agents` 同源接口并带 seq/cwd 防竞态（`Chat.vue:869-890`），过期响应丢弃，无 SSRF 面。**结论：通过。**
+
+### 4. 敏感信息
+
+- `grep` 全部改动文件：无写死的 key/token/password（`winproc.py` 仅函数与注释）；无日志/输出打印用户文本或密钥（`winproc.py`、`shell.py` 无 print/logging 改动）；合并轮落库内容与会话原有存储同库同权，未新增外发。**结论：通过。**
+
+### 5. 资源与拒绝服务
+
+- 黑窗改动纯旗标，不改变超时/截断/终止逻辑（`_run`、`_register` 原有超时与 kill 链路未动）。
+- 合并轮的"瞬时快照 + 不延迟开跑"设计（`tasks.py:1162-1213`）不引入攒窗循环或无限制等待；`withdraw`/`interrupt` 对已合并行的守卫（`tasks.py:864-865` 返回 None；`interrupt` 按队列一轮处理）消除了递归放行/重复开跑路径。**结论：通过。**
+
+### 6. 依赖面
+
+- `git status` 核对 `pyproject.toml`、`frontend/package.json`、`package-lock.json` 无依赖改动（QA §二票 05 亦核对）；`winproc.py` 仅用标准库 `subprocess`。**结论：无新依赖、无可信面变化。**
+
+## 二、发现（低危 / 非阻塞）
+
+| # | 级别 | 位置 | 描述与建议 |
 | --- | --- | --- | --- |
-| 1 | `/api/computer/*` 全方法（含 GET）强制 `computer` 位令牌 | ✅ | `app.py:161-202` `ComputerGate` 最外层：`has_computer(row)` 否则 403；路由内 `computer_transport.py:887-896` `guard()` 二次校验（深层防御） |
-| 2 | 带 `Origin` 的浏览器请求一律 403 | ✅ | `app.py:177-180`（scope 头）+ `computer_transport.py:888-889`（Request 头），双处拒绝 |
-| 3 | 电脑专用令牌（只勾电脑）不能碰其它 API/`/mcp`/面板登录 | ✅ | `auth.py:46-50` `computer_only`；`app.py:193-201`：任何非 `/api/computer/*` 路径带电脑专用令牌即 403（含 `POST /api/auth/check`）；`/mcp` 另有 `McpSwitch`（app.py:144-158） |
-| 4 | 管理员位不隐含 `computer` 位 | ✅ | `app.py:187` 只查 `has_computer`；`db.py:884-887` 各位独立落库 |
-| 5 | `computers.token` 只写不读、不回显明文 | ✅ | `computers.py:309-328` `public_item` 只出 `token_set`/`token_mask`；创建/更新响应均经 `public_item`（api.py:3227-3246）；掩码检测「留空/带掩码=不改」（computers.py:190-195） |
-| 6 | 令牌不进日志/事件/任务载荷/提示词 | ✅ | 载荷只含 `token` 之外字段（computer_transport.py:438-456）；emit 只有 `status` 事件（:1082）；grep 无 token 打日志 |
-| 7 | `status_error` 脱敏 | ✅ | `record_dispatch_result` 只写固定文案（computers.py:390-404）；`write_connect_result` 的 message 来自错误体/连接异常文本，不含本机令牌（客户端令牌只在请求头） |
-| 8 | 公网 `http://` 警告 | ✅ | `computers.py:89-104` `is_public_http`（回环/私网/链路本地豁免）；api.py:3253-3256 注入 `warning`；前端 ComputersSettings.vue `formPublicHttp` |
-| 9 | 远端读面维持 ADR 0044、不改 | ✅ | api.py 中间件 `local_origin_only`（:586-602）未改读逻辑；README 中英均明示「公网必须 HTTPS 隧道/VPN/带鉴权反代」（README.zh-CN.md:324） |
-| 10 | 防环/自指：`instance_id`+`visited`+`computer_hop≤3`，`team_hop` 独立 | ✅ | 提交校验 `computer_transport.py:939-951`（`origin==local`→`self`；`hop>3` 或 `visited` 命中→`loop`）；握手自指检测（:616-617、computers.py:558-559）；`team_hop` 未动 |
-| 11 | 随轮下发的绑定不在远端二次套用 | ✅（更保守） | `tasks.py:1623-1631`：`computer_remote` 任务 `_remote_target` 直接返回 `""`——远端根本不再转发，比 ADR「可按远端本地绑定转发一跳」更严，无环风险 |
-| 12 | `downstream.py` 防绕回闸一字不改 | ✅ | 文件头注释与闸门原样（downstream.py:1-6）；git diff 未含该文件 |
-| 13 | 值守钳制不跨机 | ✅ | `agents.py:43,49` `SCENARIO_CLAMPS`（computer→assistant）；`tasks.py:1656` slot==assistant 返回 `""` |
-| 14 | 输入路径安全：拒绝绝对/`..`/反斜杠/符号链接/超限 | ✅ | `safe_relative_path`（computers.py:462-472）；`prepare_inputs`（computer_transport.py:309-368）：必须绝对路径、`os.path.islink` 拒绝、50MB 上限、文件名去路径 |
-| 15 | 产物路径安全 + sha256 + 大小 + 数量限制 | ✅ | `scan_outputs`（:722-757）拒 symlink（含目录）、50MB/200MB/200 文件；下载逐项校验 sha256+size（:536-537）；本机 `_atomic_write` + 逐组件 symlink 拒绝（:538-548） |
-| 16 | 本机产物下载端点防越界 | ✅ | `resolve_output`（computers.py:475-494）：safe_relative_path + 逐组件 symlink + resolve 包含检查；`task_output_dir` 校验 id |
-| 17 | 隐藏会话/可审计任务 | ✅ | `db.insert_session(..., "computer", ...)`；对话列表过滤 `s.source != 'computer'`（api.py:633）；任务列表含远程任务（api.py:2159-2161） |
-| 18 | 幂等 + 同键异载荷 409 | ✅ | `computer_transport.py:1022-1034,1067-1077`：payload 规范化 sha256，锁内二次复查 |
-| 19 | 输入就绪门（未传齐不入队） | ✅ | `computer_inputs_pending` 门（:1083-1087,1152-1159；tasks.py:1155-1156,1497） |
-| 20 | 失败不回退本机、明确失败 | ✅ | `run_remote_turn` 全部 `fail()` 路径直接落 failed/over_limit（computer_transport.py:572-712），无本地兜底执行 |
-| 21 | 前端 XSS | ✅ | 电脑相关全部模板插值（Vue 自动转义）；`outputUrl` 逐段 `encodeURIComponent`（computerForm.js:93-95）；无新增 v-html/innerHTML |
-| 22 | 破坏性操作确认 | ✅ | 删除电脑走 `askConfirm`（ComputersSettings.vue:7,139） |
-| 23 | 无新依赖、无外发到非必要端点 | ✅ | 复用 httpx；`follow_redirects=False`、`trust_env=False`（computer_transport.py:172-176，防重定向泄令牌/代理环境污染） |
-| 24 | 旧库平滑迁移、单机零回归 | ✅ | `db.py:253-277,769-771`（PRAGMA 检查后 ADD COLUMN）；未配电脑时 `_run_one` 不进新分支（tasks.py:1684） |
+| 1 | 低 | `api.py:1835/1840` → `tasks.py:356-357` | 发送消息的 `body.caller` 由请求方提供（写端点，需 token），未校验长度/字符，`merge_texts` 将其原样拼入 `<queued-message caller="...">` 属性：含 `"` 可破坏块属性结构，也可把来源伪装成 `schedule`/`delivery` 误导界面徽标与模型。建议：caller 限制为已知枚举或 `[A-Za-z0-9:_-]{0,64}`。属既有行为（合并前 caller 即入 DB），非本轮引入，不阻塞。 |
+| 2 | 低 | `tasks.py:1162-1213` | 合并块无条数/字节上限：极端情况下大量长消息排队合并，单轮提示词可能超出模型上下文（现有超限/时限机制兜底，且 `merged_from[].text` 保留原文不丢数据）。建议在 ADR 0138 补一条边界说明或设软上限（如按字节截断为多批），非本轮缺陷。 |
+| 3 | 信息 | `skills.py:324` | git clone 的 Windows 判定用 `sys.platform == "win32"`，其余 7 处用各模块 `IS_WINDOWS`——语义等价（Linux 测试 monkeypatch 的是 `subprocess` 常量路径），仅一致性差异，测试已覆盖（`tests/test_winproc.py`），不阻塞。 |
 
-SQL 注入面：`insert_computer`/`update_computer`（db.py:962-977）列名来自服务端校验后的固定字段集（`validate_new`/`validate_update` 白名单构造），值全部参数化；查询全参数化。无命令/模板注入面：新代码无 eval/exec/subprocess。日志注入面：`log.exception` 只用内部 receipt。
+## 三、执行命令与关键输出
 
-## 三、发现（低危，均不阻塞）
+1. `grep -rn "innerHTML\|v-html" frontend/src --include=*.vue --include=*.js` → 仅 `ChangesDrawer.vue:318/338`、`DiffModal.vue:43`（`diffHtml` 转义后）、`MarkdownView.vue:15`（`renderMarkdown` 先全量转义）。
+2. `grep -rn "javascript:" frontend/src` → 零命中；`target="_blank"` 处均带 `rel="noopener noreferrer"`。
+3. `grep -rn "DETACHED_PROCESS" src/ desktop/` → 源码零命中（仅注释与无关二进制/缓存），`hidden_creationflags` 全 `getattr`、不含 `DETACHED_PROCESS`（`winproc.py:13-23`）。
+4. `grep -rn "hidden_creationflags|CREATE_NO_WINDOW" src/mrouteagent --include=*.py` → 8 处启动点全部接入（`shell.py:62/83/164/521`、`bgshell.py:276`、`computer_backends.py:139/592/695`、`changes.py:476`、`skills.py:324`），POSIX 分支 `start_new_session=True` 与参数不变。
+5. `grep -rnE "(api_key|token|password|secret)\s*=\s*['\"][A-Za-z0-9_-]{8,}"` → 零命中。
+6. `grep -rnE "\beval\(|\bexec\(|pickle|yaml\.load\(|shell=True" src/mrouteagent` → 仅既有 `computer_backends.py:727` 的容错 YAML 读取（本轮未触碰）。
+7. 实跑 `~/mrouteagent/venv/bin/python -m pytest tests/test_winproc.py tests/test_merge_turn.py -q` → **33 passed in 11.68s**。
+8. `grep -rn "caller=" src/mrouteagent` → 外部可控 caller 仅 `api.py:1835/1840`（写端点需 token）。
 
-**L1（低）远端请求体无预读上限**
-- 位置：`computer_transport.py:1130-1135`（Content-Length 头存在才预检；chunked/无长度时 `await request.body()` 全量读入内存后才查 50MB 上限）；`:898-905` `body_json` 同理。
-- 风险：持电脑令牌的对端（或被攻陷的控制器）可用超大请求体造成节点内存耗尽。
-- 定级说明：电脑令牌的对端本就获得「在该节点跑一轮 agent（含 shell 工具）」的能力（这是功能本身），同一信任级别下 DoS 边际风险有限，故定低危。
-- 建议：改为流式读取并逐块计数、超限即断连；或拒绝无 Content-Length/chunked 的输入上传。
+## 四、结论
 
-**L2（低）`GET /api/computers` 读面无令牌，新增暴露电脑清单**
-- 位置：`api.py:3222-3225`；读面策略维持 ADR 0044（GET 不验令牌）。
-- 风险：能连上本节点的任何人可读到已登记电脑的 id/名称/URL/workdir/远端版本/实例 id/绑定 agent/状态——即本机对外拓扑。令牌本身只给掩码，不泄凭据。
-- 说明：与既有读面策略一致、ADR 已声明该边界，但这是新增的信息暴露面。
-- 建议：在 README/界面已明示的基础上，后续拆票考虑把电脑清单读纳入令牌（需解决面板 EventSource/`<img>` 场景，属 ADR 0044 同题）。
+本轮（规格 0137 / ADR 0137、0138、0139）改动面**未发现高危或中危安全漏洞**：前端渲染全链路转义、无注入/越权/敏感信息面、无新依赖、Windows 旗标不改变资源与终止语义。三条低危/信息项均为既有行为或边界建议，不阻塞本轮交付；建议随 ADR 0138 的后续修订一并处理（caller 枚举校验、合并块上限）。
 
-**L3（低）`task_output_dir` 的 task_id 正则未锚定结尾**
-- 位置：`computers.py:457` `re.match(r"[A-Za-z0-9_.-]+", task_id)`——前缀匹配，`"abc/../x"` 也能过。
-- 现状不可达：下载端点先用 `db.get_task(task_id)` 404 拦截（api.py:2331-2334），URL path 段也不含 `/`；但属脆弱写法。
-- 建议：补 `\Z` 锚定，与 `SEGMENT_RE` 一致。
+遗留人工确认项（沿用 QA 报告 §五）：AC1-W6 Windows 实机黑窗效果须实机验证，WSL 环境无法代验。
 
-**L4（低）`prepare_inputs` 只检查路径末段的符号链接**
-- 位置：`computer_transport.py:332-333`；中间目录组件是 symlink 时不拒绝。
-- 风险：本机语义下仅同用户权限读文件，且文件由指令显式引用，非安全边界；仅与 ADR「拒绝符号链接」的字面有偏差。
-- 建议：逐组件 `os.path.islink`（与产物回传侧 `_fetch_outputs`/`resolve_output` 的做法对齐）。
+## 五、复检二（2026-12-27 追加项：群会话排不到最前的修复）
 
-**备忘（非缺陷）**
-- 远端无法约束控制器提交的 `workdir`（`_probe_workdir` 会在任意可写绝对路径建目录，computer_transport.py:141-156）——同一信任级别（对端已可执行命令），建议 P1 提供节点侧 workdir 允许目录白名单。
-- `mask_token` 露首 4（固定前缀 `nat_`）+ 末 4（computers.py:135-142），与现有 `mask()` 风格一致，可接受。
-- `POLL_MAX_S=24h`（computer_transport.py:43）：无时限的远程轮最多轮询 24h，有上限、不无限，可接受。
+针对后续追加的 bug 修复（群容器 `source='team'` 的 `updated_at` 不随群消息/成员轮更新，导致会话列表排不到最前）重新复检，结论：**通过，无新增安全发现**。
 
-## 四、信任模型备注（写入报告供后续评估）
-
-一块「电脑令牌」= 对端可在本节点驱动一轮带内置工具（含 shell）的 agent 运行，等效于对本机的代码执行授权。因此：令牌的保管（本机 SQLite 明文，同供应商密钥，ADR 已接受）、最小权限（电脑专用令牌不能碰面板/MCP）、以及公网暴露警告（HTTPS/VPN/反代）是这套功能真正的安全边界；本轮在这三处均已落实并有测试覆盖（test_computer_transport.py 的令牌门/Origin 403/电脑专用令牌用例等）。
-
-## 五、结论
-
-ADR 0130 与规格 0130 的安全约束（凭据门、Origin 拒绝、只写不读、防环/自指、文件通道路径/校验/限额、防绕回闸不动、值守钳制、失败不回退）**全部落实且有自动化测试佐证**；未发现高危/中危漏洞，4 条低危均不阻塞合入，修复建议已列。**安全复检：PASS**。
+- `db.py::add_team_message`（`db.py:1183-1196`）：新增 `UPDATE sessions SET updated_at = ? WHERE id = ?`——SQL 全参数化，时间戳服务端 `time.time()` 生成，`group_id` 为内部调用链（`TaskManager`）传入的非外部自由文本；无注入面。
+- `tasks.py::_publish` 的 `status` 分支（`tasks.py:2091-2096`）：对成员会话（`team_id` 非空）追加一次参数化 `SELECT team_id` + `db.update_session(owner["team_id"])`。`update_session`（`db.py:1175-1178`）的列名来自 `**fields`，此处调用不传任何外部字段、仅默认 bump `updated_at`，与既有调用模式一致；无字段注入面。资源影响为每个 status 事件多一条 UPDATE，仅轻微性能开销，非安全问题。
+- `db.py::_migrate` 启动回填（`db.py:741-749`）：两条 UPDATE 全部为固定常量 SQL（子查询取 `MAX(tm.created_at)` / 成员任务时间），无外部输入参与；`MAX(updated_at, …)` 幂等，重复启动不会回退或放大时间戳。
+- 实跑：`~/mrouteagent/venv/bin/python -m pytest tests/test_team.py tests/test_sessions.py -q` → **107 passed in 91.13s**（含新增 `test_team_activity_puts_the_group_first_in_the_session_list`、`test_migration_bumps_stale_team_session_updated_at`）。
+- 结论：三处改动均参数化、无外部可控输入进入 SQL/命令/路径，无敏感信息面变化；维持整体 PASS。

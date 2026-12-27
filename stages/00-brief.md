@@ -1,10 +1,8 @@
 STATUS: DONE
 
-需求说明：为 MRouteAgent 增加多"电脑"支持——把单机平台扩展成"一台主控 + 多台可指派执行电脑"，系统设置新增"电脑设置"页，agent 可指定运行在哪台电脑；电脑为局域网/互联网上的 mrouteagent 节点，支持多 AI 后端，主传输用 mrouteagent 并新增文件传输。
-完整需求见 `docs/briefs/MRouteAgent-computers-brief.md`。
+需求说明：三项功能调整——① Windows 下 PowerShell 等子进程弹出黑窗；② 排队信息（人发的、exec_run_then、定时器）自动排队不掐断正在运行的命令，当前轮完成后整合后再发给 LLM；③ 系统和项目都没有自定义 agent 时，创建和设置对话时不要出现「agent团队」（有通用 agent 和其它可用 agent 时才显示）。
+完整需求见 `docs/briefs/MRouteAgent-queue-prompt-team-brief.md`。
 
-门控：老板原要求等「更新模型配置 json」会话完成后再建分支开工。2026-12-20 老板发「继续」视为门控解除；已核对 `src/mrouteagent/model_prices.json` 的 `checked: 2026-12-20`、`usd_cny: 6.7` 与该轮一致，确认json侧产物在位。现按 brief 第 10 节启动全团队工作流（第一棒数据分析师）。
+定稿方案：`docs/pm/plan-MRouteAgent-queue-prompt-team.md`（P0/P1、边界 E1–E20、验收 AC1-W1..W6 / AC2-Q1..Q12 / AC3-T1..T6 / AC-G1..G2），决策记录 `docs/pm/decision-log.md` §七；调研见 `docs/research/research-MRouteAgent-queue-prompt-team.md`，交互体验评审见 `docs/ux/ux-review-MRouteAgent.md`。关键取舍：黑窗统一 `CREATE_NO_WINDOW`（禁与 `DETACHED_PROCESS` 同用）；排队整合只限 `team_id` 为空的普通对话的 `chat` 行、≥2 条才合并、显式推翻 ADR 0013「不合并」；「agent团队」显隐按 `/agents` 的 `ok` 候选判定、fail-open。
 
-分支：老板要求从 main 开新分支做。助手无命令行，建分支由具备命令执行能力的成员（开发工程师）在实现阶段第一步完成；勿回退/提交他人未提交的改动。
-
-注：本 brief 独立于 `docs/briefs/MRouteAgent-brief.md`（群消息撤回）与 `docs/briefs/MRouteAgent-team-model-fallback-brief.md`（团队模型回退），三条需求各自独立。
+本 brief 补齐原方案 D15 标注的缺口（此前未建 brief、未改本文件）。下一步：产品经理回填 decision-log §7.3 并定稿后，请架构师访谈产出 ADR 0137（黑窗）/ 0138（排队合并）/ 0139（显隐）。

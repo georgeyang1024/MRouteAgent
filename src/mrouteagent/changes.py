@@ -17,11 +17,13 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from .tools.fs import resolve_path
+from .winproc import hidden_creationflags
 
 # 超过这个字节数的文件/记录内容不再预览、不允许操作（代码常量，spec 0113）。
 OVERSIZED_BYTES = 200 * 1024
@@ -466,8 +468,12 @@ def _command_targets(command: str) -> list[str]:
 # 仓库改动（git）
 # ---------------------------------------------------------------------------
 
+IS_WINDOWS = sys.platform == "win32"
+
+
 def _git(root: str, *args: str, timeout: int = 10, stdin: bytes | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=timeout, input=stdin)
+    return subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=timeout, input=stdin,
+                          **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {}))
 
 
 def repo_root(cwd: str) -> str | None:

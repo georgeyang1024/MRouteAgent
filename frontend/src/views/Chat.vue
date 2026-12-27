@@ -29,10 +29,15 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, agentSwitchNeedsConfirm, a
   chipName, chipText, chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
-import { emptyTeamStreamState, isTeamChoice, isTeamSession, memberTimeline, mergeSessions, mergeTeamMessages,
+import { modelPathText, modelsLabel } from '../modelPath'
+import { emptyTeamStreamState, hasUsableAgent, isTeamChoice, isTeamSession, memberTimeline, mentionLookup, mergeSessions, mergeTeamMessages,
   teamCreateBody, teamMemberEntries, teamOptions, teamQueueView, teamRows, teamRunByMessage, teamRunningMembers,
   teamRunTailText, teamRunThinkingText, teamStreamApply, teamSummaryView, teamTracePaths, teamTraceView,
   TEAM_VALUE } from '../team'
+
+// 模型显示口径（2026-12-27）：开始模型 → 轮换 N 次 → 最终模型
+const modelPathLabel = (p) => modelPathText(p, (n) => t('common.switches', { n }))
+const modelsText = (ms) => modelsLabel(ms, null, (n) => t('common.switches', { n })) || '—'
 
 // -- the diff modal of an edit tool call ----------------------------------------
 // Held by the tool call's id and looked up in the current turns (DiffModal.vue).
@@ -410,7 +415,7 @@ watch(() => form.cwd, () => {
 })
 
 async function createSession() {
-  const isTeam = isTeamChoice(form.agent)
+  const isTeam = isTeamChoice(form.agent) && showTeam.value
   const useAgent = !isTeam && form.agent && form.agent !== MAIN_AGENT_NAME
   if (!useAgent && !form.choice) return // the system's choice has not arrived yet
   formError.value = ''
@@ -503,7 +508,10 @@ watch(() => teamRunRows.value.length, (n, prev) => {
   if (n > (prev || 0)) nextTick(() => stickToBottom(true))
 })
 // 排队列表（票 06）：待处理消息由服务端判定，前端只画 @ 标记与操作按钮。
-const teamQueue = computed(() => teamQueueView(teamLive.value, teamMembers.value))
+const teamQueue = computed(() => teamQueueView(teamLive.value, teamMembers.value, { general: t('chat.teamGeneral') }))
+// 群里 @ 点名的渲染表（2026-12-27）：消息文本里存的是 @id（agent 文件名），
+// 气泡里显示成「@显示名(id)」（没有显示名就 @id）的可点击链接，点进该成员的对话；非群聊/成员表没到时为空表。
+const mentionMap = computed(() => mentionLookup(teamMembers.value, { general: t('chat.teamGeneral') }))
 const teamSummary = computed(() => teamSummaryView(teamLive.value.summary))
 const teamBusy = computed(() => (teamLive.value.members || []).some((m) => m?.task && ['running', 'queued'].includes(m.task.status)))
 const teamCompacting = computed(() => (teamLive.value.members || []).some((m) => m?.task?.mode === 'compact' && m.task.status === 'running'))
@@ -828,7 +836,9 @@ async function setModel(e) {
 // list comes from the working directory (project agents first, then the
 // system ones); the main agent is always the first entry.
 const agentCandidates = ref([])
-const agentsReady = ref(false) // the fetch has settled, success or failure
+// /agents 加载状态（ADR 0139）：seq/cwd 用来丢弃过期响应（A→B 切目录时 A 的慢响应不覆盖 B）；
+// status = loading（还没返回 / 加载中）| ready（该 cwd 成功返回）| error（请求失败）
+const agentLoad = reactive({ seq: 0, cwd: '', status: 'loading' })
 const agentMenu = ref(false) // the chip's popup: the same list the "@" popup shows
 const agentSlot = ref(null) // the chip and its popup, so a click outside closes the popup
 const agentOptions = computed(() => [
@@ -841,7 +851,12 @@ const agentOptions = computed(() => [
   })),
 ])
 // 只有新建对话下拉多一项建群入口；胶囊、@ 补全和设置弹窗的 agent 列表不变。
-const dialogAgentOptions = computed(() => teamOptions(agentOptions.value, t('chat.teamName')))
+// fail-open（ADR 0139）：加载中或失败保持显示；只有当前 cwd 成功返回且 0 条 ok===true 才隐藏。
+const showTeam = computed(() => agentLoad.status !== 'ready' || hasUsableAgent(agentCandidates.value))
+const dialogAgentOptions = computed(() => teamOptions(agentOptions.value, t('chat.teamName'), showTeam.value))
+// 隐藏即重置（ADR 0139）：切目录、首次加载完成、失败重试成功三条路径都覆盖，
+// 原生 select 不留空白选中，也不会在无可用自定义 agent 时按 team:true 提交建群。
+watch(showTeam, (show) => { if (!show && form.agent === TEAM_VALUE) form.agent = MAIN_AGENT_NAME })
 const useDialogAgent = computed(() => !!form.agent && form.agent !== MAIN_AGENT_NAME && !isTeamChoice(form.agent))
 // The same line in the "@" list and the chip popup: a defined model, or the
 // system setting for the main agent (which has no model of its own).
@@ -850,17 +865,28 @@ function agentListModel(a) {
     random: t('chat.agentModelRandom'), auto: (order) => t('chat.autoOrder_' + order) })
 }
 async function loadAgents(cwd) {
+  const target = cwd === undefined ? (session.value?.cwd || '') : cwd
+  const seq = ++agentLoad.seq
+  // 切了目录：旧候选立刻清空、状态置 loading（fail-open 先保持显示 agent团队）
+  if (agentLoad.cwd !== target) agentCandidates.value = []
+  agentLoad.cwd = target
+  agentLoad.status = 'loading'
   try {
-    const r = await api.get('/agents?' + new URLSearchParams({ cwd: cwd || session.value?.cwd || '' }))
+    const r = await api.get('/agents?' + new URLSearchParams({ cwd: target }))
+    if (seq !== agentLoad.seq || target !== agentLoad.cwd) return // 过期响应：丢弃
     agentCandidates.value = r.items || []
+    agentLoad.status = 'ready'
   } catch {
+    if (seq !== agentLoad.seq || target !== agentLoad.cwd) return
     agentCandidates.value = []
+    agentLoad.status = 'error'
   } finally {
-    agentsReady.value = true
-    // 列表到了弹层会长高，重新定位一次；必须在 nextTick 里量：此刻 Vue 还没把
-    // 新列表写进 DOM，同步量出来的是旧条数的高度，第一次打开就会按矮弹层定位、
-    // 底部被截掉（第二次打开列表已在缓存，才恢复正常）。
-    nextTick(() => { if (agentMenu.value) placeAgentMenu() })
+    if (seq === agentLoad.seq) {
+      // 列表到了弹层会长高，重新定位一次；必须在 nextTick 里量：此刻 Vue 还没把
+      // 新列表写进 DOM，同步量出来的是旧条数的高度，第一次打开就会按矮弹层定位、
+      // 底部被截掉（第二次打开列表已在缓存，才恢复正常）。
+      nextTick(() => { if (agentMenu.value) placeAgentMenu() })
+    }
   }
 }
 // 胶囊弹层（ADR 0116 §6，2026-12-11 补）：固定定位按胶囊锚点计算并收敛进视口，
@@ -917,7 +943,7 @@ const agentDismissed = ref(null) // Esc closes it until the typed name changes a
 const agentOpen = computed(() => !!(agentCompletion.value && agentCompletion.value.query !== agentDismissed.value))
 watch(() => agentCompletion.value?.query, () => { agentActive.value = 0 })
 watch(draft, (d) => { if (agentQuery(d) === null) agentDismissed.value = null })
-watch(agentOpen, (open) => { if (open && !isTeam.value && !agentsReady.value) loadAgents() })
+watch(agentOpen, (open) => { if (open && !isTeam.value && agentLoad.status !== 'ready') loadAgents() })
 const agentMenuEl = ref(null)
 watch(agentActive, () => nextTick(() => {
   agentMenuEl.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
@@ -991,7 +1017,7 @@ async function pickAgent(name, mention) {
 async function openAgentMenu() {
   agentMenu.value = !agentMenu.value
   if (!agentMenu.value) return
-  if (!agentsReady.value) loadAgents()
+  if (agentLoad.status !== 'ready') loadAgents()
   await nextTick()
   placeAgentMenu()
 }
@@ -2003,7 +2029,9 @@ let releasedEarly = false // 麦克风还没打开就松开了
 let asrPoll = null // 下载中时刷新输入框上方的状态说明
 const editorPlaceholder = computed(() => {
   if (dropping.value) return t('chat.imageDrop')
-  const base = busy.value ? t('chat.placeholderBusy') : t('chat.placeholder')
+  const base = busy.value
+    ? t(waiting.value.length >= 2 ? 'chat.placeholderBusyMerged' : 'chat.placeholderBusy')
+    : t('chat.placeholder')
   return micBlocked || !props.id ? base : base + t('chat.voiceHint')
 })
 
@@ -3156,7 +3184,7 @@ async function confirmPurge() {
               <p v-if="!teamRowsView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.teamEmpty') }}</p>
               <div v-for="row in teamRowsView" :key="row.id" class="team-row" :class="['team-' + row.kind, { 'team-cancelled': row.cancelled }]">
                 <template v-if="row.kind === 'user'">
-                  <div class="bubble user"><MarkdownView :text="row.text" /></div>
+                  <div class="bubble user"><MarkdownView :text="row.text" :mentions="mentionMap" /></div>
                 </template>
                 <!-- 成员回复与成员位置的错误气泡都署名；发言人也可直接进该成员的会话（票 07） -->
                 <template v-else>
@@ -3172,13 +3200,13 @@ async function confirmPurge() {
                   <div v-if="row.kind === 'notice'" class="bubble team-notice-bubble"
                        :class="{ cancelled: row.cancelled, failed: row.noticeStatus === 'failed', progress: row.progress }">
                     <StatusBadge v-if="row.noticeStatus && row.noticeStatus !== 'succeeded'" :status="row.noticeStatus" />
-                    <div v-if="row.text && !row.cancelled" class="team-notice-text"><MarkdownView :text="row.text" /></div>
+                    <div v-if="row.text && !row.cancelled" class="team-notice-text"><MarkdownView :text="row.text" :mentions="mentionMap" /></div>
                   </div>
-                  <div v-else class="bubble assistant"><MarkdownView :text="row.text" /></div>
+                  <div v-else class="bubble assistant"><MarkdownView :text="row.text" :mentions="mentionMap" /></div>
                   <div v-if="row.meta || row.task_id || row.session_id" class="team-meta note">
                     <template v-if="row.meta">
                       <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(row.meta.seconds) }}</span>
-                      <span v-if="row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ row.meta.model }}</span></span>
+                      <span v-if="row.meta.model" class="stat model" :title="row.meta.model.all"><UiIcon name="bot" :size="13" /> <span class="mono">{{ modelPathLabel(row.meta.model) }}</span></span>
                       <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: row.meta.tools }) }}</span>
                     </template>
                     <span v-if="row.task_id" class="stat mono">#{{ row.task_id }}</span>
@@ -3213,10 +3241,10 @@ async function confirmPurge() {
             <template v-else>
               <p v-if="!memberTimelineView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
               <template v-for="item in memberTimelineView" :key="item.key">
-                <ChatTurn v-if="item.kind === 'turn'" :turn="item.turn" :live="live" @diff="openDiff" />
+                <ChatTurn v-if="item.kind === 'turn'" :turn="item.turn" :live="live" :mentions="mentionMap" @diff="openDiff" />
                 <div v-else class="team-row" :class="['team-' + item.row.kind, { 'team-cancelled': item.row.cancelled }]">
                   <template v-if="item.row.kind === 'user'">
-                    <div class="bubble user"><MarkdownView :text="item.row.text" /></div>
+                    <div class="bubble user"><MarkdownView :text="item.row.text" :mentions="mentionMap" /></div>
                   </template>
                   <template v-else>
                     <div class="team-speaker">
@@ -3230,13 +3258,13 @@ async function confirmPurge() {
                     <div v-if="item.row.kind === 'notice'" class="bubble team-notice-bubble"
                          :class="{ cancelled: item.row.cancelled, failed: item.row.noticeStatus === 'failed', progress: item.row.progress }">
                       <StatusBadge v-if="item.row.noticeStatus && item.row.noticeStatus !== 'succeeded'" :status="item.row.noticeStatus" />
-                      <div v-if="item.row.text && !item.row.cancelled" class="team-notice-text"><MarkdownView :text="item.row.text" /></div>
+                      <div v-if="item.row.text && !item.row.cancelled" class="team-notice-text"><MarkdownView :text="item.row.text" :mentions="mentionMap" /></div>
                     </div>
-                    <div v-else class="bubble assistant"><MarkdownView :text="item.row.text" /></div>
+                    <div v-else class="bubble assistant"><MarkdownView :text="item.row.text" :mentions="mentionMap" /></div>
                     <div v-if="item.row.meta || item.row.task_id || item.row.session_id" class="team-meta note">
                       <template v-if="item.row.meta">
                         <span class="stat"><UiIcon name="timer" :size="13" /> {{ fmtDuration(item.row.meta.seconds) }}</span>
-                        <span v-if="item.row.meta.model" class="stat"><UiIcon name="bot" :size="13" /> <span class="mono">{{ item.row.meta.model }}</span></span>
+                        <span v-if="item.row.meta.model" class="stat model" :title="item.row.meta.model.all"><UiIcon name="bot" :size="13" /> <span class="mono">{{ modelPathLabel(item.row.meta.model) }}</span></span>
                         <span class="stat"><UiIcon name="wrench" :size="13" /> {{ t('chat.teamTools', { n: item.row.meta.tools }) }}</span>
                       </template>
                       <span v-if="item.row.task_id" class="stat mono">#{{ item.row.task_id }}</span>
@@ -3273,7 +3301,8 @@ async function confirmPurge() {
             </div>
           </div>
           <div v-if="!isTeam && waiting.length" class="waiting">
-            <div class="small muted">{{ t('chat.waitingTitle', { n: waiting.length }) }}</div>
+            <div class="small muted">{{ waiting.length >= 2 ? t('chat.waitingTitleMerged', { n: waiting.length }) : t('chat.waitingTitle', { n: waiting.length }) }}</div>
+            <div v-if="waiting.length >= 2" class="small muted">{{ t('chat.waitingMergeHint') }}</div>
             <div v-for="(task, i) in waiting" :key="task.id" class="waiting-item">
               <span class="small muted">{{ i + 1 }}</span>
               <span class="ellipsis" :title="turnText(task)">{{ turnText(task) }}<span v-if="task.attachments?.length" class="muted images-tag">{{ t('chat.imagesTag', { n: task.attachments.length }) }}</span></span>
@@ -3760,7 +3789,7 @@ async function confirmPurge() {
               <pre>{{ row.instruction || row.title }}</pre>
               <dl class="kv">
                 <dt>{{ t('chat.actReceipt') }}</dt><dd class="mono">{{ row.id }}</dd>
-                <dt>{{ t('chat.actModels') }}</dt><dd>{{ (row.models || []).join(' → ') || '—' }}</dd>
+                <dt>{{ t('chat.actModels') }}</dt><dd :title="(row.models || []).join(' → ')">{{ modelsText(row.models) }}</dd>
                 <dt>{{ t('chat.actStarted') }}</dt><dd>{{ fmtClock(row.started_at || row.created_at) }} · {{ actMeta(row) }}</dd>
               </dl>
               <a :href="'#/tasks/' + row.id" class="small">{{ t('chat.actTrace') }} ▸</a>
@@ -4003,6 +4032,6 @@ async function confirmPurge() {
   </div>
 
   <TeamTraceModal :row="traceRow" :turn="traceTurn" :status="traceStatus" :error="traceError" :live="live"
-                  @close="closeTeamTrace" @retry="loadTeamTrace(traceRow?.task_id)" @diff="openDiff" />
+                  :mentions="mentionMap" @close="closeTeamTrace" @retry="loadTeamTrace(traceRow?.task_id)" @diff="openDiff" />
   <DiffModal :call="diffCall" @close="closeDiff" />
 </template>

@@ -312,8 +312,10 @@ class TeamModelFallback:
 
 
 def team_member_prompt_section(db: Database, session: dict) -> str:
-    """成员模式的团队协作提示（ADR 0124）：不能使用子智能体，改为在回复里
-    @成员名 走群聊 @ 路由。成员名单从所属群实时读取，不写入提示词快照。"""
+    """成员模式的 `<mode>` 段落（ADR 0124）：整段替换普通对话的 chat 段，
+    说明当前在团队成员模式、要做的团队协作、实时成员名单与 @ 点名规则，
+    不能使用子智能体。成员名单从所属群实时读取，不写入提示词快照（快照存
+    `{mode}` 占位符，每轮渲染时替换）。"""
     if not is_team_member_session(session):
         return ""
     team_id = session.get("team_id") or ""
@@ -326,26 +328,44 @@ def team_member_prompt_section(db: Database, session: dict) -> str:
     cwd = team.get("cwd") or session.get("cwd") or "."
 
     def token(agent: str) -> str:
-        if not agent:
-            return "@" + MAIN_AGENT_NAME
-        who = agents.display_name(cwd, agent)
-        if who and who != MAIN_AGENT_NAME and not any(ch.isspace() for ch in who):
-            return "@" + who
-        return "@" + agent
+        # 点名一律用 agent 名（YAML 文件名）：文本与存储里都是 @id，显示名只在
+        # 括号里给人看（2026-12-27）。@main 指通用成员（ADR 0124）。
+        return "@" + (agent or MAIN_AGENT_NAME)
 
-    names = [token(m["agent"] or "") for m in members]
-    me = token(session.get("agent") or "")
+    def listed(agent: str) -> str:
+        tok = token(agent)
+        if not agent:
+            return f"{tok} (General agent)"
+        who = agents.display_name(cwd, agent)
+        if who and who != agent and who != MAIN_AGENT_NAME and not any(ch.isspace() for ch in who):
+            return f"{tok}({who})"
+        return tok
+
+    names = [listed(m["agent"] or "") for m in members]
+    me_agent = session.get("agent") or ""
+    me = token(me_agent)
+    # 举例点名用一个真实存在的其他成员（@id），没有别的成员时退回通用成员。
+    others = [token(m["agent"] or "") for m in members if (m["agent"] or "") != me_agent]
+    example = others[0] if others else token("")
+    title = team.get("title") or "agent team"
     return (
-        "<agent_team>\n"
-        f"You are {me}, a member of the agent team \"{team.get('title') or 'agent team'}\" in a group chat. "
-        "Sub-agents / AgentTasks are not available in a team member conversation: do not try to start them; "
-        "handle the work yourself or hand it to another member with a mention.\n"
-        "To ask another member to act, mention them in your final reply as @name (at the start or after a space), "
-        "for example: @reviewer please check ... . Valid member mentions in one reply are relayed in order; "
-        f"@{MAIN_AGENT_NAME} addresses the General agent. Mentioning yourself, non-members or @all is ignored. "
-        "Your reply text stays in the group timeline.\n"
-        f"Team members: {', '.join(names)}\n"
-        "</agent_team>"
+        "<mode>\n"
+        f"Mode: team member — you are {me} in the group chat of the agent team \"{title}\". "
+        "You work in team collaboration: your replies go to the group timeline, where the user and the "
+        "other members read them; earlier group turns are above.\n\n"
+        "Your job: carry out what the group asks of you, directly. Sub-agents / AgentTasks are not "
+        "available in a team member conversation: do not try to start them; handle the work yourself, "
+        "or hand it to another member with a mention.\n\n"
+        f"Your teammates: {', '.join(names)}\n\n"
+        "Collaborating: to ask another member to act, mention them by their @id (the agent name, the "
+        "part before any parentheses) at the start of your reply or after a space — for example: "
+        f"\"{example} please check ...\". All valid member mentions in one reply are relayed in order. "
+        f"@{MAIN_AGENT_NAME} reaches the General agent; mentioning yourself, non-members or @all is "
+        "ignored. Your reply text stays in the group timeline.\n\n"
+        "Reply directly and briefly; back what you say with evidence where it matters (`path:line`, "
+        "commands with their key output, URLs); ask one short question in the group when an ambiguity "
+        "would change what you do.\n"
+        "</mode>"
     )
 
 
@@ -444,7 +464,7 @@ def _task_meta(task: dict | None) -> dict:
 
 def extra_section(db: Database, session: dict | None, task: dict | None = None) -> str:
     """Append the assistant mode paragraph selected for this turn, or the
-    team-member collaboration section (ADR 0124)."""
+    team-member mode paragraph (ADR 0124) that replaces `{mode}`."""
     meta = _task_meta(task)
     if meta.get("computer_remote"):
         extra = (meta.get("computer_payload") or {}).get("extra_system") or ""
@@ -1111,7 +1131,12 @@ class Agent:
             version = self.db.get_system_prompt(snap["prompt_id"])
             # A snapshot stored before the appended-message rule existed is
             # recomposed once, so the task prompt always carries it.
-            if version and not (mode == "task" and CALLER_MESSAGE_MARKER not in version["content"]):
+            # 成员模式（ADR 0124）：旧快照存的是 chat 段（没有 `{mode}` 占位符），
+            # 重算一次，让成员轮的 `<mode>` 换成团队协作段。
+            team_mode = (is_team_member_session(session)
+                         and bool(team_member_prompt_section(self.db, session)))
+            if version and not (mode == "task" and CALLER_MESSAGE_MARKER not in version["content"]) \
+                    and not (team_mode and "{mode}" not in version["content"]):
                 return version["content"]
         entries = self.memory.guidance_entries() if "memory_search" in tool_names else None
         task_cwd = session.get("cwd") if session else None
@@ -1326,10 +1351,27 @@ class Agent:
             except OSError:
                 pass  # the model finds out when it writes there, and can say so
         # A message typed by a person may start with /skill-name: that skill's instructions go along with it.
-        content, named = (skills.attach(task["instruction"], task["cwd"], session_options(session),
-                                         skills.system_off(self.db))
-                          if mode == "chat" and not remote_meta.get("computer_remote")
-                          else (task["instruction"], []))
+        # 合并轮（ADR 0138）：task.meta.merged_from 存在时按每条排队原文挂载技能，
+        # 命中并集去重后汇总一个 <requested_skills> 附在合并块末尾；落库的
+        # instruction 与 merged_from[].text 都不写技能全文。
+        merged_from: list[dict] = []
+        try:
+            _meta = json.loads(task.get("meta") or "{}")
+        except (TypeError, ValueError):
+            _meta = {}
+        if isinstance(_meta, dict) and isinstance(_meta.get("merged_from"), list):
+            merged_from = [e for e in _meta["merged_from"]
+                           if isinstance(e, dict) and isinstance(e.get("text"), str) and e["text"]]
+        if mode == "chat" and not remote_meta.get("computer_remote"):
+            if merged_from:
+                suffix, named = skills.attach_merged([e["text"] for e in merged_from], task["cwd"],
+                                                     session_options(session), skills.system_off(self.db))
+                content = task["instruction"] + suffix
+            else:
+                content, named = skills.attach(task["instruction"], task["cwd"], session_options(session),
+                                               skills.system_off(self.db))
+        else:
+            content, named = task["instruction"], []
         if named:
             emit("skills_attached", {"skills": [{"name": s["name"], "path": s["path"]} for s in named]})
         # agent 团队（ADR 0122）：群上下文由 team_dispatch 在派发前作为带

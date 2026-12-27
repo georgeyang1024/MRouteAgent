@@ -264,7 +264,7 @@ def test_local_cancel_notifies_remote_and_team_remote(tmp_path, monkeypatch):
             t = wait_task(c, tid)
             assert t["status"] == "cancelled"
             wait_for(lambda: (remote.db.get_task(remote_rid) or {}).get("status") == "cancelled")
-            # team: bound member runs remotely and gets the <agent_team> section; offline member fails as notice
+            # team: bound member runs remotely and gets the team-member <mode> block; offline member fails as notice
             gid = c.post("/api/sessions", json={"cwd": str(proj), "team": True}).json()["id"]
             members = {m["agent"]: m for m in c.get(f"/api/sessions/{gid}/team-members").json()["items"]}
             assert members["worker"]["computer"]["id"] == "office-pc"
@@ -287,7 +287,7 @@ def test_local_cancel_notifies_remote_and_team_remote(tmp_path, monkeypatch):
             # FakeLLM was replaced; check the payload sent in the remote task meta instead
             rt = remote.db.all("SELECT meta FROM tasks ORDER BY created_at DESC LIMIT 1")[0]
             payload = json.loads(rt["meta"])["computer_payload"]
-            assert "<agent_team>" in payload["extra_system"]
+            assert "Mode: team member" in payload["extra_system"] and "</mode>" in payload["extra_system"]
             # offline member: failure notice with the computer name, worker timeline intact
             c.post(f"/api/sessions/{gid}/messages", json={"text": "@offline hello"})
             def offline_notice():

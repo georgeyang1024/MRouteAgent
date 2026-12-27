@@ -5,6 +5,7 @@ to the panel."""
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import logging
 import re
@@ -51,9 +52,10 @@ TEAM_CONTEXT_LIMIT = 16000
 TEAM_BROADCAST_LIMIT = 32000
 # 子任务结论回流群时间线时的节选长度：群里的成员看证据，完整结果仍在任务行。
 TEAM_CHILD_TEXT_LIMIT = 4000
-# 成员回复 @ 成员时的自动接力最大跳数（ADR 0124）：用户首发 hop 0，
-# 成员回复触发的派发 +1；到 hop 3 的回复不再自动路由，避免互 @ 无限循环。
-TEAM_MENTION_MAX_HOPS = 3
+# 成员回复 @ 成员时的自动接力上限（ADR 0124 2026-12-27 修订）：用户首发 hop 0，
+# 成员回复触发的派发 +1。互 @ 循环由 team_chain_loops 按成员序列周期识别，
+# 这个上限只作非重复长链的兜底，避免一直接力烧 token。
+TEAM_MENTION_MAX_HOPS = 20
 # 群聊摘要的单次生成预算（票 09）：无工具调用，只写一段可注入的文本。
 TEAM_SUMMARY_MAX_TOKENS = 1500
 # 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
@@ -122,6 +124,43 @@ def _task_hop(task: dict | None) -> int:
         return 0
 
 
+def _task_team_chain(task: dict | None) -> list[str]:
+    """这条成员轮自动接力链的成员序列（ADR 0124 修订）：meta 的 team_chain，缺省空。"""
+    raw = (task or {}).get("meta")
+    try:
+        data = json.loads(raw or "{}")
+        chain = data.get("team_chain")
+        if isinstance(chain, list):
+            return [str(item) for item in chain]
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def team_chain_loops(chain: list[str]) -> bool:
+    """接力链是否已进入循环（ADR 0124 修订）：链尾连续出现同一个周期序列
+    两次以上且仍在继续（至少 2p+1 项同一周期）。允许正常回访与多轮往返，
+    拦下 A/B 互 @ 这类反复点名；只看链尾，不受进入循环前的前缀影响。"""
+    n = len(chain)
+    for period in range(1, n // 2 + 1):
+        if n < 2 * period + 1:
+            continue
+        tail = chain[-(2 * period + 1):]
+        if all(tail[i] == tail[i - period] for i in range(period, len(tail))):
+            return True
+    return False
+
+
+def _task_wrap_up(task: dict | None) -> bool:
+    """这条成员轮是否是接力停止后由通用 agent 给出的收尾结论（ADR 0124 修订）。"""
+    raw = (task or {}).get("meta")
+    try:
+        data = json.loads(raw or "{}")
+        return bool(isinstance(data, dict) and data.get("team_wrap_up"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
 def _task_team_message_id(task: dict | None) -> int:
     """这条任务派发时锚定的群消息/回复行 id（ADR 0129 锚点守卫）：缺省 0。"""
     raw = (task or {}).get("meta")
@@ -133,24 +172,31 @@ def _task_team_message_id(task: dict | None) -> int:
 
 def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, caller: str,
                   attachments: list[str] | None = None, before: int | None = None,
-                  hop: int = 0) -> str:
+                  hop: int = 0, chain: list[str] | None = None,
+                  wrap_up: bool = False) -> str:
     """把一条群消息投给某个成员会话：先把该成员没见过的群时间线增量写进它的
     历史，再像普通消息一样投递（ADR 0122）。`before` 是当前群消息 id，它本身
     就是本轮指令，不重复广播；接力时晚于它的上一位回复照样落史。
-    `hop` 是自动接力跳数（ADR 0124），成员回复触发的派发 > 0。"""
+    `hop` 是自动接力跳数（ADR 0124），成员回复触发的派发 > 0；`chain` 是到
+    上一位发言为止的接力成员序列，用于识别互 @ 循环（ADR 0124 修订）。
+    `wrap_up` 标记接力停止后由通用 agent 给出结论的收尾轮，不再触发接力。"""
     db = tasks.db
     payload = db.team_broadcast(group_id, member["team_seen"] or 0, before=before,
                                 skip_speaker=member["agent"] or "")
     db.append_team_broadcast(member["id"], payload)
     # meta 不再带群上下文正文，但 team_message_id 仍要留：排队列表、撤回、插话
-    # 都靠它反查这条群消息派出的轮次（票 04/06）；team_hop 供回复 @ 路由限深。
+    # 都靠它反查这条群消息派出的轮次（票 04/06）；team_hop/team_chain 供回复 @
+    # 路由限深与循环识别。
     meta: dict = {}
     if before:
         meta["team_message_id"] = before
     if hop:
         meta["team_hop"] = int(hop)
+    meta["team_chain"] = list(chain or []) + [member["agent"] or ""]
+    if wrap_up:
+        meta["team_wrap_up"] = True
     return tasks.send(member["id"], group_message, caller=caller,
-                      attachments=attachments, meta=meta or None)
+                      attachments=attachments, meta=meta)
 
 
 def broadcast_team_rows(db, group_id: str, *, skip_session: str | None = None,
@@ -249,13 +295,21 @@ def team_timeline_listener(db, state=None):
                 return  # 触发它的群行已被撤回删除：不再补写孤儿回复/提示（ADR 0129）
             speaker = session["agent"] or ""
             hop = _task_hop(task)
+            chain = _task_team_chain(task) or [speaker]
+            wrap_up = _task_wrap_up(task)
             members = team_member_names(db, group_id, db.team_members(group_id, deleted=False))
             # ADR 0124：最终回复里的 @ 点名（排除自己）触发成员间接力；
-            # 超过 hop 上限只落时间线，不再自动派发。
+            # 链尾已进入循环（team_chain_loops）或到兜底上限只落时间线，不再自动派发，
+            # 改为显示接力停止提示并交给通用 agent 给出结论（收尾轮本身不再接力）。
             route_mentions: list[str] = []
             if kind == "reply":
                 route_mentions = [m for m in parse_mentions(text, members) if m != speaker]
-            will_route = bool(route_mentions) and hop < TEAM_MENTION_MAX_HOPS
+            looping = bool(route_mentions) and team_chain_loops(chain + [route_mentions[0]])
+            will_route = (bool(route_mentions) and not wrap_up
+                          and hop < TEAM_MENTION_MAX_HOPS and not looping)
+            blocked_reason = ""
+            if route_mentions and not wrap_up and not will_route:
+                blocked_reason = "hop" if hop >= TEAM_MENTION_MAX_HOPS else "loop"
             mid = db.add_team_message(group_id, kind, speaker, receipt, text)
             publish(group_id, mid)
             # 首位被点名成员不先收广播：本轮指令就是这条回复（与用户消息 @ 规则一致）。
@@ -292,7 +346,8 @@ def team_timeline_listener(db, state=None):
                                    if len(route_mentions) > 1 else None)
                         try:
                             next_receipt = team_dispatch(state, group_id, text, first,
-                                                         caller="panel", before=mid, hop=hop + 1)
+                                                         caller="panel", before=mid, hop=hop + 1,
+                                                         chain=chain)
                         except LookupError:
                             log.exception("could not route a member reply mention to %s", first["agent"])
                             if new_job is not None:
@@ -300,6 +355,29 @@ def team_timeline_listener(db, state=None):
                         else:
                             if new_job is not None:
                                 db.set_team_job_receipt(new_job, 0, next_receipt)
+                # ADR 0124 修订：接力因上限或循环停止时显示原因，并交给通用 agent 给出结论。
+                if blocked_reason:
+                    general = next((m for m in members if not m["agent"]), None)
+                    target = route_mentions[0]
+                    shown = "@" + (target or MAIN_AGENT_NAME)
+                    why = (f"已达接力上限（{TEAM_MENTION_MAX_HOPS} 跳）" if blocked_reason == "hop"
+                           else "检测到成员间互 @ 循环")
+                    tail = "；已交给通用Agent给出结论" if general is not None else ""
+                    nid = db.add_team_message(group_id, "notice", speaker, "",
+                                              f"接力已停止：{why}，{shown} 未自动接力{tail}。")
+                    publish(group_id, nid)
+                    broadcast_team_rows(db, group_id, skip_session=session["id"])
+                    if general is not None:
+                        prompt = (
+                            f"【接力已停止：{why}】{shown} 没有自动接力。"
+                            "请作为通用Agent根据群时间线给出结论：已完成什么、关键结论与证据、"
+                            "还有什么未完成或待确认、建议的下一步。本次是收尾结论，不要再 @ 其他成员。"
+                        )
+                        try:
+                            team_dispatch(state, group_id, prompt, general, caller="panel",
+                                          before=nid, hop=hop + 1, chain=chain, wrap_up=True)
+                        except LookupError:
+                            log.exception("could not dispatch the team wrap-up conclusion")
             return
 
         # 委派的子任务（ADR 0122）：把结论/错误回流到发起它的群。父轮自己的回复
@@ -337,6 +415,43 @@ CONCLUSION_MAX_TOOL_RESULTS = 5
 CONCLUSION_MAX_TOKENS = 2000
 CONCLUSION_MAX_SWITCHES = 2
 CONCLUSION_SECTIONS = ("## 结论", "## 证据", "## 未完成部分")
+# 排队消息合并为一条发给 LLM（ADR 0138）。合并发生在 TaskManager 的放行点
+# （_settle_next_turn 与 start() 的启动恢复），只针对「纯本机普通对话」会话。
+def merge_texts(rows: list[dict]) -> str:
+    """把按发送顺序排好的排队 `chat` 行拼成一个 `<queued-messages>` 合并块。
+
+    原文逐字保留（含 `[定时任务 id]`、`[程序运行完成 id]` 前缀、换行、代码块）；
+    唯一改写是中和原文里大小写不敏感的闭合标签 `</queued-message>`、
+    `</queued-messages>`（换成 `&lt;/…&gt;`），保证原文不能闭合块结构。
+    `meta.merged_from[].text` 另存未转义原文。"""
+    def neutral(text: str) -> str:
+        return re.sub(r"(</queued-messages?>)",
+                      lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"),
+                      text, flags=re.IGNORECASE)
+
+    parts = []
+    for i, row in enumerate(rows, start=1):
+        when = datetime.datetime.fromtimestamp(row["created_at"]).strftime("%Y-%m-%d %H:%M:%S")
+        parts.append(
+            f'<queued-message index="{i}" caller="{row.get("caller") or ""}" time="{when}">'
+            f"\n{neutral(row['instruction'])}\n</queued-message>")
+    count = len(rows)
+    body = "\n".join(parts)
+    return (
+        f"[上一轮进行期间排队的 {count} 条消息，按发出的先后顺序合并如下；请在一次回复里逐条处理]"
+        f"\n\n<queued-messages count=\"{count}\">\n{body}\n</queued-messages>")
+
+
+def _merged_from_of(task: dict) -> list | None:
+    """任务行 `meta.merged_from`（合并轮的来源记录）；不是非空列表返回 None。"""
+    try:
+        meta = json.loads(task.get("meta") or "{}")
+    except (TypeError, ValueError):
+        return None
+    raw = meta.get("merged_from") if isinstance(meta, dict) else None
+    return raw if isinstance(raw, list) and raw else None
+
+
 # The statuses a conclusion can be generated for: ended without a usable
 # result. An over-limit turn qualifies only while it has no conclusion (ADR 0103).
 CONCLUDABLE_STATUSES = ("cancelled", "failed", "over_limit")
@@ -457,6 +572,11 @@ class TaskManager:
             # Unread appended messages stay queued: a later send reopens the
             # task and reads them along with the new message (ADR 0126).
             self._finish(row["id"], "failed", error=RESTART_REASON, reopen_unread=False)
+        # A plain conversation that was restarted with waiting messages gets
+        # its release point now: fold what accumulated into one merged turn
+        # before the rows are queued one by one (ADR 0138).
+        for row in self.db.all("SELECT DISTINCT session_id AS sid FROM tasks WHERE status = 'queued'"):
+            self._merge_queued(row["sid"])
         for row in self.db.all("SELECT id FROM tasks WHERE status = 'queued' ORDER BY created_at"):
             self._settle(row["id"])  # queues it, unless it still waits for other tasks
         self._purger = asyncio.create_task(self._purge_loop(), name="purge")
@@ -813,9 +933,28 @@ class TaskManager:
         """Take back a chat message that has not started: it is removed as if
         it had never been sent. Returns the removed task row, or None when
         there is nothing to take back (not a chat turn, already started or
-        finished, unknown)."""
+        finished, unknown, or a merged turn - once the merge has formed, the
+        turn counts as started and cannot be unwound, ADR 0138)."""
         task = self.db.get_task(receipt)
         if task is None or task["mode"] not in TURN_MODES or task["status"] != "queued":
+            return None
+        if _merged_from_of(task):
+            return None  # 合并行不可变：撤回会把合并文本回填输入框，也拆不回各条
+        # Its images lose this reference; a day's grace keeps them for the
+        # editor, where the panel puts a taken-back message (ADR 0053).
+        self.db.unlink_attachments("SELECT ? AS id", (receipt,))
+        dropped = self._drop_queued(receipt, settle_next=True)
+        self._pump()
+        return dropped
+
+    def _drop_queued(self, receipt: str, *, settle_next: bool) -> dict | None:
+        """Remove one still-queued turn row as if it had never been sent, and
+        tell whoever watches. The row's images keep their reference: the merge
+        (ADR 0138) drops rows whose attachments the main row still carries.
+        `settle_next` lets the session's next waiting turn go ahead; the merge
+        settles its own main row directly, so it passes False."""
+        task = self.db.get_task(receipt)
+        if task is None or task["status"] != "queued":
             return None
         try:
             self.queue.remove(receipt)
@@ -824,17 +963,14 @@ class TaskManager:
         # Tell whoever watches before the row goes: afterwards the session of the task is unknown.
         self._publish({"id": None, "task_id": receipt, "ts": time.time(), "type": "status",
                        "data": {"status": "withdrawn"}})
-        # Its images lose this reference; a day's grace keeps them for the
-        # editor, where the panel puts a taken-back message (ADR 0053).
-        self.db.unlink_attachments("SELECT ? AS id", (receipt,))
         self.db.execute("DELETE FROM tasks WHERE id = ?", (receipt,))
         self._session_of.pop(receipt, None)
         self._stream_text.pop(receipt, None)
         event = self._done.pop(receipt, None)
         if event:
             event.set()
-        self._settle_next_turn(task["session_id"])
-        self._pump()
+        if settle_next:
+            self._settle_next_turn(task["session_id"])
         return task
 
     def interrupt(self, receipt: str) -> dict | None:
@@ -1088,10 +1224,76 @@ class TaskManager:
         self._push_group_event({"id": None, "task_id": None, "session_id": group_id,
                                 "ts": time.time(), "type": "team_summary", "data": info})
 
+    def _mergeable_session(self, session_id: str) -> bool:
+        """Whether this session is a plain local conversation turn queue that
+        the merge (ADR 0138) applies to. Team and member sessions, integration
+        sessions and the assistant (duty) session keep their one-turn-per-row
+        behaviour."""
+        session = self.db.get_session(session_id)
+        if session is None:
+            return False
+        return (session["source"] == "chat" and (session["team_id"] or "") == ""
+                and (session["ext_source"] or "") == ""
+                and session_id != str(self.db.get_setting("assistant_session_id") or ""))
+
+    def _merge_queued(self, session_id: str) -> None:
+        """At a release point (ADR 0138): fold the session's still-queued chat
+        rows into one merged turn, so the model gets them in a single pass.
+        Nothing here starts a turn behind a running one; the oldest row just
+        carries the merged text and stays queued until its turn comes. A
+        leading compaction, or a row that is itself already a merged turn, is
+        left alone (merged turns are immutable); rows after such a row wait
+        for the next release point."""
+        if not self._mergeable_session(session_id):
+            return
+        rows = self.db.all(
+            "SELECT * FROM tasks WHERE session_id = ? AND status = 'queued' ORDER BY rowid", (session_id,))
+        if not rows or rows[0]["mode"] != "chat" or _merged_from_of(rows[0]):
+            return  # a compaction leads, or the oldest row is a merged turn already
+        mergeable = []
+        for row in rows:
+            if row["mode"] != "chat" or _merged_from_of(row):
+                break  # merged turns are immutable: never folded into another block
+            mergeable.append(row)
+        if len(mergeable) < 2:
+            return  # a single waiting message runs as itself, untouched
+        main, others = mergeable[0], mergeable[1:]
+        attachments: list[str] = []
+        for row in mergeable:
+            try:
+                ids = json.loads(row.get("attachments") or "[]")
+            except (TypeError, ValueError):
+                ids = []
+            for i in ids:
+                if isinstance(i, str) and i not in attachments:
+                    attachments.append(i)
+        merged_from = [{"index": i, "id": row["id"], "caller": row.get("caller") or "",
+                        "created_at": row["created_at"], "text": row["instruction"]}
+                       for i, row in enumerate(mergeable, start=1)]
+        try:
+            meta = json.loads(main.get("meta") or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        meta = meta if isinstance(meta, dict) else {}
+        meta["merged_from"] = merged_from
+        self.db.update_task(main["id"], instruction=merge_texts(mergeable),
+                            attachments=json.dumps(attachments), meta=json.dumps(meta, ensure_ascii=False))
+        # The main row now carries every attachment of the block: book-keep the
+        # image references so the merged-away rows no longer hold any (their
+        # files are not touched, the main row still refers to them).
+        self.db.link_attachments(attachments, main["id"])
+        for row in others:
+            self._drop_queued(row["id"], settle_next=False)
+            if attachments:
+                self.db.unlink_attachments("SELECT ? AS id", (row["id"],))
+
     def _settle_next_turn(self, session_id: str | None) -> None:
-        """Let the session's oldest waiting turn go ahead, if nothing is in its way any more."""
+        """Let the session's oldest waiting turn go ahead, if nothing is in its
+        way any more. The release point first folds the waiting messages into
+        one merged turn (ADR 0138), then lets the oldest row run."""
         if not session_id:
             return
+        self._merge_queued(session_id)
         nxt = self.db.one("SELECT id FROM tasks WHERE session_id = ? AND status = 'queued' ORDER BY rowid LIMIT 1",
                           (session_id,))
         if nxt:
@@ -1964,6 +2166,11 @@ class TaskManager:
             session_id = self._session(receipt)
             if session_id:
                 self.db.update_session(session_id)  # bumps updated_at
+                # 团队成员轮的动静也算群会话的活动（2026-12-27）：成员开跑/结束/排队时
+                # 把群容器一起顶到会话列表前面（列表按 updated_at 倒序）。
+                owner = self.db.one("SELECT team_id FROM sessions WHERE id = ?", (session_id,))
+                if owner and owner["team_id"]:
+                    self.db.update_session(owner["team_id"])
 
     def _session(self, receipt: str) -> str | None:
         if receipt not in self._session_of:

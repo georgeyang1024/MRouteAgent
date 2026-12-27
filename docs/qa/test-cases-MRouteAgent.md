@@ -1,103 +1,132 @@
-# 测试用例：多电脑（电脑 / 电脑绑定 / 电脑传输）
+# 测试用例：Windows 无黑窗 + 排队消息合并 + agent团队显隐 + 模型切换显示统一
 
-项目代号：MRouteAgent · 版本 0.6.1 · 分支 `feat/computers` · 日期 2026-12-20
-依据：规格 0130（票 01–09、AC1–AC16）、ADR 0130、brief、设计 ui-spec。
-拆票：`.scratch/0130-computers/issues/01..09-*.md`。
-测试命令约定（见 README §Testing）：`~/mrouteagent/venv/bin/python -m pytest tests -q`、`cd frontend && npm test`、`npm run build`、`~/mrouteagent/venv/bin/python -m pytest desktop/tests -q`（desktop 单独跑）。
+项目代号：MRouteAgent · 规格 0137 / ADR 0137 / 0138 / 0139 · 日期 2026-12-27
+拆票：`.scratch/0137-queue-prompt-team/issues/01..05-*.md`（to-tickets，5 张 tracer-bullet 垂直切片）
+验收口径：`docs/specs/0137-queue-prompt-team.md` §验收标准（AC1-W1..W6 / AC2-Q1..Q16 / AC3-T1..T10 / AC4-B1..B4 / AC-G1..G2）+ 老板追加「轮换 1 次只显示开始 → 最终，≥2 次显示轮换 N 次」口径。
+测试命令约定（README §Testing）：`~/mrouteagent/venv/bin/python -m pytest tests -q`、`cd frontend && npm test`、`cd frontend && npm run build`、`~/mrouteagent/venv/bin/python -m pytest desktop/tests -q`（desktop 单独跑）。
 
-说明：本项目以 pytest（`node --test` 前端）为可执行用例载体。下表把每条用例映射到实际测试函数/断言与票号、验收标准；编号 TC-01xx 与票号对应。字符串占位见各测试文件。
+说明：下表把每条用例映射到实际测试函数/断言与票号、验收标准；覆盖正向、边界、异常与回归。
 
 ---
 
-## TC-01 数据与存储（票 01 · AC1/AC2）
+## TC-137-01 Windows 隐藏窗口标志纯函数与 8 处启动点（票 01 · AC1-W1..W5）
 
-- **前置条件**：临时数据目录；可构造缺 `computer` 列的旧 `tokens` 表。
-- **步骤 1（边界/迁移）**：建旧库（tokens 无 computer 列，含一行 token），以 `Database(path)` 启动。
-- **预期**：启动不报错；`PRAGMA table_info(tokens)` 含 `computer`，旧行 `computer=0`；`computers` 表存在；重复 `Database(path)` 幂等。
-- **步骤 2（边界/实例标识）**：`instance_id(db)` 两次；再对不同 DB 求值。
-- **预期**：同为 32 位十六进制、同库重启稳定、异库不同。
-- **对应**：`tests/test_computers.py::test_migration_adds_computer_table_and_column`；票 01；AC1。
-- **步骤 3（正向/CRUD+掩码）**：`POST /api/computers` 合法项（URL 大写带端口与尾斜杠、workdir 尾斜杠）→ `GET` → `PUT`（空/掩码/新令牌）→ `PUT enabled:false` → 写 agent 后 `GET` 看 bound_agents → `DELETE` → 再 `DELETE`。
-- **预期**：URL/workdir 规范化；`token_set:true` 且 `token_mask` 含 `•`、响应无 `token` 明文；列表无明文；空/掩码令牌保持原值、新值替换；停用项 `status=disabled`；bound_agents 含 worker；删除后列表空、重复删除 404。
-- **步骤 4（异常/校验）**：分别提交重复 id、重复归一化 URL、`id=local`/`Bad`、`ftp://` URL、相对 workdir、`backend=codex`。
-- **预期**：前两者 409，其余 400。
-- **对应**：`tests/test_computers.py::test_crud_mask_validation_and_bound_agents`；票 01；AC2。
+- **前置条件**：Linux（WSL）环境，monkeypatch 各模块 `IS_WINDOWS=True` 与 `subprocess.CREATE_NO_WINDOW`/`CREATE_NEW_PROCESS_GROUP`，fake `asyncio.create_subprocess_exec`/`subprocess.run`。
+- **步骤 1（正向/纯函数）**：调用 `winproc.hidden_creationflags()` 与 `hidden_creationflags(group=True)`；再 monkeypatch 去掉 `subprocess` 常量重测。
+- **预期**：默认含 `CREATE_NO_WINDOW`、不含 `CREATE_NEW_PROCESS_GROUP`/`DETACHED_PROCESS`；`group=True` 另含 `CREATE_NEW_PROCESS_GROUP`；常量缺失返回 0。
+- **对应**：`tests/test_winproc.py`；票 01；AC1-W1。
+- **步骤 2（正向/异步启动点）**：以 `IS_WINDOWS=True` 分别触发 `shell._run`、`bgshell._register`（含 `.ps1` 分支）、`computer_backends._execute`、`_capture`，断言 `creationflags` 与 `start_new_session` 参数。
+- **预期**：`_run`/`_register` 的 flags 含 `CREATE_NO_WINDOW` + `CREATE_NEW_PROCESS_GROUP`，不含 `DETACHED_PROCESS`；`_execute`/`_capture` 带 `CREATE_NO_WINDOW` 且不再传 `start_new_session`。
+- **对应**：`tests/test_winproc.py`；票 01；AC1-W1/AC1-W2/AC1-W3。
+- **步骤 3（正向/同步启动点）**：触发 `shell._version_of`、`wsl_available`、`kill_tree`、`computer_backends._opencode_executable`、`changes._git`、`skills.install_system_skill` 的 git clone，断言 `creationflags`。
+- **预期**：均含 `CREATE_NO_WINDOW`、不含 `DETACHED_PROCESS`。
+- **对应**：`tests/test_winproc.py`；票 01；AC1-W3。
+- **步骤 4（边界/回归/非 Windows）**：`IS_WINDOWS=False` 时重跑上述启动点，并运行 `tests/test_bgshell.py` 与提示词/schema 检查。
+- **预期**：非 Windows 参数与改动前一致（异步 `start_new_session=True`、同步无 `creationflags`）；`test_bgshell.py` 全绿；`DEFAULT_SYSTEM_PROMPT`/`shell_notes()` 与 `powershell` 工具 schema 无变化。
+- **对应**：`tests/test_winproc.py`、`tests/test_bgshell.py`、`tests/test_serve_server.py`；票 01；AC1-W4/AC1-W5。
+- **步骤 5（人工确认项）**：Windows 桌面版或无控制台服务下执行 `powershell` 工具、后台 `.ps1`、`exec_run_then`。
+- **预期**：均不弹黑窗；WSL 本环境无法执行，登记为人工确认项。
+- **对应**：QA 报告遗留风险；票 01/05；AC1-W6。
 
-## TC-02 凭据与访问控制（票 02 · AC4）
+## TC-137-02 合并轮内核与来源、顺序、附件、统计（票 02 · AC2-Q1..Q6/Q11）
 
-- **前置条件**：真实服务（live_server），管理员令牌；可创建带各权限位的令牌。
-- **步骤（正向）**：`POST /api/tokens {computer:true}` → `GET /api/tokens`；用该令牌依次请求 hello、sessions 读写、auth/check、/mcp、webhook；再建 admin+computer 令牌、补勾普通令牌的 computer。
-- **预期**：令牌列表回 `computer:true`；只勾电脑令牌仅 hello 200，其余 403；admin+computer 令牌面板/MCP/电脑端点均可用；补勾电脑后普通令牌变专用（sessions 写变 403）。
-- **步骤（异常/门）**：无令牌、管理员令牌（无 computer 位）、带 `Origin` 头请求 `/api/computer/hello`；不带令牌 `GET /api/sessions`。
-- **预期**：分别 401/403/403；面板读维持 200（ADR 0044）。
-- **对应**：`tests/test_computer_transport.py::test_computer_token_rules_and_gate`；票 02；AC4。
+- **前置条件**：`Database` + `FakeLLM` + `TaskManager`；普通会话 `source='chat'`、`team_id=''`、`ext_source=''`、非值守会话。
+- **步骤 1（正向/四来源合并）**：长 `SLOW` 轮运行中，经 `send`（panel×2）、`scheduler`/`deliver`（schedule、delivery）入队 4 条；等待当前轮结束，断言 LLM 收到的 user 消息与 DB 行。
+- **预期**：当前轮不打断；结束后只开一轮，user 消息为 `<queued-messages count="4">`、`index=1..4`、`caller` 与顺序一致、`time` 为各自入队本地时间、原文（含 `[定时任务 id]`、`[程序运行完成 id]` 前缀）逐字保留。
+- **对应**：`tests/test_merge_turn.py::test_waiting_messages_from_every_source_are_folded_into_one_turn`；票 02；AC2-Q1。
+- **步骤 2（边界/单条）**：队列仅 1 条时待放行。
+- **预期**：原样成轮，不含 `<queued-messages>`，无 `meta.merged_from`。
+- **对应**：`tests/test_merge_turn.py::test_a_single_waiting_message_runs_exactly_as_typed`；票 02；AC2-Q2。
+- **步骤 3（正向/落库与统计）**：四来源合并结束后查 tasks 行、事件、`exchange`、模型调用事件、API `task.merged_from`。
+- **预期**：只剩主行，并入行各发一次 `withdrawn`；`meta.merged_from` 含主行共 4 条且 5 键齐全；`exchange == 1`，模型调用事件只在主行；接口 `task.merged_from` 与之一致、普通轮为 `[]`。
+- **对应**：`tests/test_merge_turn.py::test_waiting_messages_from_every_source_are_folded_into_one_turn`；票 02/03；AC2-Q3。
+- **步骤 4（正向/下一批）**：合并轮运行中再发 2 条，等该轮结束。
+- **预期**：新消息不进本轮，结束后作为下一批合并为一条下一轮，不丢不重。
+- **对应**：`tests/test_merge_turn.py::test_messages_sent_while_the_merged_turn_runs_form_the_next_batch`；票 02；AC2-Q4。
+- **步骤 5（正向/附件）**：3 条各带附件（含重复图片 id）并合并。
+- **预期**：主行 `attachments` 按序并集去重，`link_attachments` 归主行、被删行 `unlink_attachments` 不删文件；合并轮正常带图发出。
+- **对应**：`tests/test_merge_turn.py::test_attachments_of_merged_messages_are_a_union_without_duplicates`；票 02；AC2-Q5。
+- **步骤 6（正向/压缩轮）**：队首为 `compact` 时放行。
+- **预期**：压缩轮单独成轮不参与合并；其后放行点再合并排队 `chat` 消息。
+- **对应**：`tests/test_merge_turn.py::test_a_compaction_at_the_head_runs_alone_and_the_chat_messages_merge_afterwards`；票 02；AC2-Q6。
+- **步骤 7（异常/闭合标签注入）**：原文含 `</queued-message>`、`</QUEUED-MESSAGES>`、`<div>`、`a > b`、`&`、代码块、换行。
+- **预期**：仅大小写不敏感的闭合标签被中和为 `&lt;/…&gt;`，其余逐字保留；`merged_from[].text` 存未转义原文。
+- **对应**：`tests/test_merge_turn.py::test_the_merged_block_keeps_every_message_verbatim_and_only_neutralises_closing_tags`；票 02；AC2-Q11。
 
-## TC-03 管理 API 与测试连接（票 03 · AC3/AC12）
+## TC-137-03 撤回、插话、停止、谓词排除与重启（票 02 · AC2-Q7..Q10）
 
-- **前置条件**：真实第二实例（独立 DB/FakeLLM、电脑令牌）；本地面板。
-- **步骤（正向）**：未保存测试 → 保存电脑 → 已保存测试 → 改错令牌/无电脑位令牌/不可达地址/不可写目录/自身地址依次测试；畸表单测试。
-- **预期**：未保存不落库；保存后 status=online 且延迟/版本/实例 id/backends/last_checked_at 写入；错令牌 unauthorized+状态 unauthorized；无电脑位 forbidden+状态 unauthorized 且 status_error 含"权限"；不可达 offline；目录 workdir+error；自身 self 且不改状态；畸表单 400；响应 code 机器可读。
-- **对应**：`tests/test_computers.py::test_test_connection_matrix_with_real_remote::test_self_detection::test_public_http_warning`；票 03；AC3。
-- **步骤（正向/下载+边界）**：任务产物下载 URL、缺失、越界 `..%2Fsecret`。
-- **预期**：下载成功、404、400/404。
-- **对应**：`tests/test_computer_files.py::test_input_upload_output_fetch_and_local_rewrite`；票 03；AC12。
+- **前置条件**：同 TC-137-02；另可构造团队/成员/接入/值守会话与 `TestClient`。
+- **步骤 1（正向/插话）**：运行中 `send(..., interrupt=True)` 或 `interrupt(receipt)`，观测合并块与当前轮状态。
+- **预期**：当前轮被取消，插话消息为合并块 `index=1`，其余同时排队消息按序并入；压缩进行中插话仍 `TurnNotInterruptible`/409。
+- **对应**：`tests/test_sessions.py`（6 条按 ADR 0138 更新断言）、`tests/test_merge_turn.py`；票 02；AC2-Q7。
+- **步骤 2（正向/撤回与不可撤回）**：合并前 `withdraw` 某条；合并形成后对主行 `withdraw()` 及 API `DELETE /api/tasks/{id}`；再对新到消息触发放行点。
+- **预期**：合并前撤回不入块；已合并行 `withdraw()` 返回 `None`、API 409，不回填输入框；已合并行不可变、不二次包裹。
+- **对应**：`tests/test_merge_turn.py::test_a_message_taken_back_before_the_merge_is_not_in_the_block`、`::test_a_merged_row_cannot_be_taken_back_and_the_next_turn_is_not_merged_again`、`::test_taking_back_a_merged_row_over_the_api_is_a_conflict`；票 02；AC2-Q8。
+- **步骤 3（边界/四项谓词）**：分别用 `source='team'`、团队成员 `team_id` 非空、接入 `ext_source` 非空、值守 `assistant_session_id` 会话排队 2 条后放行。
+- **预期**：均逐条成轮不合并；`tests/test_integrations.py`、`tests/test_assistant.py`、`tests/test_team.py` 回归全绿。
+- **对应**：`tests/test_merge_turn.py::test_an_assistant_session_does_not_merge` 等 4 条；票 02；AC2-Q9。
+- **步骤 4（正向/重启放行）**：停服务后重启，验证只有 queued 无 running 的普通会话、单条、已带 `merged_from` 的三种情形。
+- **预期**：≥2 条在 `start()` 合并、1 条不包裹、已合并行不二次包裹；团队容器重启不合并。
+- **对应**：`tests/test_merge_turn.py::test_a_restart_merges_rows_left_queued_without_a_running_turn`、`::test_a_merged_row_left_queued_is_not_wrapped_again_on_a_restart`、`::test_a_team_container_session_does_not_merge_on_a_restart`；票 02；AC2-Q10。
 
-## TC-04 传输服务端路由（票 04 · AC4/AC5/AC10/AC12）
+## TC-137-04 /skill 装配与 merged_from 暴露（票 03 · AC2-Q14）
 
-- **前置条件**：真实远端服务、电脑令牌。
-- **步骤（正向/协议）**：hello、probe(workdir)；提交任务→同键重放→异载荷→轮询终态；release 两次；提交等待输入的 pending 任务→cancel 两次→取消不存在任务。
-- **预期**：hello 声明 backends/instance_id；probe ok；提交 200 queued、重放同一 remote_task_id、异载荷 409 conflict；终态 succeeded/result/stats/outputs；release 均 200；pending queued 可取消且幂等；取消不存在 404。
-- **步骤（异常/防环）**：origin=远端自身、visited 含远端、`computer_hop=4`、`backend=codex`；各带 Origin。
-- **预期**：self / loop / loop / incompatible；Origin 一律 403；错误体含 `code`。
-- **步骤（可见性）**：查 sessions 列表与隐藏会话 id、tasks 列表、任务 agent 字段。
-- **预期**：隐藏会话不在列表、任务可见且 computer_remote=true、agent=""。
-- **对应**：`tests/test_computer_transport.py::test_protocol_submit_idempotency_loop_hidden_and_release`；票 04；AC5/AC10/AC12。
+- **前置条件**：项目目录含两个 `SKILL.md`，`FakeLLM` 捕获 user 消息与 `skills_attached` 事件。
+- **步骤 1（正向/并集挂载）**：合并轮中两条原文分别以 `/skill-a`、`/skill-b` 开头（另含重复 `/skill-a`）；运行合并轮。
+- **预期**：`<requested_skills>` 附在合并块末尾且每技能仅一次、`skills_attached` 列出全部命中；落库 `instruction` 与 `merged_from[].text` 不含技能全文。
+- **对应**：`tests/test_merge_turn.py::test_skills_named_in_merged_messages_are_all_attached_once`、`::test_a_merged_turn_without_a_named_skill_attaches_nothing`；票 03；AC2-Q14。
+- **步骤 2（回归/单条与远程）**：单条 `/skill` 与 `computer_remote` 场景运行。
+- **预期**：单条行为不变、远程不挂载技能。
+- **对应**：`tests/test_chat_agent.py`、`tests/test_tasks_remote.py`；票 03；AC2-Q14。
 
-## TC-05 远端执行与装配（票 05 · AC7/AC8）
+## TC-137-05 前端合并子行、排队区、文案与长文本防溢出（票 04 · AC2-Q12/Q13/Q15/Q16）
 
-- **前置条件**：本地+远端双实例、远端 FakeLLM（可检查请求体）、项目目录含 `AGENTS.md` 与项目 agent。
-- **步骤（正向）**：提交绑定电脑的 agent 任务 → 等终态 → 查远端请求 system/user、远端会话/任务、两侧 model_usage；提交未绑定 agent；提交钉死缺失模型 agent；提交缺失 skill/MCP agent。
-- **预期**：远端成功且 system 含随轮 prompt、不含项目 SECRET_PROJECT_CONTEXT；本机 meta 写电脑字段与 stats、任务显示电脑；远端隐藏会话/可见任务/agent=""；远端计费、本机不增；未绑定任务本机执行无电脑字段；钉死缺失失败且原因含模型+电脑名；缺失 skill/MCP 成功且回 warnings。
-- **步骤（上下文）**：`build_context` 用小预算验证只保留 user/assistant 可见文本、带省略说明；两轮对话验证第二轮含第一轮文本、本机历史写回 user/assistant。
-- **对应**：`tests/test_tasks_remote.py::test_remote_agenttask_end_to_end_isolation_models_and_warnings::test_remote_sessions_hidden_and_tasks_visible::test_chat_context_budget_and_assistant_clamp`、`tests/test_computer_files.py::test_chat_remote_context_session_workspace_and_compact`；票 05；AC7/AC8。
+- **前置条件**：`frontend/` 下 Node 22；`mergedEntries`、`i18n.js`、`ChatTurn.vue`、`Chat.vue`、`style.css` 可读。
+- **步骤 1（纯函数/正反）**：`node` 调 `mergedEntries(task)`：升序排序、缺字段/坏数据返回 `null`；`ChatTurn.vue` 按 N 条子行渲染并回退。
+- **预期**：每条子行带来源徽标（`panel`→人发、`schedule`→定时任务、`delivery`→程序回送，未知显示原值）+ 本地时间 + 各自 `MarkdownView`；DOM 无 `<queued-message` / `caller="`；未闭合 ``` 不吞其它条；坏数据回退渲染 `instruction` 不报错。
+- **对应**：`frontend/tests/team.test.js`、代码证据 `ChatTurn.vue:45/57-60`；票 04；AC2-Q13。
+- **步骤 2（排队区与文案）**：`waiting.length` 为 1 与 ≥2 两种状态，检查标题、占位符、插话提示、合并提示；zh/en 双语断言。
+- **预期**：n=1 用 `waitingTitle`/`placeholderBusy` 且不显示合并提示；n≥2 用 `waitingTitleMerged`/`placeholderBusyMerged` 并显示 `waitingMergeHint`；`interjectHint` 为新合并块语义；`mergedSource.*` 双语齐备。
+- **对应**：`frontend/tests/queueCopy.test.js`、`Chat.vue:2033/3304-3305`；票 04；AC2-Q12/AC2-Q16。
+- **步骤 3（边界/横向滚动条）**：长文本、长代码行、长模型名、长路径下观察页面与 `.messages`。
+- **预期**：仅长代码在 `<pre>` 内横滚，无页面级横向滚动条（Chromium 936/936）。
+- **对应**：`frontend/src/style.css`、`frontend/src/style.css` 中 `.team-meta .stat.model` 与 `.merged-item`；票 04；AC2-Q15。
 
-## TC-06 本机派发接缝与失败口径（票 06 · AC6/AC10/AC15）
+## TC-137-06 agent团队显隐、竞态与原生 select（票 04 · AC3-T1..T10）
 
-- **前置条件**：本地+远端双实例；可写系统/项目 agent；可配停用/离线/错令牌电脑。
-- **步骤（正向/绑定解析）**：`agents.parse`/`assemble` 验证合法/非法 computer、值守钳制；`GET /api/agents` 解析字段。
-- **预期**：合法生效、非法（空串/local/Bad/列表）AgentError、未知 id 解析期通过；值守 computer="" + active=false + warning；chat 生效且来源 agent；agent API 返回电脑解析与警告。
-- **步骤（异常/失败）**：提交绑定不存在/停用/离线/错令牌电脑的任务。
-- **预期**：均 failed、error 含电脑名或"不存在"/"已停用"/"认证失败"、computer_error_code 有码、本地 FakeLLM 零请求（不回退）；离线回写 status=offline 且 latency 不变、错令牌回写 unauthorized。
-- **步骤（取消/compact）**：慢远端 chat 任务本机取消→远端取消；compact 不产生远端任务；团队轮随轮 extra_system 含 `<agent_team>`、离线成员失败 notice 含电脑名、3 跳独立。
-- **对应**：`tests/test_tasks_remote.py::test_chat_context_budget_and_assistant_clamp::test_failures_no_fallback_and_status_writeback::test_local_cancel_notifies_remote_and_team_remote`、`tests/test_computer_files.py::test_chat_remote_context_session_workspace_and_compact`；票 06；AC6/AC10/AC15。
+- **前置条件**：`team.js`、`Chat.vue`、`i18n.js`；可构造 `/agents` 返回数组。
+- **步骤 1（正向/判定口径）**：`hasUsableAgent` 对空、全坏 YAML、含 `ok=true`、null/坏元素求值；`teamOptions` 新旧签名。
+- **预期**：仅成功返回含 ≥1 条 `ok=true` 为真；`teamOptions(..., false)` 不插 `__team__`，缺省仍插（旧调用兼容）。
+- **对应**：`frontend/tests/team.test.js`；票 04；AC3-T1/AC3-T2/AC3-T6。
+- **步骤 2（异常/fail-open 与失败重试）**：`agentLoad.status` 为 `loading`/`error` 及失败重试成功返回 0 个 ok。
+- **预期**：加载/失败保持显示（fail-open），`ready` 且 0 个 ok 时隐藏并把 `form.agent` 从 `__team__` 重置为 `MAIN_AGENT_NAME`，不以 `team:true` 提交。
+- **对应**：`Chat.vue:855/859/867-884`、代码证据；票 04；AC3-T3/AC3-T7/AC3-T9。
+- **步骤 3（边界/切目录竞态）**：A→B 快速切 cwd，A 慢响应晚到。
+- **预期**：`seq`/`cwd` 校验丢弃过期响应，B 判定不受影响；切目录立即清旧候选、置 `loading`。
+- **对应**：`Chat.vue:869-882`；票 04；AC3-T4/AC3-T8。
+- **步骤 4（回归/范围）**：检查设置对话弹窗、agent 胶囊、`@` 补全与新建对话下拉控件。
+- **预期**：前三者不含 agent团队；新建对话仍是原生 `<select>`，选项仅 `icon + label`（AC3-T10）；`npm test` 全绿（216 passed）。
+- **对应**：`frontend/tests/team.test.js`、`npm test`、Chromium 实测；票 04；AC3-T5/AC3-T6/AC3-T10。
 
-## TC-07 文件通道与工作区（票 07 · AC11）
+## TC-137-07 模型切换显示统一与轮换 1 次口径（票 04 · AC4-B1..B4）
 
-- **前置条件**：双实例；远端 FakeLLM 可读输入文件、写 outputs（含二进制）；可创建 symlink。
-- **步骤（正向/往返）**：指令含 `[文件 <path>]` 提交任务 → 远端读取输入、写 `out.bin` → 本机等终态 → 校验产物字节/sha256、下载 URL、本机原文不变、一次性工作区释放。
-- **预期**：远端读到输入字节、产物清单 name/size/sha256 正确、本地落盘字节一致、instruction 原文未改、下载成功、越界 400/404、tasks 工作区已删除。
-- **步骤（边界/规则）**：`prepare_inputs` 用重复路径+同名不同路径、图片附件、目录、symlink、超限；`scan_outputs` 用嵌套文件、symlink、数量超限；`safe_relative_path` 用 `../x`、`/abs`、`a//b`、`a\\..\\b`、空串。
-- **预期**：去重/改名 -2、附件 bad_request（含"图片"）、目录/symlink bad_path、超限 too_large；输出扫描正确 sha256、symlink bad_path、数量超限 too_large；非法路径均 ValueError。
-- **步骤（异常/上传）**：undeclared 名、错误内容、错误 sha256 头、正确上传。
-- **预期**：bad_path / checksum / checksum / 200 且 pending 清空、任务成功。
-- **对应**：`tests/test_computer_files.py` 四个用例全部；票 07；AC11。
+- **前置条件**：`modelPath.js`、`util.js`、`tui/mrouteagent_tui/view.py` 与各复用点。
+- **步骤 1（正向/单模型、1 次、≥2 次）**：`modelPath`/`modelPathText`/`modelsLabel` 分别输入 1、2、3、5 个模型，以及显式 `switches=1/2/3`。
+- **预期**：单模型原样；轮换 1 次仅 `开始模型 → 最终模型`（不写「轮换 1 次」，例：`open-go/muse-ember-1.1-free → cpa/gpt-5.6-luna`）；≥2 次显示 `开始模型 → 轮换 N 次 → 最终模型`；`switches` 优先取 trace failover 次数；空/坏输入返回 `null`；`title`（`all`）为完整序列，不改输入。
+- **对应**：`frontend/tests/modelPath.test.js`（5 条）、`node` 纯函数实测；票 04；AC4-B1。
+- **步骤 2（正向/统一范围）**：群/成员时间线信息行、`TurnBrief`、`TaskList`、`TaskDetail`、活动详情、`modelSwitchSummary` 折叠条、TUI `/activity` 逐点核对。
+- **预期**：7 处均按同一口径显示（1 次省略次数）；单步 `model_switch` 明细与会话去重清单不变；不新增 API。
+- **对应**：`frontend/tests/util.test.js`、`tests/test_activity.py`、代码证据；票 04；AC4-B2。
+- **步骤 3（回归/布局与测试）**：Chromium 检查群聊 `.messages` `scrollWidth == clientWidth`，运行 `npm test`、`npm run build`、4 个改动 Vue 模板编译。
+- **预期**：936/936 无横向滚动条，长模型名换行兜底，`title` 可看全序列；`npm test` 216 passed；`npm run build` 成功；模板编译 0 错误；`tests/test_activity.py` 8 passed/1 skipped。
+- **对应**：实测输出与 QA 报告 §三；票 04/05；AC4-B3/AC4-B4。
 
-## TC-08 前端与可见性（票 08 · AC13）
+## TC-137-08 全量回归、术语与 ADR 修订关系（票 05 · AC-G1/AC-G2）
 
-- **前置条件**：构建产物与 i18n 源可读；node 环境。
-- **步骤（纯函数/正向）**：运行 `computerForm.test.js`（校验、载荷、掩码、状态/失败码映射、输出 URL 编码）。
-- **预期**：4 用例通过；非法 id/url/workdir/backend 返回对应 i18n key；编辑空令牌不写回；outputUrl 逐段编码。
-- **步骤（接线/静态核对）**：`grep` 核对 Settings.vue 的 `computers` 子页、main.js 引入 computers.css、SystemSettings 电脑列/勾选、AgentEditor 运行电脑下拉（含未知值警告/值守提示）、TaskDetail 产物卡片与执行电脑、team.js/Chat.vue 电脑徽标、i18n 中英 `computers.*` 键对齐。
-- **预期**：各接线在位；中英 19/19 键对齐无缺失。
-- **对应**：`frontend/tests/computerForm.test.js`、`npm test`（205 passed）、`npm run build` 成功；票 08；AC13。
-
-## TC-09 文档与单机零回归（票 09 · AC14/AC15/AC16）
-
-- **前置条件**：`feat/computers` 工作树含全部改动。
-- **步骤（回归）**：`pytest tests -q`、`npm test`、`npm run build`、`pytest desktop/tests -q`（分开跑）。
-- **预期**：1075 passed/3 skipped、205 passed、build 成功、62 passed。
-- **步骤（边界/零电脑）**：未配置电脑的既有会话/任务/团队/值守/接入/compact/downstream 测试行为与文案不变。
-- **预期**：全量绿、downstream 文件未被改、依赖文件未新增。
-- **步骤（安全/隐私）**：扫描日志与测试响应中令牌字面量；核对下游防绕回闸未改；公网 http 判定。
-- **预期**：日志/响应零令牌明文、downstream.py 未改、`is_public_http` 仅公网 http 为真（127.0.0.1/https 为假）。
-- **对应**：全量命令输出、`git status`、代码证据；票 09；AC14/AC15/AC16。
+- **前置条件**：工作树含本轮全部改动，`~/mrouteagent/venv/bin/python`、`frontend/node_modules`。
+- **步骤 1（回归）**：`pytest tests -q`、`pytest desktop/tests -q`（分开跑）、`cd frontend && npm test`、`npm run build`。
+- **预期**：1134 passed/3 skipped、62 passed、216 passed、build 成功；无新增依赖（`pyproject.toml`、`frontend/package.json`、`package-lock` 未改）。
+- **对应**：QA 报告 §三实测输出；票 05；AC-G1。
+- **步骤 2（文档核对）**：核对 `GLOSSARY.md` 5 词条、ADR 0138 文首修订关系与 `docs/adr/0013`、`0036` 文首修订块。
+- **预期**：术语一致（自动排队/排队消息来源/合并块/合并轮/可用自定义 agent）；ADR 0138 文首写明修订 0013/0036；两文修订块在位。
+- **对应**：文件证据；票 05；AC-G2。

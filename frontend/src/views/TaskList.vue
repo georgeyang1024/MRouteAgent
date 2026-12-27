@@ -4,6 +4,7 @@ import { api, listen } from '../api'
 import { t } from '../i18n'
 import { fmtSpeed, fmtTime, promptSectionsText, taskDuration } from '../util'
 import { taskCreateBody, taskFilterQuery } from '../taskAgent'
+import { modelsLabel } from '../modelPath'
 import DirPicker from '../components/DirPicker.vue'
 import PromptSections from '../components/PromptSections.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -23,6 +24,8 @@ function storedSize() {
   }
 }
 const size = ref(storedSize())
+// 模型显示口径：开始模型 → 轮换 N 次 → 最终模型（2026-12-27）
+const modelText = (ms) => modelsLabel(ms, null, (n) => t('common.switches', { n })) || '—'
 // The stored statuses; a generated conclusion has no status of its own (ADR 0103).
 const statuses = ['queued', 'running', 'succeeded', 'failed', 'over_limit', 'cancelled']
 const status = ref('')
@@ -237,7 +240,7 @@ async function copyPreview() {
             <td class="nowrap">{{ task.caller }}</td>
             <td class="nowrap"><span v-if="task.computer" class="pc-chip" :class="{ offline: task.computer.status === 'offline', missing: !task.computer.exists || task.computer.status === 'missing' }"
                   :title="task.computer.name + '（' + task.computer.id + '）'"><UiIcon name="monitor" :size="12" /> {{ task.computer.name }}</span><span v-else class="muted">—</span></td>
-            <td class="nowrap">{{ task.models.join(' → ') }}</td>
+            <td class="nowrap" :title="(task.models || []).join(' → ')">{{ modelText(task.models) }}</td>
             <td class="nowrap">{{ taskDuration(task, now) }}</td>
             <td class="nowrap">{{ fmtSpeed(task.completion_tokens, task.gen_ms) }}</td>
             <td class="nowrap mono">{{ task.id }}</td>

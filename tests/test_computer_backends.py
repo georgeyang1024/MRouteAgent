@@ -39,7 +39,9 @@ def stub_env(tmp_path, monkeypatch, *, creds=None):
     """Isolate PATH/HOME and set only synthetic host credentials."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    # Only the stub directory: a real CLI installed on the machine (e.g. an
+    # `opencode` on PATH) must not leak into detection.
+    monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("MROUTEAGENT_COMPUTER_BACKENDS", raising=False)
     for key in ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",

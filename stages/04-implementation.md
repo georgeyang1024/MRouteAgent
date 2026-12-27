@@ -1,79 +1,54 @@
 STATUS: DONE
 
-本轮实现：多电脑（电脑设置 / 电脑绑定 / 电脑传输），分支 `feat/computers`（基于与 `origin/main` 0.6.1 相同的树）。
+本轮实现：三项功能调整（Windows 黑窗消除 / 排队消息合并为一条发给 LLM /「agent团队」按可用自定义 agent 显隐）+ 第 4 项模型切换显示统一与横向滚动条修复（2026-12-27）。工作区未提交 git。
 
 ## 对照文档
-- 架构决策：`docs/adr/0130-多电脑-电脑绑定与电脑传输.md`
-- 规格：`docs/specs/0130-多电脑-电脑绑定与电脑传输.md`（票 01–09、AC1–AC16）
-- 方案/决策：`docs/pm/plan-MRouteAgent.md`、`docs/pm/decision-log.md`
-- 设计：`docs/design/ui-spec.md`、`frontend/src/computers.css`、`frontend/src/assets/computer-monitor.svg`
-- 需求：`docs/briefs/MRouteAgent-computers-brief.md`
+- 架构决策：`docs/adr/0137-Windows子进程不弹黑窗.md`、`docs/adr/0138-排队消息合并为一条发给LLM.md`、`docs/adr/0139-agent团队按可用自定义agent显隐.md`（ADR 0013/0036 已加修订块）
+- 规格：`docs/specs/0137-queue-prompt-team.md`（票 01–05、AC1-W1..W6 / AC2-Q1..Q16 / AC3-T1..T10 / AC4-B1..B4 / AC-G1..G2）
+- 方案/决策：`docs/pm/plan-MRouteAgent-queue-prompt-team.md`、`docs/pm/decision-log.md` §七（含 §7.6 模型显示口径）
+- 需求：`docs/briefs/MRouteAgent-queue-prompt-team-brief.md`；UX 评审：`docs/ux/ux-review-MRouteAgent.md`
 
 ## 代码改动
-### 后端（票 01–07、09）
-- `src/mrouteagent/db.py`：新增 `computers` 表、`tokens.computer` 迁移列、`create_token/update_token` 的 computer 位、电脑 CRUD 方法；群时间线查询补任务 meta 并派生电脑视图。
-- `src/mrouteagent/computers.py`（新）：电脑校验（id/url/backend/workdir/token 掩码）、`instance_id`、绑定视图、`bound_agents`、测试连接（握手/自指/后端/工作目录）、连接与派发状态回写、输出目录安全解析、远端装配 `remote_assembled`（随轮定义、远端模型/技能/MCP/开关）、远端模型解析。
-- `src/mrouteagent/computer_transport.py`（新）：`ComputerClient`、上下文文本转写、`[文件 …]` 输入解析/重写、`run_remote_turn` 派发/轮询/取消/输出取回/状态回写、`/api/computer/*` 全部路由（hello/probe/tasks/status/cancel/inputs/outputs/release）、幂等、防环/自指、输出扫描与上限、工作区清扫、遗留任务取消。
-- `src/mrouteagent/auth.py`：`has_computer` / `computer_only`。
-- `src/mrouteagent/app.py`：最外层 `ComputerGate`（电脑端点强制 computer 位、带 Origin 一律 403、电脑专用令牌拒绝其它 API/MCP/登录）。
-- `src/mrouteagent/api.py`：`/api/computers` 管理 API 与测试连接、任务产物下载、令牌接口 computer 位、任务/会话/agent/团队接口的电脑视图字段、`computer_transport.register`。
-- `src/mrouteagent/tasks.py`：`_run_one` 单接缝派发（未绑定/值守钳制/compact 走原路径）、远程轮本地会话历史写回、`enqueue_remote`、重启遗留远程取消、清扫接入、测试替身兼容。
-- `src/mrouteagent/agents.py`：`computer` key 解析/装配、`SCENARIO_CLAMPS` 值守钳制、列表返回 computer。
-- `src/mrouteagent/agent.py`：远端任务装配、随轮 `extra_system`（`<agent_team>`）、远端模型选择/钉死缺失失败、远端 warning 回写；顺带修复钉死模型满载时误清空 pinned 导致既有 `test_agent`/`test_team_fallback` 失败（基线预存问题）。
-- `tests/computer_fixtures.py`（新）：电脑测试共用的双实例/等待辅助。
+### 票 01 · Windows 黑窗（ADR 0137）
+- `src/mrouteagent/winproc.py`（新）：纯函数 `hidden_creationflags(group=False)`（全 `getattr`、不含 `DETACHED_PROCESS`）。
+- 8 处启动点接入：`tools/shell.py::_run`（group=True）、`tools/bgshell.py::_register`（group=True）、`tools/shell.py::_version_of`、`wsl_available`、`kill_tree`、`computer_backends.py::_execute/_capture/_opencode_executable`、`changes.py::_git`、`skills.py` git clone。
 
-### 前端（票 08）
-- `frontend/src/computerForm.js`（新）：表单校验、创建/更新/测试载荷、状态与失败码映射、产物 URL、后端标签。
-- `frontend/src/views/ComputersSettings.vue`（新）：电脑设置页（列表/状态/绑定 agent/启停/测试连接/添加编辑弹窗/删除确认/空状态/准备说明/电脑专用令牌示意/公网 http 警告）。
-- `frontend/src/views/Settings.vue`：新增「电脑设置」子页；`frontend/src/main.js`：引入 `computers.css`。
-- `frontend/src/views/SystemSettings.vue`：令牌表「电脑」列/新建勾选/电脑专用提示。
-- `frontend/src/agentForm.js`、`frontend/src/components/AgentEditor.vue`、`frontend/src/views/AgentSettings.vue`：agent「运行电脑」字段、下拉、未知/值守/上下文提示与列表/详情徽标。
-- `frontend/src/team.js`、`frontend/src/views/Chat.vue`、`frontend/src/components/ChatTurn.vue`：团队成员胶囊/时间线/进行中行与对话轮次显示执行电脑；`TaskList.vue`、`TaskDetail.vue`：任务列表/详情执行电脑、远程任务 id、产物下载与远端统计。
-- `frontend/src/i18n.js`：中英新增全部电脑相关文案与提示。
-- `frontend/src/api.js`：权限检查带 `computer` 标志。
+### 票 02/03 · 合并轮内核、/skill 与 API（ADR 0138）
+- `src/mrouteagent/tasks.py`：`merge_texts`（`<queued-messages>` 合并块、只中和大小写不敏感闭合标签）、`_merged_from_of`、`_mergeable_session`（四项会话谓词）、`_merge_queued`（瞬时快照、compact/已合并行让路、≥2 条才合并、附件并集去重 + `link_attachments`/`unlink_attachments`）、`_drop_queued` + `withdraw`（已合并行返回 `None`）、`_settle_next_turn` 先收拢再放行、`start()` 启动恢复放行点合并。
+- `src/mrouteagent/skills.py`：`_skill_pool`/`_requested_skills_wrap` 复用 + `attach_merged`（按条命中、并集去重、单块后缀）；`agent.py::run` 合并轮走 `attach_merged`。
+- `src/mrouteagent/api.py::_decorate_task_view`：解析 `meta.merged_from` → `task["merged_from"]`（缺省 `[]`，坏数据容忍）。
 
-### 文档
-- `README.md` / `README.zh-CN.md`：单机前提补充多电脑、电脑设置/电脑专用令牌/公网部署安全/文件与上下文边界/不支持项。
+### 票 04 · 前端（ADR 0138/0139，2026-12-27 续班完成）
+- `frontend/src/team.js`：`teamOptions(options, label, showTeam = true)`；新增 `hasUsableAgent(items)`、`mergedEntries(task)`（校验 `{index,id,caller,created_at,text}`，坏数据整体返回 `null`，按 index 升序）。
+- `frontend/src/views/Chat.vue`：`agentLoad = reactive({ seq, cwd, status })`；`loadAgents(cwd)` 带 seq/cwd 防竞态、切目录清旧候选并置 loading、失败置 error；`showTeam` fail-open 公式；`watch(showTeam)` 隐藏即重置 `__team__` → 通用 agent；`createSession` 仅在 `showTeam` 为真时按 team 提交；排队区标题/占位符按 `waiting.length` 取 n=1 / n≥2 两套文案，n≥2 显示合并提示。
+- `frontend/src/components/ChatTurn.vue`：用户气泡按 `mergedEntries(task)` 渲染 N 条子行（来源徽标 `panel/schedule/delivery` + 本地时间 `fmtStamp(created_at)` + 各自 `MarkdownView`），缺失/坏数据回退 `turnText`。
+- `frontend/src/i18n.js`（zh/en）：`waitingTitleMerged`、`placeholderBusyMerged`、`waitingMergeHint`、新 `interjectHint`、`mergedSource.{panel,schedule,delivery}`。
+- `frontend/src/style.css`：`.merged-item/.merged-head/.merged-source/.merged-time`；`.team-meta .stat.model` 允许换行（防横向滚动条）。
 
-## 回归归因与修复
-全量失败最初 28 条：在干净基线 `/tmp/mra-base`（`git archive HEAD`，与改动前 HEAD `aae9568` 相同）同文件复跑，只有 2 条预存失败：
-- `tests/test_agent.py::test_a_full_pinned_model_is_waited_for_in_place`
-- `tests/test_team_fallback.py::test_member_pinned_busy_falls_back_to_team_model`
-其余 26 条为本轮回归，根因是 `TaskManager._remote_target` 直接调用测试替身没有的 `_selected_agent`；已改为有则调用、无则按 session/task 字段推导。两条基线预存失败根因是 `_loop` 在 pinned 模型满载时提前清空 `pinned_id`（应由 `_take_call_slot` 原地等待或回退团队模型），已一并在 `agent.py` 修正。
+### 第 4 项 · 模型切换显示口径 + 横向滚动条（2026-12-27）
+- `frontend/src/modelPath.js`（新）：`modelPath` / `modelPathText` / `modelsLabel` —— 单模型原样；轮换 1 次只显示「开始 → 最终」；轮换 ≥2 次显示「开始 → 轮换 N 次 → 最终」；次数优先取 trace failover 数，缺省取模型数减 1。
+- 应用：`team.js::teamTaskMeta`（群/成员时间线信息行）、`turnBriefs.js` + `TurnBrief.vue`、`TaskList.vue`、`TaskDetail.vue`、`Chat.vue` 活动详情、`util.js::modelSwitchSummary`（`modelSwitchCount`，≥2 次才写次数）、`tui/mrouteagent_tui/view.py::activity_detail`。
 
-## 自测命令与结果
-- 新后端测试：
-  - `~/mrouteagent/venv/bin/python -m pytest tests/test_computers.py tests/test_computer_transport.py tests/test_computer_files.py tests/test_tasks_remote.py -q` → 16 passed
-- 既有子集：
-  - `tests/test_agents.py tests/test_agents_api.py tests/test_tokens.py -q` → 79 passed（3 处既有断言按 ADR 0130 有意更新）
-- 全量后端：
-  - `~/mrouteagent/venv/bin/python -m pytest tests -q --tb=short` → **1075 passed, 3 skipped**（8 分钟）
-- 桌面端（单独跑）：
-  - `~/mrouteagent/venv/bin/python -m pytest desktop/tests -q` → 62 passed
-- 前端：
-  - `cd frontend && npm test` → 205 passed
-  - `cd frontend && npm run build` → 成功（vite build）
-- 未引入第三方依赖（`pyproject.toml` / `frontend/package.json` 无新增）。
+### 测试
+- 新增 `tests/test_winproc.py`（16 条）、`tests/test_merge_turn.py`（17 条）；更新 `tests/test_sessions.py` 6 条旧排队/插话断言；`tests/test_computer_backends.py` 的 `stub_env` PATH 收紧（环境基线）；`tests/test_activity.py` 模型显示断言。
+- 前端测试：新增 `frontend/tests/modelPath.test.js`（5 条）、`frontend/tests/util.test.js`（3 条）、`frontend/tests/queueCopy.test.js`（1 条）；更新 `team.test.js`、`turnBriefs.test.js`。`util.js` 的每秒 `setInterval` 加 `unref`，node 测试导入不再挂住进程。
+- 工作区 `frontend/node_modules` 补齐 Linux 版 `@rollup/rollup-linux-x64-gnu` 与 `@esbuild/linux-x64`（从 `~/mrouteagent/src/frontend/node_modules` 复制，版本一致），`npm run build` 在工作区可直接跑通。
 
-## 已知边界（按 ADR/规格）
-- 值守（assistant）位置钳制为不跨机；`compact` 恒本机。
-- P0 仅 `mrouteagent` 后端；`codex/claude/dsh/pi` 置灰标后续支持。
-- 图片附件跨机、目录同步、断点续传、远程进度流、运行中追加消息为 P1，按规格明确失败或不支持。
-- 项目级上下文、记忆、临时目录不随轮下发；远端任务/费用归远端，本机只记 `computer_stats`。
-- 未部署、未提交 git（由助手/老板另行决定）。
+## 自测命令与实际结果
+- 全量后端：`~/mrouteagent/venv/bin/python -m pytest tests -q` → **1134 passed, 3 skipped in 554.89s**
+- 桌面端（单独跑）：`~/mrouteagent/venv/bin/python -m pytest desktop/tests -q` → **62 passed in 4.93s**
+- 关键子集：`pytest tests/test_merge_turn.py tests/test_winproc.py tests/test_sessions.py tests/test_team.py tests/test_activity.py -q` → **146 passed, 1 skipped in 125.87s**
+- 前端：`cd frontend && npm test` → **216 passed**；`cd frontend && npm run build` → 成功（`index-DtRlQ1LM.js`）
+- 模板编译：`Chat.vue`、`ChatTurn.vue`、`TaskList.vue`、`TaskDetail.vue`、`TurnBrief.vue` `@vue/compiler-sfc` 0 错误
+- 浏览器实测（Chromium 无头，服务 8731）：群聊页 `.messages` `scrollWidth == clientWidth`（936/936），模型信息行显示 `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free → 轮换 4 次 → lm-studio/muse-glimmer-1.5-30b-ud`；新建对话弹窗原生 select 首项为「👥 agent团队」（本机有系统自定义 agent）
+- 静态资源已同步到运行服务的 `site-packages/mrouteagent/static`（`index-DtRlQ1LM.js`，仅前端、未重启，未部署后端改动）
 
-## 架构复检修复（FAIL → 重新提交）
-- **M1 产物取回失败不再释放远端工作区**：`computer_transport.run_remote_turn` 仅在 `_fetch_outputs` 无错误时才调用 `release` 并记 `computer_released=True`；校验/下载/本机写盘失败时保留远端 `outputs/` 供 7 天清扫与排查，本地任务落失败码（`checksum`/`transfer`/`too_large`/`bad_path`）。补测试 `test_output_fetch_failure_keeps_remote_workspace`。
-- **M2 `timeout_s: 0` 在远端真正不限时**：提交载荷的 `deadline_s=0` 在远端任务 meta 记为 `computer_deadline: null`；`TaskManager._time_limit` 优先读取 `meta.computer_deadline`（`null` → 0 不限，不再回落到远端 `task_timeout_s`）；控制器在 `time_limit<=0` 时取消 24h 轮询总上限。补测试 `test_remote_timeout_zero_is_unlimited_not_remote_default`（远端默认 1s、实际睡 1.2s 仍成功）。
-- **S2 远程任务追加消息明确拒绝**：`TaskManager.send_message` 对 `meta.computer_id`/`computer_remote` 任务抛 `TaskMessageError`（P1 不支持，不再静默滞留或复用幂等键重开）。补测试 `test_appending_messages_to_remote_task_is_refused`。
-- **S3 非 MRouteAgent HTTP 404 归 `incompatible`**：`ComputerClient.hello` 将 404 `not_found` 转为 `incompatible`（文案不再误成「电脑不存在」）。补测试 `test_non_mrouteagent_server_is_incompatible`。
-- **S4 预读上限**：`/api/computer/*` JSON 体限 1 MB、输入上传限 50 MB，均按 `Content-Length` 与流式分块双检查，超限 413 `too_large`。补测试 `test_request_body_and_input_upload_limits`。
-- **S5 路径/目录加固**：`task_output_dir` 的 task_id 改为全匹配并拒绝 `.`/`..`；`prepare_inputs` 检查输入路径**每一段**是否为符号链接；`normalize_workdir` 拒绝 `/` 与 `C:\` 根目录（前端校验同步）。补测试（根目录、父目录 symlink、task_id）。
-- **S1**：按架构意见 P0 接受「远端不转发」，代码保持不转发随轮绑定；需产品/架构同步修订 ADR/规格 AC5 与 QA 记录（本阶段未改他人文档，仅在此记录）。
-- **S6（安全 L2）**：`GET /api/computers` 沿用 ADR 0044 读面开放策略（只返回 `token_mask`/`url`/`workdir`，永不返回令牌明文）；是否进一步收紧读面由产品/架构决定，本轮记录接受现状。
+## 追加修复：群会话在会话列表排不到最前（2026-12-27）
+- 根因：列表按 `sessions.updated_at` 倒序（`api.py` `/api/sessions`、前端 `mergeSessions`），群容器 `source='team'` 的 `updated_at` 只在建群时写入，群内新消息与成员轮状态都不更新它。
+- 修复：`db.add_team_message` 写入群消息后同时 `UPDATE sessions SET updated_at=now`；`tasks.py::_publish` 的 `status` 分支若任务所在会话有 `team_id`，同时 bump 群容器；`db._migrate` 启动时对 `source='team'` 按最近 `team_messages.created_at` 与成员任务 `COALESCE(finished_at, started_at, created_at)` 取 MAX 回填（幂等，旧库无 `tasks` 表时跳过该子查询）。
+- 测试：`tests/test_team.py::test_team_activity_puts_the_group_first_in_the_session_list`、`test_migration_bumps_stale_team_session_updated_at`；`pytest tests/test_team.py tests/test_sessions.py -q` → 107 passed。
+- 线上 DB 已用同一条回填 SQL 把「调整功能」`s_dc0a53e8571de223` 的 `updated_at` 更新到最近活动（接口 `/api/sessions?source=team` 已排第一）；后端新代码需下次重启/部署才对后续群活动生效。
 
-### 复检修复后自测
-- 新增 4 个后端测试文件（含新增 7 条）：`23 passed in 41.21s`
-- 全量后端：`pytest tests -q --tb=short` → **1082 passed, 3 skipped**（8 分 14 秒）
-- 前端：`npm test` → **205 passed**；`npm run build` → 成功
-- 桌面端单独跑：`pytest desktop/tests -q` → **62 passed**
+## 已知边界 / 未完成
+- Windows 实机黑窗弹窗（AC1-W6）无法在 WSL 验证，须人工确认。
+- 后端改动未部署（仅前端静态已同步）；未 git 提交；工作区含前序未提交改动（@ 点名等），未回退。

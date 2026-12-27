@@ -11,9 +11,42 @@ const safeUrl = (url) => {
   return /^(https?:\/\/|mailto:|\/|#)/i.test(u) ? u : null
 }
 
+// 群里 @ 点名的显示（2026-12-27）：消息原文里存的是 @id（agent 文件名），渲染时
+// 画成可点击的链接，显示成 `@显示名(id)`；没有单独显示名时只显示 `@id`。`mentions`
+// 是调用方按群成员表折出的查询表：键是文本里可能出现的 @ 词（agent 名，旧消息里
+// 的显示名也认），值是 { agent, name, href }。锚点标签内部与代码里的 @ 不替换。
+const MENTION_RE = /(^|[^A-Za-z0-9_])@([^\s@]+)/g
+const escAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const unescapeHtml = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&')
+function renderMentions(html, map) {
+  if (!map) return html
+  let out = ''
+  let anchor = 0
+  for (const part of html.match(/<[^>]*>|[^<]+/g) || []) {
+    if (part[0] === '<') {
+      if (/^<a\b/i.test(part)) anchor++
+      else if (/^<\/a\s*>/i.test(part)) anchor = Math.max(0, anchor - 1)
+      out += part
+      continue
+    }
+    if (anchor > 0) { out += part; continue }
+    out += part.replace(MENTION_RE, (whole, pre, token) => {
+      const entry = map[unescapeHtml(token)]
+      if (!entry) return whole
+      const shown = entry.name && entry.name !== entry.agent
+        ? `@${escapeHtml(entry.name)}(${escapeHtml(entry.agent)})`
+        : `@${escapeHtml(entry.agent)}`
+      return pre + (entry.href
+        ? `<a class="mention" href="${escAttr(entry.href)}">${shown}</a>`
+        : `<span class="mention">${shown}</span>`)
+    })
+  }
+  return out
+}
+
 // Inline pass: images, links, bold, italic, strikethrough, inline code.
 // Runs on already-escaped text, so tag characters inside code spans stay escaped.
-function renderInline(text) {
+function renderInline(text, opts) {
   const codes = []
   // stash inline code first so other patterns can't match inside it
   let s = text.replace(/`([^`\n]+)`/g, (_, c) => {
@@ -36,6 +69,7 @@ function renderInline(text) {
   // GFM task list checkboxes
   s = s.replace(/^\[ \] /, '<span class="task-box">☐</span> ')
   s = s.replace(/^\[[xX]\] /, '<span class="task-box done">☑</span> ')
+  if (opts && opts.mentions) s = renderMentions(s, opts.mentions)
   s = s.replace(/\x00(\d+)\x00/g, (_, n) => codes[+n])
   return s
 }
@@ -62,7 +96,7 @@ const isTableDivider = (line) => /^\s*\|?[\s:-]*-[\s:|-]*\|?\s*$/.test(line) && 
 const isTableRow = (line) => line.includes('|') && (/^\s*\|/.test(line) || /\|\s*$/.test(line))
 
 // Build the nested <ul>/<ol> markup for consecutive list lines.
-function buildList(lines, start) {
+function buildList(lines, start, opts) {
   const root = { children: [] } // pseudo parent holding the top-level lists
   const lists = [] // lists[d]: currently open list node at depth d
   const lastItems = [] // lastItems[d]: last item opened at depth d
@@ -112,13 +146,13 @@ function buildList(lines, start) {
 
   const ser = (node) => {
     const tag = node.ordered ? 'ol' : 'ul'
-    return `<${tag}>` + node.items.map((it) => '<li>' + renderInline(it.text) + (it.children.length ? it.children.map(ser).join('') : '') + '</li>').join('') + `</${tag}>`
+    return `<${tag}>` + node.items.map((it) => '<li>' + renderInline(it.text, opts) + (it.children.length ? it.children.map(ser).join('') : '') + '</li>').join('') + `</${tag}>`
   }
   return [root.children.map(ser).join(''), i]
 }
 
 // -- block level ----------------------------------------------------------------
-export function renderMarkdown(src) {
+export function renderMarkdown(src, opts) {
   const lines = String(src ?? '').replace(/\r\n?/g, '\n').split('\n')
   let html = ''
   let i = 0
@@ -143,7 +177,7 @@ export function renderMarkdown(src) {
     const head = line.match(/^(#{1,6})\s+(.*?)(\s*#*)$/)
     if (head) {
       const n = head[1].length
-      html += `<h${n}>` + renderInline(escapeHtml(head[2])) + `</h${n}>`
+      html += `<h${n}>` + renderInline(escapeHtml(head[2]), opts) + `</h${n}>`
       i++
       continue
     }
@@ -160,8 +194,8 @@ export function renderMarkdown(src) {
       const header = splitTableRow(line)
       i += 2
       let rows = ''
-      while (i < lines.length && isTableRow(lines[i])) rows += '<tr>' + splitTableRow(lines[i++]).map((c) => '<td>' + renderInline(escapeHtml(c)) + '</td>').join('') + '</tr>'
-      html += '<table><thead><tr>' + header.map((c) => '<th>' + renderInline(escapeHtml(c)) + '</th>').join('') + '</tr></thead><tbody>' + rows + '</tbody></table>'
+      while (i < lines.length && isTableRow(lines[i])) rows += '<tr>' + splitTableRow(lines[i++]).map((c) => '<td>' + renderInline(escapeHtml(c), opts) + '</td>').join('') + '</tr>'
+      html += '<table><thead><tr>' + header.map((c) => '<th>' + renderInline(escapeHtml(c), opts) + '</th>').join('') + '</tr></thead><tbody>' + rows + '</tbody></table>'
       continue
     }
 
@@ -172,13 +206,13 @@ export function renderMarkdown(src) {
         body.push(lines[i].replace(/^\s*>\s?/, ''))
         i++
       }
-      html += '<blockquote>' + renderMarkdown(body.join('\n')) + '</blockquote>'
+      html += '<blockquote>' + renderMarkdown(body.join('\n'), opts) + '</blockquote>'
       continue
     }
 
     // list
     if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(line)) {
-      const [listHtml, next] = buildList(lines, i)
+      const [listHtml, next] = buildList(lines, i, opts)
       html += listHtml
       i = next
       continue
@@ -196,7 +230,7 @@ export function renderMarkdown(src) {
     ) {
       para.push(lines[i++])
     }
-    html += '<p>' + para.map((l) => renderInline(escapeHtml(l))).join('<br>') + '</p>'
+    html += '<p>' + para.map((l) => renderInline(escapeHtml(l), opts)).join('<br>') + '</p>'
   }
   return html
 }

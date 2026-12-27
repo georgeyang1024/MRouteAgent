@@ -75,13 +75,12 @@ export function displayName(info) {
   return (info && (info.display_name || info.name)) || ''
 }
 
-// What a team mention inserts after "@": the display name when it is one
-// mention token (no whitespace, not the reserved main), else the agent key.
+// What a team mention inserts after "@": the agent's id (its file name), not
+// the display name (2026-12-27). The stored text and the message stay @id; the
+// panel renders it as @id(显示名). The general member is addressed as @main.
 export function mentionTarget(member) {
   const agent = (member && member.agent) || ''
-  const who = (member && (member.display_name || member.name)) || agent
-  if (who && who !== MAIN_AGENT_NAME && !/\s/.test(who)) return who
-  return agent
+  return agent || MAIN_AGENT_NAME
 }
 
 // 群聊的补全列表（票 04）：数据来自 GET /sessions/{id}/team-members。通用成员
@@ -90,7 +89,7 @@ export function mentionTarget(member) {
 // 置灰不可选并在名字末尾标 ⚠，原因写在描述里。
 export function mentionList(members, labels = {}) {
   const general = {
-    name: MAIN_AGENT_NAME, label: labels.general || '通用 agent',
+    name: MAIN_AGENT_NAME, label: labels.general || '通用Agent',
     icon: '🤖', description: labels.generalHint || '',
     source: 'main', status: 'ok', error: '', disabled: false,
   }
