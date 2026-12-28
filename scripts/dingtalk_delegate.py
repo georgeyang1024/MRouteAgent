@@ -23,8 +23,8 @@ Python 3.9+。用法见同目录的 dingtalk_delegate.md。
 纯图片、纯语音、纯视频、文件这类不带文字的消息不算未回复，不转交。日程邀请（钉钉的日程卡片）
 我已经在日历上接受、拒绝或暂定的，也算回过了，不转交。
 
-消息接管自动回复只在值守时间段内发：mrouteagent 回复 `in_window: false`（时间段外，指令进了未处理队列、
-开窗后才处理）时，指令照样算已转交，但不回对方「已转交给 AI 助手处理，稍后回复你」。
+消息接管自动回复只在值守可受理时发：mrouteagent 回复 `in_window: false`（不在巡检时间范围、指令进了未处理队列、
+条件满足后才处理）时，指令照样算已转交，但不回对方「已转交给 AI 助手处理，稍后回复你」。
 
 给值守的指令按「指令提示词」模板拼，变量写成 {小写英文}，设置界面里按 p 改
 （默认模板见本文件 DEFAULT_TEMPLATE）。默认要求值守先自己处理、回答，要本人拍板的事、办不了或拿不准的，
@@ -847,10 +847,10 @@ class MrouteAgent:
         return False, f"HTTP {status}：{self.HINTS.get(status, '')} {body if isinstance(body, str) else ''}".strip()
 
     def send_instruction(self, instruction: dict) -> tuple[bool, str, bool]:
-        """(mrouteagent 是否收下, 说明, 是否在值守时间段内)。没收下的下一次检查再发。
-        是否在时间段内取回复里的 in_window（ADR 0111）：时间段外收下的指令进未处理队列、开窗后才处理，
-        调用方据此不发「稍后回复你」的消息接管自动回复。没收下时这一项没有意义，给 True；更早的 mrouteagent
-        回复里没有这个字段，也按在时间段内算，和以前一样发。"""
+        """(mrouteagent 是否收下, 说明, 是否在值守可受理时间内)。没收下的下一次检查再发。
+        是否在可受理时间内取回复里的 in_window（ADR 0111、0140）：不可受理时收下的指令进未处理队列、
+        条件满足后才处理，调用方据此不发「稍后回复你」的消息接管自动回复。没收下时这一项没有意义，
+        给 True；更早的 mrouteagent 回复里没有这个字段，也按在可受理时间内算，和以前一样发。"""
         status, body = self._post(instruction)
         if status == 0:
             return False, str(body), True
@@ -864,7 +864,7 @@ class MrouteAgent:
         if "task_id" in body:
             return True, f"已交给值守，轮次 {body['task_id']}", in_window
         if not in_window:
-            return True, "不在值守时间段内，已进值守的未处理队列，开窗后处理", in_window
+            return True, "不在巡检时间范围内，已进值守的未处理队列，条件满足后处理", in_window
         return True, "已进值守的未处理队列", in_window
 
 
@@ -963,8 +963,8 @@ def check_once(args, dws: Dws, mrouteagent: MrouteAgent | None, me: dict, state_
                 w["reported"] = True
             ack_note = "未发送"
             if acknowledge and not in_window:
-                # 时间段外进了未处理队列，开窗才处理：不回「稍后回复你」，免得对方干等
-                ack_note = "不发送（不在值守时间段内）"
+                # 巡检时间范围外进了未处理队列，条件满足才处理：不回「稍后回复你」，免得对方干等
+                ack_note = "不发送（不在巡检时间范围内）"
             elif acknowledge:
                 ack_items = view if args.ack_robots else [w for w in view if not w.get("robot")]
                 last = ack_items[-1]

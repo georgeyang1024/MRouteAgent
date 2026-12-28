@@ -46,13 +46,26 @@ def client(tmp_path):
         yield c
 
 
-DEFAULT_ITEMS = [{"text": assistant.ASSISTANT_INSPECTION_CONTENT, "enabled": True}]
+DEFAULT_ITEMS = [{"text": assistant.ASSISTANT_INSPECTION_CONTENT, "enabled": True,
+                  "days": [], "interval_s": 1800}]
 
 
 def contents(items):
-    """The settings group the inspection contents are saved with (ADR 0084, 0104)."""
+    """The settings group the inspection contents are saved with (ADR 0084, 0104, 0140)."""
     return {"assistant_idle_mode": assistant.ASSISTANT_IDLE_MODE, "assistant_input_mode": assistant.ASSISTANT_INPUT_MODE,
             "assistant_inspection_items": items}
+
+
+def item(text, enabled=True, days=(), interval_s=1800):
+    """One inspection item with its own weekdays and interval (ADR 0140)."""
+    return {"text": text, "enabled": enabled, "days": list(days), "interval_s": interval_s}
+
+
+def backdate(manager, *indexes, seconds=3600):
+    """Make those inspection items due on the next tick."""
+    now = time.monotonic()
+    for n in indexes:
+        manager._item_due[n] = now - seconds
 
 
 def switch_on(client, **more):
@@ -138,41 +151,53 @@ def test_the_window_covers_the_day_and_spans_midnight(tmp_path):
         d.close()
 
 
-def test_the_next_window_open_is_now_inside_and_the_next_start_outside(tmp_path):
+def test_the_window_covers_the_daily_hours_and_spans_midnight(tmp_path):
     d = Database(tmp_path / "w.db")
     try:
         ts = lambda h, m=0: datetime(2026, 11, 24, h, m).timestamp()
         d.set_setting("assistant_active_start", "")
-        assert assistant.next_window_open(d, ts(12)) == ts(12)  # all day: any time
+        d.set_setting("assistant_active_end", "")
+        assert assistant.window(d, ts(10)) and assistant.window(d, ts(0))  # blank bounds: all day
         d.set_setting("assistant_active_start", "09:00")
         d.set_setting("assistant_active_end", "18:00")
-        assert assistant.next_window_open(d, ts(10)) == ts(10)
-        assert assistant.next_window_open(d, ts(20)) == ts(9) + 86400  # tomorrow's start
+        assert assistant.window(d, ts(9)) and assistant.window(d, ts(18))
+        assert assistant.window(d, ts(10, 30))
+        assert not assistant.window(d, ts(20))
         d.set_setting("assistant_active_start", "22:00")
         d.set_setting("assistant_active_end", "06:00")
-        assert assistant.next_window_open(d, ts(12)) == ts(22)  # a midnight-spanning window
-        assert assistant.next_window_open(d, ts(23)) == ts(23)
+        assert assistant.window(d, ts(23)) and assistant.window(d, ts(3))
+        assert not assistant.window(d, ts(12))
+        for bad in ("25:00", "aa:bb", "09:60", "9"):
+            d.set_setting("assistant_active_start", bad)
+            assert assistant.window(d, ts(12))  # malformed: treated as blank
     finally:
         d.close()
 
 
-def test_the_window_follows_the_weekday_mask(tmp_path):
+def test_webhook_window_is_the_intersection_of_duty_hours_and_item_days(tmp_path):
+    """ADR 0140: webhook input is in window only when the daily on-duty range
+    AND at least one enabled item's weekdays cover today; due times do not gate it."""
     d = Database(tmp_path / "w.db")
     try:
-        # 2026-11-21 is a Saturday, 2026-11-23 a Monday.
-        ts = lambda day, h, m=0: datetime(2026, 11, day, h, m).timestamp()
+        # 2026-11-21 is Saturday, 2026-11-23 is Monday.
+        ts = lambda day, h: datetime(2026, 11, day, h).timestamp()
         d.set_setting("assistant_active_start", "09:00")
         d.set_setting("assistant_active_end", "18:00")
-        d.set_setting("assistant_active_days", [6, 7])  # the weekend only
-        assert assistant.window(d, ts(21, 10)) and assistant.window(d, ts(22, 10))
-        assert not assistant.window(d, ts(23, 10))  # Monday is not picked
-        d.set_setting("assistant_active_days", [1, 2, 3, 4, 5])
-        assert assistant.window(d, ts(23, 10)) and not assistant.window(d, ts(21, 10))
-        d.set_setting("assistant_active_start", "")
-        d.set_setting("assistant_active_end", "")  # no time range: all day of the picked days
-        assert assistant.window(d, ts(23, 3)) and not assistant.window(d, ts(21, 3))
-        d.set_setting("assistant_active_days", [])
-        assert assistant.window(d, ts(21, 3))  # no weekday picked: every day
+        d.set_setting("assistant_inspection_items", [item("工作日", days=[1, 2, 3, 4, 5], interval_s=86400)])
+        assert assistant.inspection_window(d, ts(23, 10))
+        assert not assistant.inspection_window(d, ts(21, 10))  # Saturday: no item's days cover it
+        assert not assistant.inspection_window(d, ts(23, 20))  # outside daily hours
+        d.set_setting("assistant_inspection_items", [item("每天", days=[], interval_s=86400)])
+        assert assistant.inspection_window(d, ts(21, 10))
+        assert not assistant.inspection_window(d, ts(21, 20))
+        d.set_setting("assistant_inspection_items", [item("关闭", enabled=False, days=[], interval_s=86400)])
+        assert not assistant.inspection_window(d, ts(21, 10))
+        d.set_setting("assistant_active_start", "22:00")
+        d.set_setting("assistant_active_end", "06:00")
+        d.set_setting("assistant_inspection_items", [item("周五", days=[5], interval_s=86400)])
+        assert assistant.inspection_window(d, ts(20, 23))  # Friday 23:00, inside Friday's shift
+        assert not assistant.inspection_window(d, ts(21, 3))  # Saturday 03:00 is Saturday, not Friday
+        assert not assistant.inspection_window(d, ts(21, 12))
     finally:
         d.close()
 
@@ -187,84 +212,56 @@ def test_the_old_idle_inspection_switch_folds_into_the_contents(tmp_path):
         assert not assistant.patrolling(d)  # read as off even before the fold
         assistant.fold_heartbeat_switch(d)
         assert not d.has_setting("assistant_heartbeat")
-        assert d.get_setting("assistant_inspection_items") == [{"text": "旧内容", "enabled": False}]
+        assert d.get_setting("assistant_inspection_items") == [item("旧内容", False)]
         assert not assistant.patrolling(d)
 
-        d.set_setting("assistant_inspection_items", [{"text": "甲", "enabled": True}, {"text": "乙", "enabled": False}])
+        d.set_setting("assistant_inspection_items", [item("甲"), item("乙", False)])
         d.set_setting("assistant_heartbeat", False)
         assistant.fold_heartbeat_switch(d)
-        assert assistant.inspection_items(d) == [{"text": "甲", "enabled": False}, {"text": "乙", "enabled": False}]
+        assert assistant.inspection_items(d) == [item("甲", False), item("乙", False)]
 
-        d.set_setting("assistant_inspection_items", [{"text": "甲", "enabled": True}])
+        d.set_setting("assistant_inspection_items", [item("甲")])
         d.set_setting("assistant_heartbeat", True)
         assistant.fold_heartbeat_switch(d)
         assert not d.has_setting("assistant_heartbeat")
-        assert assistant.inspection_items(d) == [{"text": "甲", "enabled": True}] and assistant.patrolling(d)
+        assert assistant.inspection_items(d) == [item("甲")] and assistant.patrolling(d)
         assistant.fold_heartbeat_switch(d)  # nothing left to fold
-        assert assistant.inspection_items(d) == [{"text": "甲", "enabled": True}]
-    finally:
-        d.close()
-
-
-def test_a_midnight_span_belongs_to_the_day_it_starts(tmp_path):
-    d = Database(tmp_path / "w.db")
-    try:
-        ts = lambda day, h, m=0: datetime(2026, 11, day, h, m).timestamp()
-        d.set_setting("assistant_active_start", "22:00")
-        d.set_setting("assistant_active_end", "06:00")
-        d.set_setting("assistant_active_days", [5])  # Friday night only
-        assert assistant.window(d, ts(20, 23))  # Friday 23:00
-        assert assistant.window(d, ts(21, 3))  # Saturday 03:00 is still Friday's shift
-        assert assistant.window(d, ts(21, 6))  # the end bound is inside
-        assert not assistant.window(d, ts(21, 22))  # Saturday night is not picked
-        assert not assistant.window(d, ts(21, 12))
-    finally:
-        d.close()
-
-
-def test_next_window_open_steps_over_the_closed_days(tmp_path):
-    d = Database(tmp_path / "w.db")
-    try:
-        ts = lambda day, h, m=0: datetime(2026, 11, day, h, m).timestamp()
-        d.set_setting("assistant_active_start", "09:00")
-        d.set_setting("assistant_active_end", "18:00")
-        d.set_setting("assistant_active_days", [1, 2, 3, 4, 5])
-        assert assistant.next_window_open(d, ts(20, 20)) == ts(23, 9)  # Friday evening: Monday
-        assert assistant.next_window_open(d, ts(21, 10)) == ts(23, 9)  # Saturday: Monday
-        d.set_setting("assistant_active_start", "22:00")
-        d.set_setting("assistant_active_end", "06:00")
-        d.set_setting("assistant_active_days", [5])
-        assert assistant.next_window_open(d, ts(21, 7)) == ts(27, 22)  # after Friday's shift: next Friday
+        assert assistant.inspection_items(d) == [item("甲")]
     finally:
         d.close()
 
 
 def test_the_panel_shows_when_the_next_patrol_falls_due(client):
-    off = [{"text": "x", "enabled": False}]
+    off = [item("x", False)]
     assert switch_on(client, **contents(off))["next_patrol_at"] is None  # every content off: nothing patrols
-    switch_on(client, **contents(DEFAULT_ITEMS), assistant_patrol_s=1800,
-              assistant_active_start="", assistant_active_end="")
+    switch_on(client, **contents([item("甲", interval_s=1800), item("乙", interval_s=600)]))
     state = client.state
-    state.assistant._last_trigger = time.monotonic() - 600  # woken 10 minutes ago
+    now = time.monotonic()
+    state.assistant._item_due[1] = now + 605
+    state.assistant._item_due[2] = now + 600
     due = client.get("/api/assistant").json()["next_patrol_at"]
-    assert 1190 <= due - time.time() <= 1210  # 1800s interval minus the 600s idle
+    assert 590 <= due - time.time() <= 610  # the earliest of the two
+    backdate(state.assistant, 1, seconds=3600)  # item 1 now due immediately
+    assert client.get("/api/assistant").json()["next_patrol_at"] <= time.time() + 1
 
 
 def test_the_settings_are_validated_and_clamped(client):
     for body in ({"assistant_nonsense": 1}, {"assistant_active_start": "25:00"},
                  {"assistant_active_days": "nope"}, {"assistant_active_days": [0]},
-                 {"assistant_active_days": [8]}, {"assistant_active_days": ["x"]},
+                 {"assistant_patrol_s": 1800},
                  {"assistant_model_sort": "fastest"}, {"assistant_model_id": 999},
                  {"assistant_model_id": -1}, {"assistant_outbound": [{"source": "dingtalk"}]},
                  {"assistant_outbound": "nope"}, {"assistant_queue_max": 10}):
-        assert client.put("/api/assistant", json=body).status_code == 400
-    view = client.put("/api/assistant", json={"assistant_active_days": [5, 1, 5]}).json()
-    assert view["active_days"] == [1, 5]  # deduplicated and sorted
+        r = client.put("/api/assistant", json=body)
+        assert r.status_code == 400
+        if "assistant_patrol_s" in body or "assistant_active_days" in body:
+            assert "days and interval_s" in r.json()["detail"]
     view = client.put("/api/assistant", json={
-        "assistant_patrol_s": 10, "assistant_debounce_s": -5,
+        "assistant_debounce_s": -5,
         "assistant_instruction_max": 0, "assistant_event_max": 9999, "assistant_model_id": client.model_id}).json()
-    assert (view["patrol_s"], view["debounce_s"], view["instruction_max"], view["event_max"]) == (60, 0, 1, 5000)
+    assert (view["debounce_s"], view["instruction_max"], view["event_max"]) == (0, 1, 5000)
     assert view["model_id"] == client.model_id and view["model_sort"] == "random"
+    assert "patrol_s" not in view and "active_days" not in view
 
 
 def test_off_by_default_nothing_answers(client):
@@ -478,35 +475,33 @@ def test_the_queue_dialog_cancels_one_pending_event(client, monkeypatch):
 
 
 def test_the_heartbeat_patrols_when_idle_and_carries_the_last_summary(client):
-    switch_on(client, assistant_patrol_s=60,
-              assistant_active_start="", assistant_active_end="")
+    switch_on(client, **contents([item("甲", interval_s=60)]))
     state = client.state
-    state.assistant._last_trigger = time.monotonic() - 3600
+    backdate(state.assistant, 1)
     client.portal.call(state.assistant.tick)
     sid = client.get("/api/assistant").json()["session_id"]
     wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 1)
     first = wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][0]["id"])
-    assert first["instruction"] == assistant.ASSISTANT_INSPECTION_CONTENT
+    assert first["instruction"] == "甲"
     assert first["status"] == "succeeded"
     assert state.assistant._last_heartbeat_summary == "hello from the sentinel"
-    state.assistant._last_trigger = time.monotonic() - 3600
+    backdate(state.assistant, 1)
     client.portal.call(state.assistant.tick)
     wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 2)
     second = wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][1]["id"])
-    assert second["instruction"] == assistant.ASSISTANT_INSPECTION_CONTENT
+    assert second["instruction"] == "甲"
 
 
 def test_no_heartbeat_while_sentinel_turn_running_or_queued(client, monkeypatch):
     """Running or queued sentinel turns block the idle heartbeat (ADR 0092)."""
-    switch_on(client, assistant_patrol_s=60,
-              assistant_active_start="", assistant_active_end="")
+    switch_on(client, **contents([item("甲", interval_s=60)]))
     state = client.state
     # 用一次带工具调用的回复让这一轮真的停在运行中，否则默认脚本会立刻结束
     client.fake.scripts["m"] = [sse(tool_calls=[{"name": "bash", "arguments": {"command": "sleep 20"}}]), sse("never")]
     out = client.post("/api/assistant/message", json={"text": "long running task"}).json()
     task_id = out["task_id"]
     wait_for(lambda: client.get(f"/api/tasks/{task_id}").json()["status"] in ("running", "queued"))
-    state.assistant._last_trigger = time.monotonic() - 3600
+    backdate(state.assistant, 1)
     client.portal.call(state.assistant.tick)
     sid = client.get("/api/assistant").json()["session_id"]
     tasks_before = len(client.get(f"/api/sessions/{sid}").json()["tasks"])
@@ -515,21 +510,19 @@ def test_no_heartbeat_while_sentinel_turn_running_or_queued(client, monkeypatch)
     assert tasks_after == tasks_before, "heartbeat should not fire while a turn is running/queued"
     client.portal.call(state.tasks.cancel, task_id)
     wait_task(client, task_id)
-    # on_trace reset the idle since to the terminal state; backdate it again to
-    # let one interval pass before ticking.
+    # backdate again to let one interval pass before ticking.
     client.fake.scripts["m"] = [sse("hello from the sentinel")]
-    state.assistant._last_trigger = time.monotonic() - 3600
+    backdate(state.assistant, 1)
     client.portal.call(state.assistant.tick)
     wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) > tasks_after)
     heartbeat_task = wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][-1]["id"])
-    assert heartbeat_task["instruction"] == assistant.ASSISTANT_INSPECTION_CONTENT
+    assert heartbeat_task["instruction"] == "甲"
 
 
 def test_interval_restarts_after_terminal_status(client):
-    """The idle interval restarts after a sentinel turn reaches a terminal state (ADR 0092)."""
-    # a pinned model: the failing turn below retries it alone and fails fast (ADR 0102)
-    switch_on(client, assistant_patrol_s=60, assistant_model_id=client.model_id,
-              assistant_active_start="", assistant_active_end="")
+    """An inspection item's interval restarts when that item's turn reaches a
+    terminal state (ADR 0140); input tasks do not reset it."""
+    switch_on(client, assistant_model_id=client.model_id, **contents([item("甲", interval_s=60)]))
     state = client.state
     out = client.post("/api/assistant/message", json={"text": "first task"}).json()
     first_task = wait_task(client, out["task_id"])
@@ -568,38 +561,33 @@ def test_interval_restarts_after_terminal_status(client):
     assert tasks_after_tick3 == tasks_after_cancel, "heartbeat should not fire immediately after cancellation"
 
 
-def test_next_patrol_at_reflects_new_semantics(client):
-    """next_patrol_at uses the idle-since timestamp from terminal state or last wake (ADR 0092)."""
-    switch_on(client, assistant_patrol_s=60,
-              assistant_active_start="", assistant_active_end="")
+def test_next_patrol_at_follows_per_item_due_times(client):
+    """next_patrol_at is the earliest due time of the enabled items and is not
+    reset by input tasks (ADR 0140)."""
+    switch_on(client, **contents([item("甲", interval_s=60)]))
     state = client.state
     view = client.get("/api/assistant").json()
     next_patrol_start = view["next_patrol_at"]
-    assert next_patrol_start is not None
-    assert next_patrol_start > time.time() + 50
-    assert next_patrol_start < time.time() + 70
+    assert next_patrol_start is not None and 50 < next_patrol_start - time.time() < 70
     out = client.post("/api/assistant/message", json={"text": "test"}).json()
     view = client.get("/api/assistant").json()
-    next_patrol_during = view["next_patrol_at"]
-    assert next_patrol_during is not None
+    assert view["next_patrol_at"] is not None
     wait_task(client, out["task_id"])
+    view_during = client.get("/api/assistant").json()["next_patrol_at"]
+    assert view_during is not None
+    wait_task(client, out["task_id"])
+    view_after = client.get("/api/assistant").json()["next_patrol_at"]
+    assert view_after >= view_during - 5
+    backdate(state.assistant, 1, seconds=0)  # due now on a picked day
     view = client.get("/api/assistant").json()
-    next_patrol_after = view["next_patrol_at"]
-    assert next_patrol_after is not None
-    assert next_patrol_after >= next_patrol_during - 5
-    state.assistant._last_trigger = time.monotonic() - 30
-    view = client.get("/api/assistant").json()
-    next_patrol_manual = view["next_patrol_at"]
-    assert next_patrol_manual > time.time() + 25
-    assert next_patrol_manual < time.time() + 35
+    assert view["next_patrol_at"] <= time.time() + 1
+    # daily on-duty hours do not constrain inspection due times
     state.db.set_setting("assistant_active_start", "23:00")
     state.db.set_setting("assistant_active_end", "06:00")
     import datetime
     now_dt = datetime.datetime.fromtimestamp(time.time())
     if not (now_dt.hour >= 23 or now_dt.hour < 6):
-        view = client.get("/api/assistant").json()
-        next_patrol_closed = view["next_patrol_at"]
-        assert next_patrol_closed >= next_patrol_manual
+        assert abs(client.get("/api/assistant").json()["next_patrol_at"] - view["next_patrol_at"]) <= 1
     state.db.set_setting("assistant_active_start", "")
     state.db.set_setting("assistant_active_end", "")
 
@@ -699,9 +687,8 @@ def test_random_draws_afresh_every_turn(client):
 
 
 def test_the_preset_prompt_is_injected_into_the_system_prompt(client):
-    switch_on(client, assistant_input_mode="<mode>你是值守哨兵。发现异常先自查，再决定是否发消息。</mode>",
-              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE,
-              assistant_inspection_items=DEFAULT_ITEMS)
+    switch_on(client, **{**contents(DEFAULT_ITEMS),
+                        "assistant_input_mode": "<mode>你是值守哨兵。发现异常先自查，再决定是否发消息。</mode>"})
     sid = client.post("/api/assistant/session").json()["session_id"]
     assert "你是值守哨兵" in client.get(f"/api/sessions/{sid}/info").json()["system_prompt"]
     out = client.post("/api/assistant/message", json={"text": "巡检"}).json()
@@ -810,30 +797,36 @@ def test_assistant_mode_settings_are_validated_together(client):
     assert view["inspection_items"] == DEFAULT_ITEMS  # nothing saved yet: the default is the one item
 
     before = client.get("/api/assistant").json()
-    item = [{"text": "x", "enabled": True}]
+    one_item = [item("x")]
     for body in ({"assistant_idle_mode": "<mode>x</mode>"},
                  {"assistant_input_mode": "<mode>x</mode>"},
-                 {"assistant_inspection_items": item}):
+                 {"assistant_inspection_items": one_item}):
         assert client.put("/api/assistant", json=body).status_code == 400
     body = {"assistant_idle_mode": 1, "assistant_input_mode": "<mode>x</mode>",
-            "assistant_inspection_items": item}
+            "assistant_inspection_items": one_item}
     assert client.put("/api/assistant", json=body).status_code == 400
     for idle in ("<mode></mode>", "x<mode>y</mode>", "<mode>y</mode>z",
                  "<mode><mode>y</mode>", "<mode>y</mode></mode>"):
         body = {"assistant_idle_mode": idle, "assistant_input_mode": "<mode>x</mode>",
-                "assistant_inspection_items": item}
+                "assistant_inspection_items": one_item}
         assert client.put("/api/assistant", json=body).status_code == 400
     for items, said in (("x", "must be a list"), (None, "must be a list"),
-                        ([{"text": "x", "enabled": True}, {"text": "   ", "enabled": False}], "item 2 must not be empty"),
+                        ([item("x"), item("   ", False)], "item 2 must not be empty"),
                         ([{"text": 1, "enabled": True}], "item 1 must be"),
                         ([{"text": "x", "enabled": "yes"}], "item 1 must be"),
-                        ([{"text": "x", "enabled": True}] * (assistant.INSPECTION_ITEMS_MAX + 1), "at most")):
+                        ([{**item("x"), "days": [8]}], "item 1 days"),
+                        ([{**item("x"), "days": "nope"}], "item 1 days"),
+                        ([{**item("x"), "days": [True]}], "item 1 days"),
+                        ([{**item("x"), "interval_s": 59}], "item 1 interval_s"),
+                        ([{**item("x"), "interval_s": "nope"}], "item 1 interval_s"),
+                        ([{**item("x"), "interval_s": True}], "item 1 interval_s"),
+                        ([item("x")] * (assistant.INSPECTION_ITEMS_MAX + 1), "at most")):
         body = {"assistant_idle_mode": "<mode>x</mode>", "assistant_input_mode": "<mode>x</mode>",
                 "assistant_inspection_items": items}
         r = client.put("/api/assistant", json=body)
         assert r.status_code == 400 and said in r.json()["detail"], (items, r.text)
     body = {"assistant_idle_mode": "<mode>x</mode>", "assistant_input_mode": "<mode>x</mode>",
-            "assistant_inspection_items": item, "assistant_inspection_content": "y"}
+            "assistant_inspection_items": one_item, "assistant_inspection_content": "y"}
     assert client.put("/api/assistant", json=body).status_code == 400  # the single text is gone
     after = client.get("/api/assistant").json()
     assert after["idle_mode"] == before["idle_mode"]
@@ -842,39 +835,41 @@ def test_assistant_mode_settings_are_validated_together(client):
 
     body = {"assistant_idle_mode": "  <mode>\nnew idle\n</mode>\n ",
             "assistant_input_mode": "\t<mode>new input</mode>\n",
-            "assistant_inspection_items": [{"text": "  hello  ", "enabled": True},
+            "assistant_inspection_items": [{"text": "  hello  ", "enabled": True, "days": [3, 1, 3], "interval_s": 120},
                                            {"text": "\n第二条\n", "enabled": False}, {"text": "third"}]}
     r = client.put("/api/assistant", json=body)
     assert r.status_code == 200
     view = r.json()
     assert view["idle_mode"] == "<mode>\nnew idle\n</mode>"
     assert view["input_mode"] == "<mode>new input</mode>"
-    assert view["inspection_items"] == [{"text": "hello", "enabled": True}, {"text": "第二条", "enabled": False},
-                                        {"text": "third", "enabled": True}]  # enabled defaults to on
+    assert view["inspection_items"] == [item("hello", True, [1, 3], 120),
+                                        item("第二条", False), item("third")]  # defaults: enabled on, daily, 1800s
     # every content off is allowed: that is idle inspection off (ADR 0104)
-    body["assistant_inspection_items"] = [{"text": "hello", "enabled": False}]
+    body["assistant_inspection_items"] = [item("hello", False)]
     assert client.put("/api/assistant", json=body).status_code == 200
 
 
-def test_no_inspection_content_at_all_still_takes_events(client):
+def test_no_inspection_content_at_all_still_takes_events(client, monkeypatch):
     """The inspection list may be saved empty (ADR 0108): the sentinel then
     never patrols, and the webhook inputs come in and are handled as before."""
-    switch_on(client, assistant_patrol_s=60, assistant_active_start="", assistant_active_end="",
-              assistant_debounce_s=0, **contents([]))
+    switch_on(client, assistant_debounce_s=0, **contents([]))
     view = client.get("/api/assistant").json()
     assert view["inspection_items"] == [] and view["next_patrol_at"] is None
     db, manager = client.state.db, client.state.assistant
     assert assistant.inspection_items(db) == [] and not assistant.patrolling(db)
     assert client.get("/api/assistant/prompt-preview?trigger=heartbeat").json()["user_blocks"] == []
 
-    manager._last_trigger -= 3600  # long past the patrol interval
+    backdate(manager, 1)
     client.portal.call(manager.tick)
     assert manager.queue_items() == [] and manager.session_id() is None  # nothing patrolled
 
     r = client.post("/api/assistants/events", headers=client.hook,
                     json={"text": "张三 的私聊超过 30 分钟未回复", "source_name": "钉钉未回复", "priority": 5})
-    assert r.status_code == 200 and r.json() == {"pending": True, "in_window": True}
+    # empty inspection list means no item's weekdays cover webhook input
+    assert r.status_code == 200 and r.json() == {"pending": True, "in_window": False}
     assert [e["kind"] for e in manager.queue_items()] == ["event"]
+    # with no inspection items' weekdays in window, events wait until the window opens
+    monkeypatch.setattr(assistant, "inspection_window", lambda db, now=None: True)
     client.portal.call(manager.tick)  # the queue lets the batch of events out as one turn
     assert manager.queue_items() == []
     sid = manager.session_id()
@@ -889,12 +884,15 @@ def test_no_inspection_content_at_all_still_takes_events(client):
 def test_a_saved_single_inspection_text_becomes_the_first_item(client):
     """A database from before the list (ADR 0084) keeps its text as the one item (ADR 0104)."""
     client.state.db.set_setting("assistant_inspection_content", "旧的巡检内容")
-    assert client.get("/api/assistant").json()["inspection_items"] == [{"text": "旧的巡检内容", "enabled": True}]
+    # the manager startup has already migrated the default list to the DB;
+    # simulate a database from before the list was ever saved
+    client.state.db.delete_setting("assistant_inspection_items")
+    # the legacy single text is the one item, with the default daily / 1800s timing
+    assert client.get("/api/assistant").json()["inspection_items"] == [item("旧的巡检内容")]
     heart = client.get("/api/assistant/prompt-preview?trigger=heartbeat").json()
     assert [b["text"] for b in heart["user_blocks"]] == ["旧的巡检内容"]
-    switch_on(client, assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE, assistant_input_mode=assistant.ASSISTANT_INPUT_MODE,
-              assistant_inspection_items=[{"text": "新的", "enabled": True}])
-    assert client.get("/api/assistant").json()["inspection_items"] == [{"text": "新的", "enabled": True}]
+    switch_on(client, **contents([item("新的")]))
+    assert client.get("/api/assistant").json()["inspection_items"] == [item("新的")]
 
 
 # a reply that keeps its turn running until it is cancelled
@@ -906,16 +904,13 @@ def test_each_enabled_inspection_content_runs_as_its_own_turn(client):
     them into the session one turn at a time: the ones still waiting are in
     the queue, not the turn list. A disabled item is skipped and kept; no
     patrol starts until all have ended (ADR 0104)."""
-    items = [{"text": "巡检甲", "enabled": True}, {"text": "巡检乙", "enabled": False}, {"text": "巡检丙", "enabled": True}]
-    switch_on(client, assistant_patrol_s=60,
-              assistant_active_start="", assistant_active_end="",
-              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE, assistant_input_mode=assistant.ASSISTANT_INPUT_MODE,
-              assistant_inspection_items=items)
+    items = [item("巡检甲"), item("巡检乙", False), item("巡检丙")]
+    switch_on(client, **contents(items))
     heart = client.get("/api/assistant/prompt-preview?trigger=heartbeat").json()
     assert [b["text"] for b in heart["user_blocks"]] == ["巡检甲", "巡检丙"]
     state = client.state
     client.fake.scripts["m"] = list(STAY_RUNNING)
-    state.assistant._last_trigger = time.monotonic() - 3600
+    backdate(state.assistant, 1, 3)
     client.portal.call(state.assistant.tick)
     sid = client.get("/api/assistant").json()["session_id"]
     first = client.get(f"/api/sessions/{sid}").json()["tasks"]
@@ -934,6 +929,7 @@ def test_each_enabled_inspection_content_runs_as_its_own_turn(client):
     assert [t["instruction"] for t in turns] == ["巡检甲", "巡检丙"]
     assert [t["status"] for t in turns] == ["cancelled", "succeeded"]
     assert all(json.loads(state.db.get_task(t["id"])["meta"])["trigger"] == "idle_inspection" for t in turns)
+    assert [json.loads(state.db.get_task(t["id"])["meta"])["inspection_index"] for t in turns] == [1, 3]
     assert not state.assistant.queue
     # the interval restarted when the last of them ended: no patrol right away
     client.portal.call(state.assistant.tick)
@@ -945,13 +941,11 @@ def test_each_enabled_inspection_content_runs_as_its_own_turn(client):
 def test_input_waiting_behind_a_patrol_goes_before_the_rest_of_it(client):
     """A page message that arrives while an inspection runs waits in the pending
     queue, and leaves it before the inspection contents still waiting (ADR 0104)."""
-    items = [{"text": "巡检甲", "enabled": True}, {"text": "巡检乙", "enabled": True}]
-    switch_on(client, assistant_patrol_s=60, assistant_active_start="", assistant_active_end="",
-              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE, assistant_input_mode=assistant.ASSISTANT_INPUT_MODE,
-              assistant_inspection_items=items)
+    items = [item("巡检甲"), item("巡检乙")]
+    switch_on(client, **contents(items))
     state = client.state
     client.fake.scripts["m"] = list(STAY_RUNNING)
-    state.assistant._last_trigger = time.monotonic() - 3600
+    backdate(state.assistant, 1, 2)
     client.portal.call(state.assistant.tick)
     sid = client.get("/api/assistant").json()["session_id"]
     first = client.get(f"/api/sessions/{sid}").json()["tasks"][0]
@@ -974,9 +968,7 @@ def test_input_waiting_behind_a_patrol_goes_before_the_rest_of_it(client):
 
 def test_assistant_mode_occupies_mode_slot_and_preserves_literal_cwd(client):
     mode_text = "<mode>MODEMARKER {cwd}</mode>"
-    switch_on(client, assistant_input_mode=mode_text,
-              assistant_idle_mode=assistant.ASSISTANT_IDLE_MODE,
-              assistant_inspection_items=DEFAULT_ITEMS)
+    switch_on(client, **{**contents(DEFAULT_ITEMS), "assistant_input_mode": mode_text})
     p = client.get("/api/assistant/prompt-preview?trigger=input").json()
     assert "MODEMARKER {cwd}" in p["system_prompt"]
     assert "A person is talking with you" not in p["system_prompt"]
@@ -986,3 +978,171 @@ def test_assistant_mode_occupies_mode_slot_and_preserves_literal_cwd(client):
     system = client.fake.requests[-1]["messages"][0]["content"]
     assert "MODEMARKER {cwd}" in system
     assert "A person is talking with you" not in system
+
+
+# -- per-item inspection timing (ADR 0140) -----------------------------------
+
+def _weekdays(days=()):
+    """ISO weekdays of today, so day-mask tests never depend on the clock."""
+    return datetime.fromtimestamp(time.time()).isoweekday() in (days or ())
+
+
+def test_each_item_has_its_own_weekdays_and_interval(client):
+    """A: 60s daily, B: 120s only on today's weekday, C: 120s only on another
+    weekday. Only due items on picked days join the queue, in list order."""
+    today = datetime.fromtimestamp(time.time()).isoweekday()
+    other = 1 if today != 1 else 2
+    items = [item("甲", interval_s=60), item("乙", days=[today], interval_s=120),
+             item("丙", days=[other], interval_s=120)]
+    switch_on(client, **contents(items))
+    state = client.state
+    backdate(state.assistant, 1, 2, 3)
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 1)
+    first = client.get(f"/api/sessions/{sid}").json()["tasks"][0]
+    assert first["instruction"] == "甲"
+    assert [(e["kind"], e["text"]) for e in state.assistant.queue] == [("inspection", "乙")]
+    assert state.assistant._item_due[3] < time.monotonic()  # closed weekday stays due
+    # a closed weekday never fires while its item is due
+    state.assistant.queue.clear()
+    client.portal.call(state.assistant.tick)
+    time.sleep(0.1)
+    assert len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 1
+
+
+def test_only_that_items_terminal_turn_resets_its_timer(client):
+    """Input tasks and other items' turns do not reset an item's due time."""
+    switch_on(client, **contents([item("甲", interval_s=60), item("乙", interval_s=1800)]))
+    state = client.state
+    now = time.monotonic()
+    state.assistant._item_due[1] = now + 600  # 600s left on item 1
+    for text in ("input one", "input two"):
+        out = client.post("/api/assistant/message", json={"text": text}).json()
+        wait_task(client, out["task_id"])
+    now = time.monotonic()
+    assert 590 <= state.assistant._item_due[1] - now <= 610  # input did not reset it
+    # running item 1 to a terminal state resets only item 1
+    state.assistant._item_due[1] = time.monotonic() - 1
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) >= 3)
+    task = wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][-1]["id"])
+    assert task["instruction"] == "甲"
+    assert 50 <= state.assistant._item_due[1] - time.monotonic() <= 70
+    assert state.assistant._item_due[2] >= time.monotonic() + 1700  # item 2 untouched
+
+
+def test_busy_due_item_is_merged_to_at_most_one_pending_turn(client):
+    """While an inspection item is already waiting in the queue, repeated due
+    ticks do not enqueue a duplicate (ADR 0140)."""
+    items = [item("甲"), item("乙")]
+    switch_on(client, **contents(items))
+    state = client.state
+    client.fake.scripts["m"] = list(STAY_RUNNING)
+    backdate(state.assistant, 1, 2)
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    first = client.get(f"/api/sessions/{sid}").json()["tasks"][0]
+    wait_for(lambda: client.get(f"/api/tasks/{first['id']}").json()["status"] == "running")
+    assert [e["text"] for e in state.assistant.queue] == ["乙"]
+    # item 1 is still running, item 2 is queued: both are due again on the next tick
+    backdate(state.assistant, 1, 2)
+    for _ in range(3):
+        client.portal.call(state.assistant.tick)
+    assert [(e["kind"], e["text"]) for e in state.assistant.queue] == [("inspection", "乙")]
+    client.fake.scripts["m"] = [sse("hello from the sentinel")]
+    client.portal.call(state.tasks.cancel, first["id"])
+    wait_task(client, first["id"])
+    client.portal.call(state.assistant.tick)
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 2)
+    assert wait_task(client, client.get(f"/api/sessions/{sid}").json()["tasks"][1]["id"])["instruction"] == "乙"
+    assert not state.assistant.queue
+
+
+def test_inspection_queue_drains_outside_the_daily_duty_window(client, monkeypatch):
+    """Inspection units are not gated by the input on-duty window (ADR 0140)."""
+    switch_on(client, assistant_active_start="00:01", assistant_active_end="00:02",
+              **contents([item("甲")]))
+    state = client.state
+    assert not assistant.window(state.db)
+    backdate(state.assistant, 1)
+    client.portal.call(state.assistant.tick)
+    sid = client.get("/api/assistant").json()["session_id"]
+    turns = client.get(f"/api/sessions/{sid}").json()["tasks"]
+    assert len(turns) == 1 and turns[0]["instruction"] == "甲"
+    assert wait_task(client, turns[0]["id"])["status"] == "succeeded"
+    # input units still wait outside the on-duty window
+    out = client.post("/api/assistant/message", json={"text": "窗外消息"}).json()
+    assert out == {"queued": True}
+    assert [(e["kind"], e["text"]) for e in state.assistant.queue] == [("panel", "窗外消息")]
+    client.portal.call(state.assistant.tick)
+    assert len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 1
+    monkeypatch.setattr(assistant, "window", lambda db, now=None: True)
+    client.portal.call(state.assistant.tick)
+    wait_for(lambda: len(client.get(f"/api/sessions/{sid}").json()["tasks"]) == 2)
+    assert "窗外消息" in client.get(f"/api/sessions/{sid}").json()["tasks"][1]["instruction"]
+
+
+def test_webhook_uses_intersection_of_duty_hours_and_item_weekdays(client, monkeypatch):
+    """Webhook in_window is the intersection of the daily hours and at least one
+    enabled item's days, regardless of due times (ADR 0140)."""
+    today = datetime.fromtimestamp(time.time()).isoweekday()
+    other = 1 if today != 1 else 2
+    switch_on(client, assistant_active_start="00:01", assistant_active_end="00:02",
+              assistant_debounce_s=0, **contents([item("甲", days=[today], interval_s=1800)]))
+    # outside daily hours: in_window false
+    assert hook_event(client, "夜间", message_id="w1").json() == {"pending": True, "in_window": False}
+    monkeypatch.setattr(assistant, "window", lambda db, now=None: True)
+    client.portal.call(client.state.assistant.tick)  # drain the earlier window-closed pending instruction
+    # in daily hours and today is in item 1's days: immediate receipt
+    receipt = hook_event(client, "白天", message_id="w2").json()
+    assert set(receipt) == {"task_id", "waiting", "in_window"} and receipt["in_window"] is True
+    # switch to an item whose days do not cover today: no webhook in window
+    switch_on(client, **contents([item("乙", days=[other], interval_s=1800)]))
+    assert hook_event(client, "闭日", message_id="w3").json() == {"pending": True, "in_window": False}
+    assert hook_event(client, "白天", message_id="w2").json()["in_window"] is False
+
+
+def test_legacy_timing_migrates_on_start(tmp_path):
+    """Old system-level days/interval are copied onto every saved item at start,
+    including the legacy folded single item (ADR 0140)."""
+    d = Database(tmp_path / "migrate.db")
+    try:
+        d.set_setting("assistant_active_days", [1, 2, 3, 4, 5])
+        d.set_setting("assistant_patrol_s", 600)
+        d.set_setting("assistant_inspection_items", [{"text": "甲", "enabled": True},
+                                                     {"text": "乙", "enabled": False}])
+        d.set_setting("assistant_heartbeat", False)
+        assistant.migrate_inspection_timing(d)
+        assistant.fold_heartbeat_switch(d)
+        assert assistant.inspection_items(d) == [item("甲", False, [1, 2, 3, 4, 5], 600),
+                                                 item("乙", False, [1, 2, 3, 4, 5], 600)]
+        assert not d.has_setting("assistant_active_days") and not d.has_setting("assistant_patrol_s")
+    finally:
+        d.close()
+
+    d = Database(tmp_path / "migrate2.db")
+    try:
+        d.set_setting("assistant_active_days", [6, 7])
+        d.set_setting("assistant_patrol_s", 120)
+        d.set_setting("assistant_inspection_content", "旧内容")
+        assistant.migrate_inspection_timing(d)
+        assert assistant.inspection_items(d) == [item("旧内容", True, [6, 7], 120)]
+    finally:
+        d.close()
+
+
+def test_settings_save_keeps_per_item_timing_and_resets_changed_items(client):
+    """The three-item group save must persist days/interval_s on every item and
+    adjust the in-memory timers without losing unchanged ones (ADR 0140)."""
+    switch_on(client, **contents([item("甲", interval_s=60), item("乙", interval_s=1800)]))
+    state = client.state
+    now = time.monotonic()
+    state.assistant._item_due[1] = now + 90  # 30s left of the saved 60s interval
+    state.assistant._item_due[2] = now + 900
+    view = switch_on(client, **contents([item("甲", interval_s=120), item("丙", days=[1], interval_s=600)]))
+    assert view["inspection_items"] == [item("甲", interval_s=120), item("丙", days=[1], interval_s=600)]
+    now = time.monotonic()
+    assert 80 <= state.assistant._item_due[1] - now <= 95  # unchanged item: kept counting
+    assert 590 <= state.assistant._item_due[2] - now <= 605  # new item: fresh interval

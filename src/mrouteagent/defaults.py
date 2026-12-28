@@ -113,7 +113,6 @@ DEFAULT_SETTINGS = {
     # default price table's rate.
     "currency": "CNY",
     "assistant_enabled": False,
-    "assistant_patrol_s": 1800,
     "assistant_active_start": "10:00",
     "assistant_active_end": "18:00",
     "assistant_idle_mode": "",

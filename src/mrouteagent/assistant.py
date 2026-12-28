@@ -33,13 +33,15 @@ log = logging.getLogger(__name__)
 ASSISTANT_CALLER = "assistant"
 HEARTBEAT_PREFIX = "（空闲心跳："
 CHECK_EVERY_S = 3  # the patrol loop's polling period, like the schedule fire loop
-MIN_PATROL_S = 60
 MIN_DEBOUNCE_S = 0  # 0 turns the debounce off: the event's turn starts at once
 DEDUP_MAX = 512
 TEXT_MAX = 100_000
 PROMPT_MAX = 100_000
 # How many idle-inspection contents the list may hold (ADR 0104).
 INSPECTION_ITEMS_MAX = 20
+# Per-item patrol defaults and lower bound (ADR 0140).
+DEFAULT_INSPECTION_INTERVAL_S = 1800
+MIN_INSPECTION_INTERVAL_S = 60
 EXTRA_MAX = 16 * 1024
 NAME_MAX = 200
 MODEL_SORTS = ("random", *Scheduler.SORT_ORDERS)
@@ -102,9 +104,8 @@ def _hhmm(value) -> tuple[int, int] | None:
 
 
 def _days(value) -> set[int]:
-    """The stored weekday mask as ISO day numbers (1 = Monday … 7 = Sunday, ADR
-    0088). Anything but a list of numbers is ignored; the empty result means
-    every day, so a database without the key behaves as it did before."""
+    """ISO day numbers (1 = Monday … 7 = Sunday); the empty result means every
+    day. Anything but a list of numbers is ignored."""
     if not isinstance(value, list):
         return set()
     days = set()
@@ -119,45 +120,37 @@ def _days(value) -> set[int]:
 
 
 def window(db: Database, now: float | None = None) -> bool:
-    """Whether the sentinel window covers `now` (ADR 0088): a weekday mask times
-    a daily range. No weekday picked covers every day; either bound blank covers
-    the whole day; a start past the end (22:00–06:00) spans midnight and belongs
-    to the day it starts on."""
+    """The daily on-duty range for webhook instructions/events and page messages
+    (ADR 0140): every day, with `active_start`/`active_end` as HH:MM bounds.
+    Either bound blank covers the whole day; a start past the end (22:00–06:00)
+    spans midnight and belongs to the day it starts on. Inspection contents do
+    not use this window — each one has its own weekdays and interval."""
     start, end = _hhmm(db.get_setting("assistant_active_start")), _hhmm(db.get_setting("assistant_active_end"))
-    t = datetime.fromtimestamp(now if now is not None else time.time())
-    days = _days(db.get_setting("assistant_active_days"))
-    minute = t.hour * 60 + t.minute
     if start is None or end is None:
-        return not days or t.isoweekday() in days
+        return True
+    t = datetime.fromtimestamp(now if now is not None else time.time())
+    minute = t.hour * 60 + t.minute
     s, e = start[0] * 60 + start[1], end[0] * 60 + end[1]
     if s <= e:
-        day, inside = t.isoweekday(), s <= minute <= e
-    elif minute <= e:  # past midnight: still the shift that started yesterday
-        day, inside = (t - timedelta(days=1)).isoweekday(), True
-    else:
-        day, inside = t.isoweekday(), minute >= s
-    return inside and (not days or day in days)
+        return s <= minute <= e
+    return True if minute <= e else minute >= s
 
 
-def next_window_open(db: Database, now: float | None = None) -> float:
-    """When the window next lets a patrol run (ADR 0087, 0088): `now` while it
-    covers it, otherwise the next start time, stepping over the weekdays the
-    mask leaves closed. The patrol is only tried inside the window, so a due
-    time outside it is a time nothing happens."""
-    ts = now if now is not None else time.time()
-    start = _hhmm(db.get_setting("assistant_active_start"))
-    if start is None or _hhmm(db.get_setting("assistant_active_end")) is None or window(db, ts):
-        return ts
-    days = _days(db.get_setting("assistant_active_days"))
-    t = datetime.fromtimestamp(ts)
-    for ahead in range(8):  # a closed today pushes the start at most a week out
-        day = t + timedelta(days=ahead)
-        if days and day.isoweekday() not in days:
-            continue
-        opened = day.replace(hour=start[0], minute=start[1], second=0, microsecond=0)
-        if opened.timestamp() > ts:
-            return opened.timestamp()
-    return ts + 7 * 86400  # unreachable: an empty mask covers every day
+def inspection_window(db: Database, now: float | None = None) -> bool:
+    """Webhook input is in window at the intersection of the daily on-duty
+    range (`window`) and the weekdays of at least one enabled inspection item
+    (ADR 0140): an empty `days` covers every day. Due times and `interval_s`
+    do not gate webhook input."""
+    if not window(db, now):
+        return False
+    t = datetime.fromtimestamp(now if now is not None else time.time())
+    day = t.isoweekday()
+    for item in inspection_items(db):
+        if item["enabled"]:
+            days = item["days"]
+            if not days or day in days:
+                return True
+    return False
 
 
 def allowlist(db: Database) -> list[dict]:
@@ -201,12 +194,13 @@ def update_settings(db: Database, body: dict) -> None:
     if not isinstance(body, dict):
         raise AssistantError(400, "the body must be a JSON object")
     allowed = {"assistant_enabled", "assistant_idle_mode", "assistant_input_mode", "assistant_inspection_items",
-               "assistant_patrol_s", "assistant_active_start", "assistant_active_end",
-               "assistant_active_days",
+               "assistant_active_start", "assistant_active_end",
                "assistant_debounce_s", "assistant_instruction_max", "assistant_event_max",
                "assistant_outbound", "assistant_model_id", "assistant_model_sort", "assistant_agent"}
     unknown = next((key for key in body if key not in allowed), None)
     if unknown is not None:
+        if unknown in ("assistant_patrol_s", "assistant_active_days"):
+            raise AssistantError(400, f"{unknown} is gone: set days and interval_s on each inspection item instead")
         raise AssistantError(400, f"unknown assistant setting: {unknown}")
     group = ("assistant_idle_mode", "assistant_input_mode", "assistant_inspection_items")
     if any(key in body for key in group) and not all(key in body for key in group):
@@ -232,26 +226,11 @@ def update_settings(db: Database, body: dict) -> None:
             db.set_setting(key, bool(value))
         elif key in validated:
             db.set_setting(key, validated[key])
-        elif key == "assistant_patrol_s":
-            db.set_setting(key, _clamp(value, MIN_PATROL_S, None, 1800))
         elif key in ("assistant_active_start", "assistant_active_end"):
             text = str(value or "").strip()
             if text and _hhmm(text) is None:
                 raise AssistantError(400, f"{key} must be '' or 'HH:MM'")
             db.set_setting(key, text)
-        elif key == "assistant_active_days":
-            if not isinstance(value, list):
-                raise AssistantError(400, "assistant_active_days must be a list of ISO weekdays (1 = Monday … 7 = Sunday)")
-            days = set()
-            for item in value:
-                try:
-                    n = int(item)
-                except (TypeError, ValueError):
-                    raise AssistantError(400, "assistant_active_days must hold numbers 1–7")
-                if not 1 <= n <= 7:
-                    raise AssistantError(400, "assistant_active_days must hold numbers 1–7")
-                days.add(n)
-            db.set_setting(key, sorted(days))
         elif key == "assistant_debounce_s":
             db.set_setting(key, _clamp(value, MIN_DEBOUNCE_S, None, 60))
         elif key in ("assistant_instruction_max", "assistant_event_max"):
@@ -291,41 +270,88 @@ def update_settings(db: Database, body: dict) -> None:
             raise AssistantError(400, f"unknown assistant setting: {key}")
 
 
-def _inspection_items(value) -> list[dict]:
-    """The panel's idle-inspection list, checked as one (ADR 0104, 0108): 0 to
-    INSPECTION_ITEMS_MAX items of {text, enabled}, every text non-empty after
-    trimming (only the ends are trimmed, as for the mode paragraphs, ADR 0084),
-    an item switched off included: it is kept for later. Every item off, or
-    no item at all, is allowed — that is idle inspection off; the sentinel
-    still takes instructions, events and page messages. Items are numbered
-    from 1 in the errors, the way the panel shows them."""
+def _check_days(value, message: str) -> list[int]:
+    """Weekdays of one inspection item: a list of ISO numbers 1–7, empty =
+    every day, deduplicated and sorted (ADR 0140)."""
     if not isinstance(value, list):
-        raise AssistantError(400, "assistant_inspection_items must be a list of {text, enabled}")
+        raise AssistantError(400, message)
+    days = set()
+    for item in value:
+        if isinstance(item, bool):
+            raise AssistantError(400, message)
+        try:
+            n = int(item)
+        except (TypeError, ValueError):
+            raise AssistantError(400, message)
+        if not 1 <= n <= 7:
+            raise AssistantError(400, message)
+        days.add(n)
+    return sorted(days)
+
+
+def _check_interval_s(value, message: str) -> int:
+    """Seconds between runs of one inspection item, at least 60 (ADR 0140)."""
+    if isinstance(value, bool):
+        raise AssistantError(400, message)
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise AssistantError(400, message)
+    if n < MIN_INSPECTION_INTERVAL_S:
+        raise AssistantError(400, message)
+    return n
+
+
+def _inspection_items(value) -> list[dict]:
+    """The panel's idle-inspection list, checked as one (ADR 0104, 0108, 0140):
+    0 to INSPECTION_ITEMS_MAX items of {text, enabled, days, interval_s}, every
+    text non-empty after trimming (only the ends are trimmed, as for the mode
+    paragraphs, ADR 0084), an item switched off included: it is kept for later.
+    `days` and `interval_s` default to [] (every day) and 1800 for callers
+    sending the old {text, enabled} shape. Every item off, or no item at all,
+    is allowed — that is idle inspection off; the sentinel still takes
+    instructions, events and page messages. Items are numbered from 1 in the
+    errors, the way the panel shows them."""
+    if not isinstance(value, list):
+        raise AssistantError(400, "assistant_inspection_items must be a list of {text, enabled, days, interval_s}")
     if len(value) > INSPECTION_ITEMS_MAX:
         raise AssistantError(400, f"assistant_inspection_items holds at most {INSPECTION_ITEMS_MAX} items")
     items = []
     for n, item in enumerate(value, 1):
         if not isinstance(item, dict) or not isinstance(item.get("text"), str) \
                 or not isinstance(item.get("enabled", True), bool):
-            raise AssistantError(400, f"assistant_inspection_items item {n} must be {{text: string, enabled: boolean}}")
+            raise AssistantError(400,
+                                 f"assistant_inspection_items item {n} must be {{text: string, enabled: boolean, days: list, interval_s: number}}")
         text = item["text"].strip()
         if not text:
             raise AssistantError(400, f"assistant_inspection_items item {n} must not be empty")
         if len(text) > PROMPT_MAX:
             raise AssistantError(400, f"assistant_inspection_items item {n} is longer than {PROMPT_MAX} characters")
-        items.append({"text": text, "enabled": item.get("enabled", True)})
+        days = _check_days(item.get("days", []),
+                           f"assistant_inspection_items item {n} days must be a list of numbers 1–7")
+        interval_s = _check_interval_s(item.get("interval_s", DEFAULT_INSPECTION_INTERVAL_S),
+                                       f"assistant_inspection_items item {n} interval_s must be a number >= {MIN_INSPECTION_INTERVAL_S}")
+        items.append({"text": text, "enabled": item.get("enabled", True),
+                      "days": days, "interval_s": interval_s})
     return items
 
 
 def inspection_items(db: Database) -> list[dict]:
-    """The saved idle-inspection contents, in order (ADR 0104). A list saved
-    empty stays empty: nothing to patrol with (ADR 0108). Until the list is
-    first saved, the single text of before (ADR 0084) — or the default — is
+    """The saved idle-inspection contents, in order (ADR 0104, 0140). A list
+    saved empty stays empty: nothing to patrol with (ADR 0108). Until the list
+    is first saved, the single text of before (ADR 0084) — or the default — is
     its one item, switched on unless the idle-inspection switch of before was
-    saved off (`fold_heartbeat_switch` folds that in at start)."""
+    saved off (`fold_heartbeat_switch` folds that in at start). Items stored
+    before per-item timing existed get the migrated defaults by
+    `migrate_inspection_timing` at start; the reader also fills them in for
+    databases not yet run through it."""
+    daily = {"days": [], "interval_s": DEFAULT_INSPECTION_INTERVAL_S}
     saved = db.get_setting("assistant_inspection_items")
     if isinstance(saved, list):
-        items = [{"text": str(e.get("text") or "").strip(), "enabled": e.get("enabled") is not False}
+        items = [{"text": str(e.get("text") or "").strip(), "enabled": e.get("enabled") is not False,
+                  "days": sorted(_days(e.get("days", daily["days"]))),
+                  "interval_s": _clamp(e.get("interval_s", daily["interval_s"]),
+                                       MIN_INSPECTION_INTERVAL_S, None, daily["interval_s"])}
                  for e in saved if isinstance(e, dict)]
         items = [e for e in items if e["text"]]
         # `has_setting` tells a list saved empty from one never saved: the
@@ -334,7 +360,23 @@ def inspection_items(db: Database) -> list[dict]:
             return items
     legacy = str(db.get_setting("assistant_inspection_content") or "").strip()
     return [{"text": legacy or ASSISTANT_INSPECTION_CONTENT,
-             "enabled": db.get_setting("assistant_heartbeat", True) is not False}]
+             "enabled": db.get_setting("assistant_heartbeat", True) is not False, **daily}]
+
+
+def migrate_inspection_timing(db: Database) -> None:
+    """Copy the retired system-level weekday mask and patrol interval onto
+    every saved inspection item (ADR 0140), then delete the old keys. The old
+    1800-second default is kept when nothing was saved. This runs at start,
+    before `fold_heartbeat_switch`, so the folded legacy single item gets the
+    same timing."""
+    days = sorted(_days(db.get_setting("assistant_active_days")))
+    interval_s = _clamp(db.get_setting("assistant_patrol_s"),
+                        MIN_INSPECTION_INTERVAL_S, None, DEFAULT_INSPECTION_INTERVAL_S)
+    items = inspection_items(db)
+    db.set_setting("assistant_inspection_items", [{**e, "days": days, "interval_s": interval_s} for e in items])
+    for key in ("assistant_active_days", "assistant_patrol_s"):
+        if db.has_setting(key):
+            db.delete_setting(key)
 
 
 def patrolling(db: Database) -> bool:
@@ -453,6 +495,7 @@ class AssistantManager:
 
     def __init__(self, db: Database, tasks, integrations, scheduler):
         self.db = db
+        migrate_inspection_timing(db)
         fold_heartbeat_switch(db)
         drop_queue_max(db)
         self.tasks = tasks  # the TaskManager, for send/hold/release/cancel
@@ -473,14 +516,35 @@ class AssistantManager:
         # an overflow episode (ADR 0104): its first drop alerted at once, the later ones counted here
         self._dropping = False
         self._dropped = {k: 0 for k in WEBHOOK_INPUTS}
-        self._last_trigger = time.monotonic()  # 空闲起点：上一个值守轮次进入终态的时刻，或最近一次唤醒发起时刻（ADR 0092）
+        # Per-item due times (monotonic), keyed by the item's 1-based position
+        # in the inspection list (ADR 0140). Each starts its interval on init;
+        # only its own terminal turn resets it, so a busy webhook cannot starve
+        # a long-interval inspection. In memory only: a restart resets every due.
+        self._item_due: dict[int, float] = self._reset_item_dues()
         self._last_heartbeat_summary = ""
         self._runner: asyncio.Task | None = None
         tasks.listeners.append(self.on_trace)
 
+    def _reset_item_dues(self, now: float | None = None) -> dict[int, float]:
+        """Start (or restart) each item's interval from `now` (ADR 0140)."""
+        ts = now if now is not None else time.monotonic()
+        return {n: ts + item["interval_s"]
+                for n, item in enumerate(inspection_items(self.db), 1) if item["enabled"]}
+
+    def _sync_item_dues(self) -> None:
+        """Keep the per-item timer map aligned with the saved list after a
+        settings save: removed or disabled items lose their timer, added or
+        enabled items start a fresh interval, unchanged ones keep counting."""
+        items = inspection_items(self.db)
+        now = time.monotonic()
+        enabled = {n: item["interval_s"] for n, item in enumerate(items, 1) if item["enabled"]}
+        self._item_due = {n: (self._item_due[n] if n in self._item_due and self._item_due[n] - now <= interval_s
+                              else now + interval_s)
+                          for n, interval_s in enabled.items()}
+
     # -- lifecycle -----------------------------------------------------------
     async def start(self) -> None:
-        self._last_trigger = time.monotonic()  # a restart recomputes the patrol interval
+        self._item_due = self._reset_item_dues()  # a restart recomputes every patrol interval
         self._runner = asyncio.create_task(self._loop(), name="assistant")
 
     async def stop(self) -> None:
@@ -503,8 +567,10 @@ class AssistantManager:
                 log.exception("assistant tick failed")
 
     def tick(self) -> None:
-        """The periodic check: with the switch off, drop everything; in the
-        window, drain the pending queue; then patrol if the idle conditions hold."""
+        """The periodic check: with the switch off, drop everything; drain the
+        pending queue (input units only inside the on-duty window, inspection
+        units regardless of it); then enqueue every inspection item that came
+        due (ADR 0140)."""
         if not enabled(self.db):
             if self.queue or self._held:
                 self.discard_all()
@@ -512,13 +578,12 @@ class AssistantManager:
         # The pending queue lets one turn into the session at a time (ADR 0104):
         # the next leaves it only when no sentinel turn is running or waiting,
         # so what still waits stays in the queue dialog, not in the turn list.
-        if self.queue and window(self.db) and not self._busy():
+        # Inspection units are not gated by an input window (ADR 0140).
+        if self.queue and not self._busy():
             self._drain_one()
-        patrol_s = _clamp(self.db.get_setting("assistant_patrol_s"), MIN_PATROL_S, None, 1800)
-        # 空闲判定：未处理队列为空，且值守会话无运行中/排队中的轮次（ADR 0092）
+        # 空闲判定：未处理队列为空，且值守会话无运行中/排队中的轮次（ADR 0092，0140）
         # the cheap checks first: most ticks end at the timer, reading nothing more
-        if (not self.queue and time.monotonic() - self._last_trigger >= patrol_s
-                and window(self.db) and patrolling(self.db) and not self._busy()):
+        if not self.queue and not self._busy() and patrolling(self.db):
             self._heartbeat()
 
     def discard_all(self) -> None:
@@ -606,6 +671,8 @@ class AssistantManager:
         """Save the panel settings. A changed model choice is also written onto
         the resident session at once, so its next turn follows it."""
         update_settings(self.db, body)
+        if "assistant_inspection_items" in body:
+            self._sync_item_dues()
         sid = self.session_id()
         if sid:
             self._reconcile_model_choice(sid)
@@ -629,14 +696,13 @@ class AssistantManager:
         if not enabled(self.db):
             raise AssistantError(404, "sentinel is off: switch it on in the sentinel settings")
         item = webhook_input(kind, body)
-        in_window = window(self.db)
+        in_window = inspection_window(self.db)
         seen = self._seen[kind]
         if item["message_id"] and item["message_id"] in seen:
             receipt = seen[item["message_id"]]
             return {"duplicate": True, "task_id": receipt,
                     "waiting": bool(receipt) and self.tasks.is_waiting(receipt),
                     "in_window": in_window}
-        self._last_trigger = time.monotonic()
         if kind == INSTRUCTION and in_window:
             receipt = self._join_held(item) or (self._hold(item) if self._idle() else None)
             if receipt:
@@ -649,16 +715,11 @@ class AssistantManager:
         return {"pending": True, "in_window": in_window}
 
     def receive_panel_message(self, text: str) -> dict:
-        """A page message waits in the pending queue while a turn runs."""
-        if self.running_task_ids():
+        """A page message waits in the pending queue while a turn runs or the
+        on-duty window is closed."""
+        if self.running_task_ids() or not window(self.db):
             self._enqueue_pending("panel", text)
-            self._last_trigger = time.monotonic()
             return {"queued": True}
-        if not window(self.db):
-            self._enqueue_pending("panel", text)
-            self._last_trigger = time.monotonic()
-            return {"queued": True}
-        self._last_trigger = time.monotonic()
         receipt = self.tasks.send(self.ensure_session(), "（输入任务来源：值守页面）\n\n" + text,
                                   caller="panel", meta=turn_meta(self.db, "input_task"))
         return {"task_id": receipt, "waiting": self.tasks.is_waiting(receipt)}
@@ -822,22 +883,25 @@ class AssistantManager:
         return False
 
     def _drain_one(self) -> None:
-        """Let the next turn out of the pending queue (ADR 0073, 0104): the
-        first unit in queue order that is ripe. An instruction or event still
-        in its debounce window holds back the inspection contents behind it:
-        patrolling is for when there is nothing else to do."""
+        """Let the next turn out of the pending queue (ADR 0073, 0104, 0140):
+        the first ripe unit in queue order whose input kind is allowed through
+        its window. An instruction or event still in its debounce window holds
+        back the inspection contents behind it: patrolling is for when there is
+        nothing else to do. Inspection units never wait on an input window."""
         units = self._units()
-        unit = next((u for u in units if u["ripe"] and u["kind"] != "inspection"), None)
+        in_duty, webhook_open = window(self.db), inspection_window(self.db)
+        allowed = lambda u: (u["kind"] == "inspection" or (u["kind"] == "panel" and in_duty)
+                             or (u["kind"] in WEBHOOK_INPUTS and webhook_open))
+        unit = next((u for u in units if u["ripe"] and u["kind"] != "inspection" and allowed(u)), None)
         if unit is None:
-            if any(u["kind"] != "inspection" for u in units):
+            if any(u["kind"] != "inspection" and allowed(u) and not u["ripe"] for u in units):
                 return
-            unit = next((u for u in units if u["kind"] == "inspection"), None)
+            unit = next((u for u in units if u["kind"] == "inspection" and u["ripe"]), None)
             if unit is None:
                 return
         for e in unit["items"]:
             self.queue.remove(e)
         self.tasks.publish_queue_changed()
-        self._last_trigger = time.monotonic()
         self._report_drops()
         session_id = self.ensure_session()
         head = unit["items"][0]
@@ -848,21 +912,39 @@ class AssistantManager:
             self.tasks.send(session_id, webhook_turn(unit["kind"], unit["items"]), caller=ASSISTANT_CALLER,
                             meta=turn_meta(self.db, "input_task"))
         else:
-            self.tasks.send(session_id, head["text"], caller=ASSISTANT_CALLER,
-                            meta=turn_meta(self.db, "idle_inspection"))
+            meta = turn_meta(self.db, "idle_inspection")
+            meta["inspection_index"] = head.get("inspection_index")
+            self.tasks.send(session_id, head["text"], caller=ASSISTANT_CALLER, meta=meta)
 
     def _heartbeat(self) -> None:
-        """One idle patrol (ADR 0104): every enabled inspection content joins the
-        pending queue in list order, and the queue lets them into the session
-        one turn at a time, each with its own step and time budget. The first
-        starts at once; the rest wait in the queue dialog, where one can be
-        cancelled, until the turn before has ended. No new patrol starts while
-        any of them waits or runs, and the interval restarts when the last one
-        ends (ADR 0092)."""
-        for item in inspection_items(self.db):
-            if item["enabled"]:
-                self._queue_append("inspection", item["text"], item["text"])
-        self._last_trigger = time.monotonic()
+        """Enqueue every enabled inspection content whose own interval is due
+        (ADR 0140): each has its own weekdays AND interval, so a closed weekday
+        keeps its due time until a picked day arrives. A content already waiting
+        in the pending queue is not queued again (at most one pending turn per
+        item); the pending queue lets them into the session one at a time in
+        list order, and only that item's terminal turn restarts its interval."""
+        now = time.monotonic()
+        day = datetime.fromtimestamp(time.time()).isoweekday()
+        queued = {e.get("inspection_index") for e in self.queue if e["kind"] == "inspection"}
+        any_due = False
+        for n, item in enumerate(inspection_items(self.db), 1):
+            if not item["enabled"]:
+                continue
+            due = now if n not in self._item_due else self._item_due[n]
+            if due > now:
+                continue
+            if item["days"] and day not in item["days"]:
+                self._item_due[n] = due  # still due, waiting for a picked weekday
+                continue
+            self._item_due[n] = now + item["interval_s"]
+            if n in queued:
+                continue
+            self._queue_append("inspection", item["text"], item["text"])
+            self.queue[-1]["inspection_index"] = n
+            queued.add(n)
+            any_due = True
+        if any_due:
+            self.tasks.publish_queue_changed()
         if self.queue:
             self._drain_one()
 
@@ -896,14 +978,19 @@ class AssistantManager:
             error = (task.get("error") or status or "").strip().splitlines()
             word = "超限" if status == "over_limit" else "失败"
             self._alert(f"值守的一轮{word}：{error[0][:200] if error else status}", task_id=receipt)
-        # 值守轮次进入任意终态（成功、失败、超限、取消），重新计时空闲间隔（ADR 0092）
-        self._last_trigger = time.monotonic()
         meta = task.get("meta") or ""
         try:
-            is_idle_inspection = json.loads(meta).get("trigger") == "idle_inspection"
+            parsed = json.loads(meta)
         except (TypeError, ValueError):
-            is_idle_inspection = False
-        if is_idle_inspection:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        # 只有该巡检条目自己那一轮进入终态（成功、失败、超限、取消），才重置该条计时（ADR 0140）
+        if parsed.get("trigger") == "idle_inspection":
+            index = parsed.get("inspection_index")
+            items = inspection_items(self.db)
+            if isinstance(index, int) and 1 <= index <= len(items) and items[index - 1]["enabled"]:
+                self._item_due[index] = time.monotonic() + items[index - 1]["interval_s"]
             self._last_heartbeat_summary = self._summarize(task)
 
     def _summarize(self, task: dict) -> str:
@@ -930,10 +1017,8 @@ class AssistantManager:
             "input_mode_template": ASSISTANT_INPUT_MODE,
             "inspection_items": inspection_items(self.db),
             "inspection_template": ASSISTANT_INSPECTION_CONTENT,
-            "patrol_s": _clamp(self.db.get_setting("assistant_patrol_s"), MIN_PATROL_S, None, 1800),
             "active_start": str(self.db.get_setting("assistant_active_start") or ""),
             "active_end": str(self.db.get_setting("assistant_active_end") or ""),
-            "active_days": sorted(_days(self.db.get_setting("assistant_active_days"))),
             "debounce_s": _clamp(self.db.get_setting("assistant_debounce_s"), MIN_DEBOUNCE_S, None, 60),
             "instruction_max": queue_cap(self.db, INSTRUCTION),
             "event_max": queue_cap(self.db, EVENT),
@@ -946,24 +1031,57 @@ class AssistantManager:
             "queue_length": len(self.queue),
             "next_patrol_at": self.next_patrol_at(),
             "running_task_ids": self.running_task_ids(),
-            "in_window": window(self.db),
+            "in_window": inspection_window(self.db),
             "webhook_path": "/api/assistants/webhook",
             "events_path": "/api/assistants/events",
         }
 
     def next_patrol_at(self) -> float | None:
-        """When the next idle patrol falls due, for the panel (ADR 0087, 0092):
-        the idle-since timestamp (last sentinel turn terminal state or last wake
-        initiation) plus the patrol interval, pushed to the next window opening
-        while the window is closed. None while the sentinel is off or every
-        inspection content is switched off (ADR 0104). A pending queue still
-        runs first, so this is the earliest time."""
+        """When the next idle patrol falls due, for the panel (ADR 0140): the
+        earliest due time among enabled inspection contents whose weekdays
+        allow today, or the next picked weekday at the same clock minute for
+        those whose weekdays skip today (waiting for their due time). None
+        while the sentinel is off or every inspection content is switched off.
+        A pending queue still runs first, so this is the earliest time."""
         if not enabled(self.db) or not patrolling(self.db):
             return None
-        patrol_s = _clamp(self.db.get_setting("assistant_patrol_s"), MIN_PATROL_S, None, 1800)
         now = time.time()
-        due = now + max(0.0, patrol_s - (time.monotonic() - self._last_trigger))
-        return max(due, next_window_open(self.db, now))
+        mono = time.monotonic()
+        t = datetime.fromtimestamp(now)
+        day = t.isoweekday()
+        soonest = None
+        for n, item in enumerate(inspection_items(self.db), 1):
+            if not item["enabled"]:
+                continue
+            due = self._item_due.get(n, mono)
+            if due <= mono:
+                if not item["days"] or day in item["days"]:
+                    candidate = now  # due now on a picked day: next tick runs it
+                else:
+                    candidate = self._next_picked_day(t, item["days"], now)
+            else:
+                due_mono = now + (due - mono)
+                due_dt = datetime.fromtimestamp(due_mono)
+                if not item["days"] or due_dt.isoweekday() in item["days"]:
+                    candidate = due_mono
+                else:
+                    candidate = self._next_picked_day(due_dt, item["days"], due_mono)
+            soonest = candidate if soonest is None else min(soonest, candidate)
+        return soonest
+
+    @staticmethod
+    def _next_picked_day(day_dt: datetime, days: list[int], earliest: float) -> float:
+        """First picked weekday at `day_dt`'s clock time, not before `earliest`."""
+        h, m, s = day_dt.hour, day_dt.minute, day_dt.second
+        base = datetime.fromtimestamp(earliest)
+        for ahead in range(8):
+            nxt = base + timedelta(days=ahead)
+            if nxt.isoweekday() not in days:
+                continue
+            nxt = nxt.replace(hour=h, minute=m, second=s, microsecond=0)
+            if nxt.timestamp() >= earliest:
+                return nxt.timestamp()
+        return earliest + 7 * 86400  # unreachable: a non-empty days list has a match within 7 days
 
     def running_task_ids(self) -> list[str]:
         sid = self.session_id()
