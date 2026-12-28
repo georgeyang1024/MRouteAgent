@@ -1777,3 +1777,34 @@ def test_direct_member_chat_reply_mention_routes_into_team(client, work):
     assert second["session_id"] == members["b2"]["session_id"] and second["result"] == "复核完成"
     meta = json.loads(client.state.db.get_task(second["id"])["meta"] or "{}")
     assert meta["team_hop"] == 1 and meta["team_message_id"] == items[0]["id"]
+
+
+def test_parse_mentions_accepts_annotated_member_ids(client, work):
+    """成员 id 后可跟结构标注（如 @developer（P0）：…），按分隔符取最长前缀
+    匹配 agent 名或 YAML 显示名；@a1! 等非法写法仍不误匹配。"""
+    from mrouteagent.tasks import parse_mentions
+
+    members = [{"agent": ""}, {"agent": "a1", "display_name": "开发"}, {"agent": "b2"}]
+    assert parse_mentions("@developer（P0）：… @tester（P0，并行）",
+                          [{"agent": ""}, {"agent": "developer"}, {"agent": "tester"}]) == ["developer", "tester"]
+    assert parse_mentions("@a1（P0） @b2: 复核 @开发（P1） 看看", members) == ["a1", "b2"]
+    assert parse_mentions("@开发(P1) 看看", members) == ["a1"]
+    assert parse_mentions("@main（收尾）", members) == [""]
+    assert parse_mentions("@a1! @nobody x@a1", members) == []
+
+
+def test_agent_reply_annotated_mentions_relay_in_order(client, work):
+    """带任务标注的 @ 成员回复沿用现有接力链路，按出现顺序逐个接力。"""
+    gid, members = team(client, work)
+    client.fake.scripts["m"] = [sse("@b2（P0） @main（收尾）"), sse("b2 完成"), sse("已汇总")]
+    sent = client.post(f"/api/sessions/{gid}/messages", json={"text": "@a1 发起"}).json()
+    assert wait_task(client, sent["task_id"])["status"] == "succeeded"
+    wait_for(lambda: len(timeline(client, gid)) >= 4, timeout=15)
+    wait_for(lambda: not client.state.db.team_unfinished_tasks(gid), timeout=15)
+    items = timeline(client, gid)
+    assert [(i["kind"], i["speaker"]) for i in items] == [
+        ("user", ""), ("reply", "a1"), ("reply", "b2"), ("reply", "")]
+    assert wait_task(client, items[2]["task_id"])["result"] == "b2 完成"
+    assert wait_task(client, items[3]["task_id"])["result"] == "已汇总"
+    for row in items[2:]:
+        assert client.state.db.get_task(row["task_id"])["instruction"] == "@b2（P0） @main（收尾）"

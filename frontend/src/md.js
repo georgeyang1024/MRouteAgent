@@ -16,6 +16,7 @@ const safeUrl = (url) => {
 // 是调用方按群成员表折出的查询表：键是文本里可能出现的 @ 词（agent 名，旧消息里
 // 的显示名也认），值是 { agent, name, href }。锚点标签内部与代码里的 @ 不替换。
 const MENTION_RE = /(^|[^A-Za-z0-9_])@([^\s@]+)/g
+const MENTION_LABEL_SPLIT = /[（(：:/]/
 const escAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 const unescapeHtml = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&')
 function renderMentions(html, map) {
@@ -31,14 +32,24 @@ function renderMentions(html, map) {
     }
     if (anchor > 0) { out += part; continue }
     out += part.replace(MENTION_RE, (whole, pre, token) => {
-      const entry = map[unescapeHtml(token)]
+      const raw = unescapeHtml(token)
+      let entry = map[raw]
+      let tail = ''
+      if (!entry) {
+        // 任务标注（如 @developer（P0）：…）只取结构分隔符前的成员 id（ADR 0141）
+        const split = MENTION_LABEL_SPLIT.exec(raw)
+        if (split && split.index > 0) {
+          entry = map[raw.slice(0, split.index)]
+          if (entry) tail = escapeHtml(raw.slice(split.index))
+        }
+      }
       if (!entry) return whole
       const shown = entry.name && entry.name !== entry.agent
         ? `@${escapeHtml(entry.name)}(${escapeHtml(entry.agent)})`
         : `@${escapeHtml(entry.agent)}`
       return pre + (entry.href
         ? `<a class="mention" href="${escAttr(entry.href)}">${shown}</a>`
-        : `<span class="mention">${shown}</span>`)
+        : `<span class="mention">${shown}</span>`) + tail
     })
   }
   return out

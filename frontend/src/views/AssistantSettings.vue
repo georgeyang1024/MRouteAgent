@@ -72,8 +72,8 @@ const creating = ref(false)
 // as its own turn, in this order. `key` only keeps the v-for rows stable while
 // items are moved; it never reaches the server.
 let inspectionKey = 0
-const inspectionItem = (text, enabled = true, days = [], interval_s = 1800) => (
-  { key: ++inspectionKey, text, enabled, days: [...days], interval_s: Number(interval_s) })
+const inspectionItem = (text, enabled = true, days = [], interval_s = 1800, start = '', end = '') => (
+  { key: ++inspectionKey, text, enabled, days: [...days], interval_s: Number(interval_s), start, end })
 // Per-item weekdays: ISO 1 = Monday … 7 = Sunday; empty = every day.
 const DAYS = [1, 2, 3, 4, 5, 6, 7]
 function toggleItemDay(item, d) {
@@ -82,10 +82,9 @@ function toggleItemDay(item, d) {
   item.days = days.sort((a, b) => a - b)
   clearError('inspection')
 }
-const itemSchedule = (item) => t(item.days.length
-  ? 'assistants.itemScheduleDays'
-  : 'assistants.itemScheduleEvery', {
+const itemSchedule = (item) => t('assistants.itemSchedule', {
   days: item.days.map((d) => t('assistants.day' + d)).join('、'),
+  hours: item.start && item.end ? `${item.start}–${item.end}` : (t('assistants.allDay')),
   minutes: Math.round(item.interval_s / 60),
 })
 const sameDays = (a, b) => a.length === b.length && a.every((d, i) => d === b[i])
@@ -119,33 +118,7 @@ const badInspection = computed(() => {
 
 const pct = (value) => Math.min(95, Math.max(20, Math.round(Number(value ?? 0.2) * 100) || 20))
 
-// The active-window bounds are picked from 24-hour dropdowns: the native time
-// input follows the browser locale and shows an 上午/下午 picker instead.
-const HOURS = Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0'))
-const MINUTES = Array.from({ length: 60 }, (_, m) => String(m).padStart(2, '0'))
-// A bound is 'HH' + ':' + 'MM'; blank means all day (assistant.py), so picking
-// 全天 in the start dropdown clears both bounds and mutes the rest of the row.
-const bound = (key, part) => computed({
-  get: () => {
-    const v = form.value?.[key] || ''
-    return part === 'h' ? v.slice(0, 2) : v.slice(3, 5) || '00'
-  },
-  set: (v) => {
-    if (!form.value) return
-    if (part === 'h' && !v) {
-      form.value[key] = ''
-      form.value[key === 'active_start' ? 'active_end' : 'active_start'] = ''
-    } else if (part === 'h') {
-      form.value[key] = v + ':' + ((form.value[key] || '').slice(3, 5) || '00')
-    } else if (form.value[key]) {
-      form.value[key] = form.value[key].slice(0, 2) + ':' + v
-    }
-  },
-})
-const startHour = bound('active_start', 'h')
-const startMin = bound('active_start', 'm')
-const endHour = bound('active_end', 'h')
-const endMin = bound('active_end', 'm')
+// Per-item daily bounds use plain HH:MM inputs (blank = all day).
 
 // agent 定义了的项显示它在值守位置的实际配置；没定义的项仍显示会话/系统当前值。
 function showAgentConfig() {
@@ -198,10 +171,9 @@ async function load() {
       input_mode_template: String(s.input_mode_template || ''),
       inspection_items: (Array.isArray(s.inspection_items) ? s.inspection_items : [])
         .map((e) => inspectionItem(String(e.text || ''), e.enabled !== false,
-          (Array.isArray(e.days) ? e.days : []).map(Number), Number(e.interval_s) || 1800)),
+          (Array.isArray(e.days) ? e.days : []).map(Number), Number(e.interval_s) || 1800,
+          String(e.start || ''), String(e.end || ''))),
       inspection_template: String(s.inspection_template || ''),
-      active_start: String(s.active_start || ''),
-      active_end: String(s.active_end || ''),
       debounce_s: Number(s.debounce_s),
       instruction_max: Number(s.instruction_max),
       event_max: Number(s.event_max),
@@ -338,10 +310,9 @@ async function save() { // the prompt preview lives on the assistant page now (A
       assistant_idle_mode: f.idle_mode,
       assistant_input_mode: f.input_mode,
       assistant_inspection_items: f.inspection_items.map((e) => ({
-        text: e.text, enabled: e.enabled, days: e.days, interval_s: Number(e.interval_s),
+        text: e.text, enabled: e.enabled, days: e.days, start: e.start, end: e.end,
+        interval_s: Number(e.interval_s),
       })),
-      assistant_active_start: f.active_start,
-      assistant_active_end: f.active_end,
       assistant_debounce_s: Number(f.debounce_s),
       assistant_instruction_max: Number(f.instruction_max),
       assistant_event_max: Number(f.event_max),
@@ -441,8 +412,8 @@ onMounted(load)
               </label>
             </div>
             <div class="inspection-presets">
-              <button type="button" class="day-preset" :class="{ active: !item.days.length }" :disabled="!item.enabled"
-                      @click="setItemDays(item, [])">{{ t('assistants.everyDay') }}</button>
+              <button type="button" class="day-preset" :class="{ active: sameDays(item.days, DAYS) }" :disabled="!item.enabled"
+                      @click="setItemDays(item, DAYS)">{{ t('assistants.everyDay') }}</button>
               <button type="button" class="day-preset" :class="{ active: sameDays(item.days, [1, 2, 3, 4, 5]) }" :disabled="!item.enabled"
                       @click="setItemDays(item, [1, 2, 3, 4, 5])">{{ t('assistants.workdays') }}</button>
               <button type="button" class="day-preset" :class="{ active: sameDays(item.days, [6, 7]) }" :disabled="!item.enabled"
@@ -453,6 +424,14 @@ onMounted(load)
               <input v-model.number="item.interval_s" type="number" min="60" required :disabled="!item.enabled"
                      @input="clearError('inspection')" />
               <span class="small muted">{{ t('assistants.itemIntervalUnit') }}</span>
+            </label>
+            <label class="inspection-interval">
+              <span class="small muted">{{ t('assistants.itemHours') }}</span>
+              <input v-model="item.start" type="time" :disabled="!item.enabled" @input="clearError('inspection')" />
+              <span class="small muted">–</span>
+              <input v-model="item.end" type="time" :disabled="!item.enabled" @input="clearError('inspection')" />
+              <button type="button" class="link" :disabled="!item.enabled"
+                      @click="item.start = ''; item.end = ''; clearError('inspection')">{{ t('assistants.allDay') }}</button>
             </label>
           </div>
           <p class="inspection-summary">{{ itemSchedule(item) }}</p>
@@ -468,38 +447,6 @@ onMounted(load)
       <p class="hint">{{ t('assistants.modeGroupHint') }}</p>
     </div>
 
-    <div class="field" style="max-width: 480px">
-      <span>{{ t('assistants.window') }}</span>
-      <div class="row">
-        <span class="small muted">{{ t('assistants.windowStart') }}</span>
-        <UiSelect
-          v-model="startHour"
-          style="max-width: 108px"
-          :title="t('assistants.allDay')"
-          :options="[{ value: '', label: t('assistants.allDay') }, ...HOURS.map((h) => ({ value: h, label: h }))]"
-        />
-        <UiSelect
-          v-model="startMin"
-          :disabled="!startHour"
-          style="max-width: 76px"
-          :options="MINUTES.map((m) => ({ value: m, label: m }))"
-        />
-        <span class="small muted">{{ t('assistants.windowEnd') }}</span>
-        <UiSelect
-          v-model="endHour"
-          :disabled="!startHour"
-          style="max-width: 108px"
-          :options="[{ value: '', label: '—' }, ...HOURS.map((h) => ({ value: h, label: h }))]"
-        />
-        <UiSelect
-          v-model="endMin"
-          :disabled="!startHour || !endHour"
-          style="max-width: 76px"
-          :options="MINUTES.map((m) => ({ value: m, label: m }))"
-        />
-      </div>
-      <p class="hint">{{ t('assistants.windowHint') }}</p>
-    </div>
     <label class="field" style="max-width: 640px">
       <span>{{ t('assistants.debounce') }}</span>
       <input v-model="form.debounce_s" type="number" min="0" required style="max-width: 200px" />

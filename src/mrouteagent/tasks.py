@@ -61,6 +61,9 @@ TEAM_SUMMARY_MAX_TOKENS = 1500
 # 群增量放进任务 meta 的键；Agent.run 构造本轮 user 消息时取它，不入历史。
 TEAM_CONTEXT_META_KEY = "team_context"
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([^\s@]+)")
+# A trailing structural annotation after a member id (e.g. @developer（P0）：…,
+# @developer: 后端, @developer/P0) is a task label, not part of the name.
+_MENTION_LABEL_SPLIT = re.compile(r"[（(：:/]")
 
 
 def team_member_names(db, group_id: str, members: Iterable[dict]) -> list[dict]:
@@ -98,7 +101,14 @@ def parse_mentions(text: str, members: Iterable[dict]) -> list[str]:
     mentions: list[str] = []
     for name in _MENTION_RE.findall(text or ""):
         # 正则按捕获组返回名字，@ 前面那个空白不计入；同名的多种写法不会漏掉。
+        # 精确匹配优先；失败时只按结构标注分隔符取最长前缀再匹配，
+        # 不把 @a1! 这类非法写法当成点名（ADR 0141）。
         target = "" if name == MAIN_AGENT_NAME else known.get(name)
+        if target is None:
+            split = _MENTION_LABEL_SPLIT.search(name)
+            if split is not None and split.start() > 0:
+                prefix = name[:split.start()]
+                target = "" if prefix == MAIN_AGENT_NAME else known.get(prefix)
         if target is None or target in mentions:
             continue
         mentions.append(target)
@@ -344,6 +354,7 @@ def team_timeline_listener(db, state=None):
                     if first is not None:
                         new_job = (db.add_team_job(group_id, mid, route_mentions)
                                    if len(route_mentions) > 1 else None)
+
                         try:
                             next_receipt = team_dispatch(state, group_id, text, first,
                                                          caller="panel", before=mid, hop=hop + 1,

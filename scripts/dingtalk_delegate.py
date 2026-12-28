@@ -750,7 +750,7 @@ def build_instruction(cid: str, conv: dict, late: list[dict], now: float, thresh
         title = conv.get("title") or "未知群"
         title = title[:FIELD_MAX] + ("…" if len(title) > FIELD_MAX else "")
         conversation_line = f"会话：群聊「{title}」（openConversationId：{cid}），这些消息 @了他"
-    ack_rule = (f"在值守时间段内转交时，脚本会先替他回对方一句「{ack_text}」（时间段外不回），不要重复这句话。"
+    ack_rule = (f"在巡检时间范围内转交时，脚本会先替他回对方一句「{ack_text}」（范围外不回），不要重复这句话。"
                 if ack_text else "")
     reply_command = (f'"{dws_path}" chat message reply --conversation-id "{cid}" --ref-msg-id "{last["id"]}" '
                      f'--ref-sender "{last["sender_id"]}" --text "<回复内容>"')
@@ -996,7 +996,7 @@ FIELDS = [
     ("interval_s", "收集未读触发转办间隔（秒）", 300, int, 30, "每隔多久收集一次未回复的消息，并把超时的转交给值守；最少 30"),
     ("include_robots", "机器人发的消息也算", False, bool, None, "默认不算；填 y 就算"),
     ("ack_enabled", "接管后回复已转交", False, bool, None,
-     "默认关；填 y 打开：值守时间段内转交成功后，先以本人身份给对方发下面的消息接管自动回复"),
+     "默认关；填 y 打开：巡检时间范围内转交成功后，先以本人身份给对方发下面的消息接管自动回复"),
     ("ack_text", "消息接管自动回复", "【自动回复】消息已收到，已转交给 AI 助手处理，稍后回复你。", str, None,
      "上面的开关打开时才发；填 - 表示不发"),
     ("ack_robots", "对方是机器人时也发消息接管自动回复", False, bool, None, "默认不发，避免和机器人互相刷屏"),
