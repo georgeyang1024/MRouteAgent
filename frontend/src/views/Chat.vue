@@ -1894,7 +1894,7 @@ function addFiles(files, dirs = []) {
     const route = routeUpload(file)
     if (route === 'dir') {} // folders were noted above, once for the whole drop
     else if (route === 'heic' || route === 'svg') notes.push(t(route === 'heic' ? 'chat.imageHeic' : 'chat.imageSvg'))
-    else if (!uploadAllowed.value) notes.push(t('chat.sfNotAllowed')) // 任务/接入/A2A 对话/远程会话不收文件
+    else if (!uploadAllowed.value) notes.push(sessionRemote.value ? t('chat.remoteNoAttach') : t('chat.sfNotAllowed'))
     else if (route === 'image') {
       if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
       else {
@@ -2021,7 +2021,7 @@ function addRefPaths(paths, files) {
     const kind = classifyPath(path)
     if (kind === 'heic') notes.push(t('chat.imageHeic'))
     else if (kind === 'svg') notes.push(t('chat.imageSvg'))
-    else if (!uploadAllowed.value) notes.push(t('chat.sfNotAllowed'))
+    else if (!uploadAllowed.value) notes.push(sessionRemote.value ? t('chat.remoteNoAttach') : t('chat.sfNotAllowed'))
     else if (kind === 'image') {
       if (room <= 0) { notes.push(t('chat.imageMax', { n: MAX_IMAGES })); continue }
       const file = files.find((f) => f && f.name === path.split(/[\\/]/).pop())
@@ -2724,6 +2724,11 @@ async function send(text = draft.value.trim()) {
   const images = attached.value
   const sfs = sharedDone.value // 发送用的共享文件：error 胶囊不随消息发出（ux-review H2）
   if (!text && !images.length && !sfs.length) return
+  if (sessionRemote.value && fileRefs.value.length) {
+    // 远程 A2A Agent 只收文字：旧草稿里的 [文件 path] 引用标红并拦下发送（spec 0149 §4）
+    composerNote.value = { text: t('chat.remoteRefBlocked') }
+    return
+  }
   if (isTeam.value && images.length) {
     composerNote.value = { text: t('chat.teamImagesHint') }
     return // 群时间线这版只存文字，不把图片悄悄丢掉
@@ -3438,7 +3443,8 @@ async function confirmPurge() {
           <!-- File references（旧草稿兼容，票 11）：旧草稿里的 [文件 path] 仍解析与显示，
                输入框不再新插入；新上传的非图片文件在下面的共享文件胶囊区 -->
           <div v-if="fileRefs.length" class="ref-strip">
-            <span v-for="(r, i) in fileRefs" :key="'ref' + i" class="ref-chip" :title="r.path">
+            <span v-for="(r, i) in fileRefs" :key="'ref' + i" class="ref-chip" :class="{ bad: sessionRemote }"
+                  :title="sessionRemote ? t('chat.remoteRefBlocked') : r.path">
               <span class="ref-ico"><UiIcon name="file-text" :size="13" /></span>
               <span class="ref-name">{{ refLabel(r.path) }}</span>
               <button type="button" class="ref-x" :title="t('chat.imageRemove')" @click="removeRefChip(i)">×</button>
@@ -3497,6 +3503,12 @@ async function confirmPurge() {
               <button type="button" class="ghost plus-btn" :class="{ open: menu }" :title="t('chat.more')"
                       aria-haspopup="menu" :aria-expanded="!!menu" @click="toggleMenu">＋</button>
               <div v-if="menu === 'main'" class="plus-menu" role="menu">
+                <!-- 上传项在第一位（ui-spec §6.1）；远程 A2A Agent 会话只收文字，置灰（§12.5） -->
+                <button type="button" role="menuitem" class="plus-item" :disabled="sessionRemote || !uploadAllowed"
+                        :title="sessionRemote ? t('chat.remoteNoAttach') : ''" @click="pickImages">
+                  <span class="plus-icon"><UiIcon name="image" :size="15" /></span>
+                  <span class="plus-text"><strong>{{ t('chat.menuImage') }}</strong><span class="hint">{{ sessionRemote ? t('chat.remoteNoAttach') : t('chat.menuImageHint', { n: MAX_IMAGES }) }}</span></span>
+                </button>
                 <button type="button" role="menuitem" class="plus-item" :disabled="micBlocked === 'unsupported'" :title="micBlocked ? t('chat.voice_' + micBlocked) : ''" @click="showVoiceHelp">
                   <span class="plus-icon"><UiIcon name="mic" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.menuVoice') }}</strong><span class="hint">{{ micBlocked === 'insecure' ? t('chat.voiceGuideHint') : micBlocked ? t('chat.voice_' + micBlocked) : t('chat.menuVoiceHint') }}</span></span>
@@ -3510,10 +3522,6 @@ async function confirmPurge() {
                   <span class="plus-icon"><UiIcon name="alarm" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.scheduleAdd') }}</strong><span class="hint">{{ t('chat.menuSchedulesHint') }}</span></span>
                   <span class="small muted">▸</span>
-                </button>
-                <button type="button" role="menuitem" class="plus-item" @click="pickImages">
-                  <span class="plus-icon"><UiIcon name="image" :size="15" /></span>
-                  <span class="plus-text"><strong>{{ t('chat.menuImage') }}</strong><span class="hint">{{ t('chat.menuImageHint', { n: MAX_IMAGES }) }}</span></span>
                 </button>
                 <button type="button" role="menuitem" class="plus-item" :disabled="!turns.length || sessionRemote"
                         :title="sessionRemote ? t('chat.remoteNoCompact') : ''" @click="compactNow">
@@ -3618,7 +3626,7 @@ async function confirmPurge() {
               <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
               <div class="meter"><div :class="{ hot: context.pct >= 85 }" :style="{ width: context.pct + '%' }"></div></div>
             </div>
-            <span class="cache-hit small muted" :title="cacheHit ? t('chat.cacheHitHint', { cached: cacheHit.cached.toLocaleString(), prompt: cacheHit.prompt.toLocaleString() }) : t('chat.cacheHitNoData')">
+            <span v-if="!sessionRemote" class="cache-hit small muted" :title="cacheHit ? t('chat.cacheHitHint', { cached: cacheHit.cached.toLocaleString(), prompt: cacheHit.prompt.toLocaleString() }) : t('chat.cacheHitNoData')">
               {{ t('chat.cacheHitLabel') }} {{ cacheHit ? cacheHit.rate.toFixed(1) + '%' : '—' }}
             </span>
             <!-- 不放 spacer：它会和模型选框平分剩余空间，命中率后面永远悬一块空白，

@@ -320,7 +320,7 @@ const messages = {
       agentCurrent: 'current', agentSrcProject: 'Project', agentSrcSystem: 'System', agentSrcRemote: 'Remote A2A',
       // 远程 A2A Agent 会话的界面收口（票 15，spec 0149 §5）
       remoteModelHint: 'Decided by the remote A2A agent', remoteTextOnly: 'A remote A2A agent only accepts text: no images, shared files or /compact.',
-      remoteNoCompact: 'A remote A2A agent session cannot be compacted', remoteNoAttach: 'A remote A2A agent only accepts text',
+      remoteNoCompact: 'A remote A2A agent session cannot be compacted', remoteNoAttach: 'A remote A2A agent only accepts text', remoteRefBlocked: 'A remote A2A agent session does not take file references; remove them before sending.',
       remoteBadge: 'A2A',
       agentSourceAgent: 'Agent-defined', agentSourceSys: 'System setting',
       agentListModel: 'Model {value}', agentRestRows: '{n} more items',
@@ -1200,7 +1200,7 @@ const messages = {
       agentCurrent: '当前', agentSrcProject: '项目', agentSrcSystem: '系统', agentSrcRemote: '远程 A2A',
       // 远程 A2A Agent 会话的界面收口（票 15，spec 0149 §5）
       remoteModelHint: '由远程 A2A Agent 决定', remoteTextOnly: '远程 A2A Agent 只收文字：不支持图片、共享文件与 /compact。',
-      remoteNoCompact: '远程 A2A Agent 的会话不能压缩', remoteNoAttach: '远程 A2A Agent 只收文字',
+      remoteNoCompact: '远程 A2A Agent 的会话不能压缩', remoteNoAttach: '远程 A2A Agent 只收文字', remoteRefBlocked: '远程 A2A Agent 会话不支持文件引用，发送前请移除',
       remoteBadge: 'A2A',
       agentSourceAgent: 'Agent 定义', agentSourceSys: '系统配置',
       agentListModel: '模型 {value}', agentRestRows: '其余 {n} 项',

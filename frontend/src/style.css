@@ -1343,6 +1343,7 @@ button.thumb:hover { filter: brightness(0.94); }
 /* 文件引用（spec 0103）：由草稿文本里的 [文件 路径] 记号解析出的 chip，删 chip 即删记号 */
 .ref-strip { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; }
 .ref-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 280px; padding: 1px 3px 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--idle-bg); font-size: 12.5px; line-height: 1.7; }
+.ref-chip.bad { border-color: var(--err); color: var(--err); background: var(--err-bg); }
 .ref-ico { display: inline-flex; align-items: center; justify-content: center; flex: none; line-height: 0; color: var(--muted); }
 .ref-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ref-x { flex: none; width: 18px; height: 18px; padding: 0; border: none; border-radius: 50%; box-shadow: none; background: transparent; color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer; }
