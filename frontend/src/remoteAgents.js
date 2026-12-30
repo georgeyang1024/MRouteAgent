@@ -119,15 +119,13 @@ export function probeReasonKey(reason) {
   return PROBE_REASONS.includes(reason) ? reason : 'other'
 }
 
-/** probe 成功后的名片摘要行：名字、协议版本、说明与技能数（spec §5）。 */
+/** probe 成功后第二行的名片摘要：`{名片名} · {描述} · v{版本}`（spec 0149 §5 / ui-spec §12.2）。 */
 export function probeSummary(card) {
   const c = card || {}
   const lines = []
   if (c.name) lines.push(c.name)
-  const version = c.version || c.protocol || ''
-  if (version) lines.push('A2A ' + version)
   if (c.description) lines.push(c.description)
-  const skills = Array.isArray(c.skills) ? c.skills.length : 0
-  if (skills) lines.push(String(skills))
+  const version = c.version || c.protocol || ''
+  if (version) lines.push('v' + version)
   return lines
 }

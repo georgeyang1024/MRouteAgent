@@ -113,11 +113,11 @@ test('remoteAgents: probe reasons map unknown codes to other', () => {
   assert.equal(probeReasonKey(undefined), 'other')
 })
 
-test('remoteAgents: probe summary lines pick name, version, description and skills', () => {
+test('remoteAgents: probe summary is name · description · vVersion (spec 0149 §5)', () => {
   assert.deepEqual(probeSummary({ name: 'writer', version: '1.0', description: 'does things', skills: [1, 2] }),
-    ['writer', 'A2A 1.0', 'does things', '2'])
+    ['writer', 'does things', 'v1.0'])
+  assert.deepEqual(probeSummary({ name: 'x', protocol: '0.3.0' }), ['x', 'v0.3.0'])
   assert.deepEqual(probeSummary({}), [])
-  assert.deepEqual(probeSummary({ name: 'x', skills: [] }), ['x'])
 })
 
 test('remoteAgents: i18n carries the remote agent strings in both languages', () => {

@@ -145,11 +145,12 @@ const badge = computed(() => remoteBadge(form.protocol))
       <div class="row" style="align-items: center">
         <button type="button" class="ghost" :disabled="probing || !probeOk" @click="runProbe">
           {{ probing ? t('remoteAgent.testing') : t('remoteAgent.test') }}</button>
-        <span v-if="probe" class="small" :class="probe.state === 'ok' ? 'ok-text' : 'error-text'" aria-live="polite">
-          <template v-if="probe.state === 'ok'">{{ t('remoteAgent.probeOk') }} {{ probe.lines.join(' · ') }}</template>
+        <span v-if="probe" :class="probe.state === 'ok' ? 'ok-text small' : 'error-text small'" aria-live="polite">
+          <template v-if="probe.state === 'ok'">{{ t('remoteAgent.probeOk') }}</template>
           <template v-else>{{ probeText() }}</template>
         </span>
       </div>
+      <p v-if="probe?.state === 'ok'" class="hint small" style="margin: 2px 0 0" aria-live="polite">{{ probe.lines.join(' · ') }}</p>
 
       <div class="modal-foot">
         <button class="ghost" @click="emit('close')">{{ t('common.cancel') }}</button>
