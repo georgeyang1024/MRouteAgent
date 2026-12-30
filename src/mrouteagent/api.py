@@ -1485,8 +1485,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return Path(temp)
 
     @api.get("/sessions/{session_id}")
-    def get_session(session_id: str):
-        return _session(session_id)
+    def get_session(session_id: str, request: Request, shared_links: bool = False):
+        out = _session(session_id)
+        out["share_id"] = _share_id_for_session(session_id) if access.panel_token(db, request.headers) else ""
+        return out
 
     @api.get("/sessions/{session_id}/info")
     def session_info(session_id: str):
@@ -2142,12 +2144,16 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return {"task_id": task_id, "waiting": state.tasks.is_waiting(task_id)}
 
     @api.get("/sessions/{session_id}/stream")
-    def stream_session(session_id: str, after: int = 0, limit: int = 500):
+    def stream_session(session_id: str, request: Request, after: int = 0, limit: int = 500,
+                       shared_links: bool = False):
         _session(session_id)
-        return _sse(session_id, db.list_session_events(session_id, after, limit))
+        _sid, base, on = _shared_links_ctx(request, shared_links)
+        share_id = _share_id_for_session(session_id) if access.panel_token(db, request.headers) else ""
+        return _sse(session_id, db.list_session_events(session_id, after, limit),
+                    shared_links=on, share_id=share_id, base=base)
 
     # -- 接入会话查看器按页取轮次概要（ADR 0069） ------------------------------
-    def _turn_brief(row: dict, counts: dict) -> dict:
+    def _turn_brief(row: dict, counts: dict, *, share_id: str = "", base: str = "") -> dict:
         """一轮收起时要显示的东西：消息、状态、时间、模型、步数与工具调用数、
         成功时的最终结果、失败原因、轮换与压缩次数；压缩轮另带压缩前后的 token 数。
         进展详情（事件）不在这里，展开时另取。"""
@@ -2157,6 +2163,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                      "context_tokens", "context_window")}
         brief["models"] = json.loads(row["models"])
         brief["attachments"] = _attachments_out(row.get("attachments"))
+        brief["shared_files"] = json.loads(row.get("shared_files") or "[]")
+        brief["uploads"] = (json.loads(row.get("meta") or "{}") or {}).get("uploads", [])
+        if share_id and base and brief["result"] and brief["shared_files"]:
+            brief["result"] = _rewrite_result(brief["result"], brief["shared_files"], share_id, base)
         # 成功结果、超限结论和生成的结论都能在收起的轮次下直接看到，状态一律是库里的原状态
         # （ADR 0103）；压缩轮的结果是进展摘要，展开后能看到
         brief["result"] = row["result"] if (row.get("result") and not compact) else None
@@ -2170,7 +2180,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return brief
 
     @api.get("/sessions/{session_id}/turns")
-    def list_turns(session_id: str, before: str = "", limit: int = 50, start: str = Query("", alias="from")):
+    def list_turns(session_id: str, request: Request, before: str = "", limit: int = 50,
+                   start: str = Query("", alias="from"), shared_links: bool = False):
         """按页取会话的轮次概要，从旧到新：不带游标是最近 `limit` 轮，`before` 往前翻页，
         `from` 取某一轮和之后的全部（实时补拉）。`last_event_id` 是订阅事件流的起点。"""
         # 先读事件编号再取轮次：两次读取之间写入的事件会由事件流补上，不会漏
@@ -2183,11 +2194,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(404, "turn not found in this session")
         rows, remaining = got
         counts = db.turn_event_counts([r["id"] for r in rows])
+        _sid, base, on = _shared_links_ctx(request, shared_links)
+        share_id = _share_id_for_session(session_id) if access.panel_token(db, request.headers) else ""
         return {
-            "items": [_turn_brief(r, counts.get(r["id"], {})) for r in rows],
+            "items": [_turn_brief(r, counts.get(r["id"], {}), share_id=share_id if on else "", base=base)
+                       for r in rows],
             "remaining": remaining,
             "last_event_id": last_event_id,
-            "session": {k: session[k] for k in ("id", "title", "cwd", "source", "ext_source")},
+            "session": {**{k: session[k] for k in ("id", "title", "cwd", "source", "ext_source")},
+                        "share_id": share_id},
         }
 
     # -- choosing a working directory --------------------------------------------
@@ -2481,8 +2496,19 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return task
 
     @api.get("/tasks/{task_id}")
-    def get_task(task_id: str):
-        return _task(task_id)
+    def get_task(task_id: str, request: Request, shared_links: bool = False):
+        out = _task(task_id)
+        _sid, base, on = _shared_links_ctx(request, shared_links)
+        share_id = (_share_id_for_session(out["session_id"]) if out.get("session_id") else "") \
+            if access.panel_token(db, request.headers) else ""
+        out["share_id"] = share_id
+        if on and share_id and base and out.get("result"):
+            try:
+                refs = json.loads(out.get("shared_files") or "[]")
+            except (TypeError, ValueError):
+                refs = []
+            out["result"] = _rewrite_result(out["result"], refs, share_id, base)
+        return out
 
     @api.get("/tasks/{task_id}/computer-outputs/{path:path}")
     def get_task_computer_output(task_id: str, path: str):
@@ -2587,7 +2613,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 out.append({**base, "data": {"kind": "reasoning", "text": tail["reasoning"]}})
         return out
 
-    def _sse(key: str, backlog: list[dict]) -> StreamingResponse:
+    def _sse(key: str, backlog: list[dict], *, shared_links: bool = False,
+             share_id: str = "", base: str = "") -> StreamingResponse:
         async def gen():
             # 流式尾巴快照要在订阅前同步取：之后到达的 delta 进队列 q，
             # 顺序排在快照之后，不会重复。
@@ -2597,6 +2624,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 last = 0
                 for ev in backlog:
                     last = ev["id"]
+                    ev = _sse_shared(ev, share_id, base)
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                 # Marker after the replay: a subscriber that needs the whole
                 # history on screen at once (the chat hides it behind a
@@ -2610,6 +2638,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
                         continue
+                    ev = _sse_shared(ev, share_id, base)
                     if ev["id"] is None:  # streamed text, not stored
                         yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     elif ev["id"] > last:
@@ -2620,6 +2649,25 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    def _sse_shared(ev: dict, share_id: str, base: str) -> dict:
+        if not share_id or not base:
+            return ev
+        data = ev.get("data")
+        if not isinstance(data, dict):
+            return ev
+        out = dict(ev)
+        data = dict(data)
+        if data.get("status") in FINAL_STATUSES and data.get("result"):
+            task = db.get_task(data.get("task_id") or data.get("id") or "")
+            if task:
+                try:
+                    refs = json.loads(task.get("shared_files") or "[]")
+                except (TypeError, ValueError):
+                    refs = []
+                data["result"] = _rewrite_result(data["result"], refs, share_id, base)
+        out["data"] = data
+        return out
 
     def _sse_data(payload: dict) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -3354,6 +3402,26 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if not url:
             raise HTTPException(400, "public_url 不能为空")
         return await _verify_public_url(state, url)
+
+    # -- shared links on read outputs (ADR 0143; spec §4.6) -------------------------
+    def _shared_links_ctx(request: Request | None, shared_links: bool):
+        """Return (share_id, base, refs_enabled) for a read response."""
+        token = access.panel_token(db, request.headers) if request is not None else None
+        if token is None:
+            return "", "", False
+        sid = request.query_params.get("session_id") or ""
+        enabled = bool(shared_links)
+        base = shared.link_base(db.get_setting("public_url"), request) if enabled else ""
+        return sid, base, enabled
+
+    def _rewrite_result(result: str | None, refs: list[str], share_id: str, base: str) -> str | None:
+        if result is None or not refs or not share_id or not base:
+            return result
+        return shared.rewrite_links(result, refs, share_id, base)
+
+    def _share_id_for_session(session_id: str) -> str:
+        row = db.one("SELECT share_id FROM sessions WHERE id = ?", (session_id,))
+        return (row or {}).get("share_id") or ""
 
     # -- shared file upload (ADR 0143; spec §4.3) ----------------------------------
     def _uploadable_session(session_id: str) -> dict:

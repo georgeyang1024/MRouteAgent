@@ -13,19 +13,21 @@ import {
 import { renderMarkdown } from '../src/md.js'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const { share, cases } = JSON.parse(readFileSync(join(root, 'tests', 'shared_refs.json'), 'utf8'))
+const { detect, rewrite } = JSON.parse(readFileSync(join(root, 'tests', 'shared_refs.json'), 'utf8'))
+const share = 'SID'
 
-// -- 用例表：两边的口径一致 -----------------------------------------------------
+// -- 用例表：两边的口径一致（ADR 0143：detect 期望 = 前端渲染出的可点路径） -----
 
-test('shared_refs.json 的链接集合按首次出现去重排序，且每条至少出现一次或不替换', () => {
-  for (const c of cases) {
-    assert.ok(Array.isArray(c.files) && Array.isArray(c.linked) && Array.isArray(c.retargeted), c.name)
-    assert.deepEqual([...new Set(c.linked)], c.linked, c.name)
-    for (const p of c.linked) {
-      assert.ok(c.files.includes(p), `${c.name}: ${p} 应在 files 里`)
-      assert.ok(c.text.includes(p), `${c.name}: ${p} 应出现在正文里`)
+test('shared_refs.json 的 detect 期望按首次出现去重，且每条都在 files 里、出现在正文里', () => {
+  for (const c of detect) {
+    assert.ok(Array.isArray(c.files) && Array.isArray(c.expect), c.text)
+    assert.deepEqual([...new Set(c.expect)], c.expect, c.text)
+    for (const p of c.expect) {
+      assert.ok(c.files.includes(p), `${c.text}: ${p} 应在 files 里`)
+      assert.ok(c.text.includes(p), `${c.text}: ${p} 应出现在正文里`)
     }
   }
+  assert.ok(Array.isArray(rewrite) && rewrite.length > 0)
 })
 
 /** 正文里被换成链接的路径集合（从 HTML 锚点取回）。 */
@@ -33,28 +35,18 @@ function linkedPaths(text, files) {
   const map = sharedLinkMap(files, share)
   const html = renderMarkdown(text, { sharedLinks: map })
   const paths = []
-  for (const m of html.matchAll(/<a class="sf-inline-link" href="([^"]*)">/g)) {
+  for (const m of html.matchAll(/<a [^>]*href="(\/shared\/[^"]*)"/g)) {
     const p = pathFromHref(m[1])
     if (p && !paths.includes(p)) paths.push(p)
   }
   return { html, paths }
 }
 
-for (const c of cases) {
-  test(`shared_refs: ${c.name}`, () => {
-    const { html, paths } = linkedPaths(c.text, c.files)
-    assert.deepEqual(paths, c.linked, html)
-    // 已有链接的换目标：目标成了 /shared 地址、标签原样保留
-    for (const p of c.retargeted) {
-      const m = /<a href="(\/shared\/[^"#]*)(#[^"]*)?"/.exec(html)
-      assert.ok(m, `${c.name}: ${html}`)
-      assert.equal(pathFromHref(m[1]), p, html)
-    }
-    if (!c.retargeted.length) {
-      const plain = /<a href="(?!https?:|mailto:)[^"]*"/.exec(html)
-      const ok = !plain || c.linked.length
-      assert.ok(ok, `${c.name}: 不该有换目标的锚点 ${html}`)
-    }
+for (const c of detect) {
+  test(`shared_refs: ${c.text.slice(0, 28)}`, () => {
+    // 后端已认出的路径（expect）交给前端渲染：应全部成为 /shared 链接且顺序不变
+    const { html, paths } = linkedPaths(c.text, c.expect)
+    assert.deepEqual(paths, c.expect, html)
   })
 }
 

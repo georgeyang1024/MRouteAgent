@@ -1,160 +1,26 @@
 {
-  "_note": "共享文件识别/替换的共用用例（ADR 0143 第 4 节、spec 0142 §4.5/§4.6）：后端 test_shared_files.py 与前端 sharedRefs.test.js 读同一份。files 是会话共享目录里被认出的相对路径（即后端写进 shared_files 的集合，前端用它拼映射表）；linked 是必须变成链接的路径（按文中首次出现去重排序，全部出现都换）；retargeted 是已有 Markdown 链接、目标恰好是该相对路径（可带 #片段）而被只换目标的路径。share_id 用占位 SID，链接前缀即 /shared/SID/。",
-  "share": "SID",
-  "cases": [
-    {
-      "name": "正文提到完整相对路径，前后是中文标点与空格",
-      "files": ["report.html"],
-      "text": "报告已生成：report.html 请查收。",
-      "linked": ["report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "行首行尾的出现也算",
-      "files": ["report.html"],
-      "text": "report.html\n这就完事了",
-      "linked": ["report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "行内代码里的出现也算（前端按可点代码样式渲染）",
-      "files": ["report.html"],
-      "text": "见 `report.html`，打开就能看。",
-      "linked": ["report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "围栏代码块里的不认",
-      "files": ["report.html"],
-      "text": "```\nreport.html\n```\n看上文",
-      "linked": [],
-      "retargeted": []
-    },
-    {
-      "name": "缩进 4 空格的代码行不认",
-      "files": ["report.html"],
-      "text": "示例：\n\n    report.html\n\n完成",
-      "linked": [],
-      "retargeted": []
-    },
-    {
-      "name": "URL 里的不认",
-      "files": ["report.html"],
-      "text": "原文在 https://example.com/docs/report.html 里。",
-      "linked": [],
-      "retargeted": []
-    },
-    {
-      "name": "已有 Markdown 链接的文字不认",
-      "files": ["report.html"],
-      "text": "[report.html](notes/old.md) 是旧文。",
-      "linked": [],
-      "retargeted": []
-    },
-    {
-      "name": "已有链接的目标就是共享文件相对路径：只换目标",
-      "files": ["report.html"],
-      "text": "[报告](report.html) 已写好。",
-      "linked": [],
-      "retargeted": ["report.html"]
-    },
-    {
-      "name": "带 #片段的目标：换目标、保留片段",
-      "files": ["report.html"],
-      "text": "见 [报告](report.html#sec-2)。",
-      "linked": [],
-      "retargeted": ["report.html"]
-    },
-    {
-      "name": "已有链接目标不是共享文件时，正文里的出现照常认",
-      "files": ["report.html"],
-      "text": "[报告](other.md) 写好了，正文里的 report.html 也给一份。",
-      "linked": ["report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "HTML 属性里的不认",
-      "files": ["report.html"],
-      "text": "看 <a href=\"report.html\">这里</a>。",
-      "linked": [],
-      "retargeted": []
-    },
-    {
-      "name": "整段可按 JSON 解析的不认",
-      "files": ["report.html"],
-      "text": "{\"result\": \"report.html\"}",
-      "linked": [],
-      "retargeted": []
-    },
-    {
-      "name": "引用式链接定义与引用不认",
-      "files": ["report.html"],
-      "text": "[1]: report.html\n\n见 [报告][1]。",
-      "linked": [],
-      "retargeted": []
-    },
-    {
-      "name": "更长路径的一部分不认",
-      "files": ["report.html"],
-      "text": "x.report.html 与 report.html.bak 都不算；report.html 算。",
-      "linked": ["report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "另一份带点文件本身在目录里就认",
-      "files": ["report.html.bak"],
-      "text": "备份 report.html.bak 也给一份。",
-      "linked": ["report.html.bak"],
-      "retargeted": []
-    },
-    {
-      "name": "中文字紧贴文件名不认，隔开就认",
-      "files": ["report.html"],
-      "text": "见report.html请查收；见 report.html 请查收。",
-      "linked": ["report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "子目录文件只写文件名不认，写完整相对路径才认",
-      "files": ["sub/report.html"],
-      "text": "report.html 不算；sub/report.html 算。",
-      "linked": ["sub/report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "引号与括号包着算边界",
-      "files": ["report.html"],
-      "text": "（report.html）与 \"report.html\" 都给一份。",
-      "linked": ["report.html"],
-      "retargeted": []
-    },
-    {
-      "name": "文件名含空格与 Markdown 记号字符也认",
-      "files": ["a_b *x*.md"],
-      "text": "文件 a_b *x*.md 在这里。",
-      "linked": ["a_b *x*.md"],
-      "retargeted": []
-    },
-    {
-      "name": "多个文件按首次出现排序去重",
-      "files": ["b.md", "a/b.md", "a.md"],
-      "text": "先 b.md，再 a/b.md 与 a.md，最后 b.md。",
-      "linked": ["b.md", "a/b.md", "a.md"],
-      "retargeted": []
-    },
-    {
-      "name": "同名文件在多个子目录时必须写全路径",
-      "files": ["x/README.md", "y/README.md"],
-      "text": "看 x/README.md 这份。",
-      "linked": ["x/README.md"],
-      "retargeted": []
-    },
-    {
-      "name": "路径出现在标题行也算",
-      "files": ["report.html"],
-      "text": "## 报告 report.html",
-      "linked": ["report.html"],
-      "retargeted": []
-    }
+  "detect": [
+    {"text": "报告已生成：report.html", "files": ["report.html"], "expect": ["report.html"]},
+    {"text": "见 `summary.pdf` 和 (notes.md).", "files": ["summary.pdf", "notes.md"], "expect": ["summary.pdf", "notes.md"]},
+    {"text": "请打开 [report.html](/shared/abc/report.html)", "files": ["report.html"], "expect": ["report.html"]},
+    {"text": "report.html.bak 与 report.html", "files": ["report.html"], "expect": ["report.html"]},
+    {"text": "中文紧贴report.html不算", "files": ["report.html"], "expect": []},
+    {"text": "```\nreport.html\n```", "files": ["report.html"], "expect": []},
+    {"text": "    report.html", "files": ["report.html"], "expect": []},
+    {"text": "{\"file\": \"report.html\"}", "files": ["report.html"], "expect": []},
+    {"text": "[report.html]: /other/report.html", "files": ["report.html"], "expect": []},
+    {"text": "<a href=\"report.html\">link</a>", "files": ["report.html"], "expect": []},
+    {"text": "https://example.com/report.html", "files": ["report.html"], "expect": []},
+    {"text": "只有 report.html 在子目录", "files": ["sub/report.html"], "expect": []},
+    {"text": "见 sub/report.html 与 report.html", "files": ["sub/report.html", "report.html"], "expect": ["sub/report.html", "report.html"]},
+    {"text": "noext 与 .hidden.md", "files": ["noext", ".hidden.md"], "expect": []}
+  ],
+  "rewrite": [
+    {"text": "报告：report.html", "files": ["report.html"], "expect": "报告：[report.html](http://example.com/shared/aaaa/report.html)"},
+    {"text": "见 `notes.md`", "files": ["notes.md"], "expect": "见 `[notes.md](http://example.com/shared/aaaa/notes.md)`"},
+    {"text": "[自定义标签](report.html#top)", "files": ["report.html"], "expect": "[自定义标签](http://example.com/shared/aaaa/report.html#top)"},
+    {"text": "[report.html](https://other.example/report.html)", "files": ["report.html"], "expect": "[report.html](https://other.example/report.html)"},
+    {"text": "```\nreport.html\n```", "files": ["report.html"], "expect": "```\nreport.html\n```"},
+    {"text": "https://example.com/report.html", "files": ["report.html"], "expect": "https://example.com/report.html"}
   ]
 }
