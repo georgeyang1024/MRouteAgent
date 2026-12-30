@@ -81,25 +81,37 @@ function draftImage(im) {
   return { id: im.id, width: Math.max(0, Number(im.width) || 0), height: Math.max(0, Number(im.height) || 0) }
 }
 
-/** A session's unsent draft in the form localStorage keeps: the plain text when
- *  there are no images (what older panels stored), else { text, images }.
- *  '' means nothing to keep. */
-export function packDraft(text, images) {
-  const imgs = (images || []).filter((im) => im && typeof im.id === 'string' && im.id).map(draftImage)
-  if (!imgs.length) return text || ''
-  return { text: text || '', images: imgs }
+/** One shared file as a draft keeps it: relative path, size and shown name (票 11).
+ *  Only uploads that finished (status done with a path) survive a draft. */
+function draftShared(sf) {
+  return { path: String(sf.path || ''), size: Number(sf.size) || 0, name: String(sf.name || '') }
 }
 
-/** The stored draft back as { text, images }, whichever form it was kept in. */
+/** A session's unsent draft in the form localStorage keeps: the plain text when
+ *  there is nothing but text (what older panels stored), else
+ *  { text, images, shared }. '' means nothing to keep. */
+export function packDraft(text, images, shared = []) {
+  const imgs = (images || []).filter((im) => im && typeof im.id === 'string' && im.id).map(draftImage)
+  const sfs = (shared || []).filter((s) => s && s.status === 'done' && s.path).map(draftShared)
+  if (!imgs.length && !sfs.length) return text || ''
+  const out = { text: text || '', images: imgs }
+  if (sfs.length) out.shared = sfs // 没有共享文件时不写键，与旧面板的存法一致
+  return out
+}
+
+/** The stored draft back as { text, images, shared }, whichever form it was kept in. */
 export function unpackDraft(value) {
-  if (typeof value === 'string') return { text: value, images: [] }
+  if (typeof value === 'string') return { text: value, images: [], shared: [] }
   if (value && typeof value === 'object') {
     const images = Array.isArray(value.images)
       ? value.images.filter((im) => im && typeof im.id === 'string' && im.id).map(draftImage)
       : []
-    return { text: typeof value.text === 'string' ? value.text : '', images }
+    const shared = Array.isArray(value.shared)
+      ? value.shared.filter((s) => s && typeof s.path === 'string' && s.path).map(draftShared)
+      : []
+    return { text: typeof value.text === 'string' ? value.text : '', images, shared }
   }
-  return { text: '', images: [] }
+  return { text: '', images: [], shared: [] }
 }
 
 /** The images a task row carries, as [{ id, width, height, missing }]. A session

@@ -87,7 +87,7 @@ onUnmounted(() => {
   clearTimeout(debounce)
 })
 
-const open = (id) => (location.hash = '#/tasks/' + id)
+const open = (id) => (location.hash = '#/agents/tasks/' + id)
 const allCount = () => Object.values(data.value.counts).reduce((a, b) => a + b, 0)
 
 // -- creating a task by hand ---------------------------------------------------

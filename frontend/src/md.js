@@ -19,6 +19,95 @@ const MENTION_RE = /(^|[^A-Za-z0-9_])@([^\s@]+)/g
 const MENTION_LABEL_SPLIT = /[（(：:/]/
 const escAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 const unescapeHtml = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&')
+
+// 共享文件链接（票 11，ADR 0143）：opts.sharedLinks 是「相对路径 → /shared 地址」
+// 的映射表，来自调用方（面板只认 shared_files 里已识别的路径）。替换规则与后端
+// shared_links=1 同口径（tests/shared_refs.json 是两边共用的用例）：
+//   - 换的位置：完整相对路径的前后是空白/标点/引号/行首行尾；行内代码里也算，
+//     渲染成可点的代码样式（code.sf-inline-link）。
+//   - 不换的位置：围栏代码块（块级分支根本不进 renderInline）、缩进 4 空格的行、
+//     整段可按 JSON 解析的段落、引用式链接的定义与引用、HTML 标签内部、已有
+//     链接（<a>）的文字。
+//   - 已有 Markdown 链接的目标恰好是该相对路径（可带 #片段）时只换目标，标签
+//     与片段原样保留。
+//   - 更长路径的一部分不认（report.html 不算在 report.html.bak 里）、中文字紧
+//     贴文件名不认：邻字符不能是文件名字符（字母数字、.、-、_、/）。
+const NOT_FILENAME = /[A-Za-z0-9._\-/]/
+const isBoundary = (ch) => ch === undefined || (/\s/.test(ch)) ||
+  (/[\p{P}\p{S}]/u.test(ch) && !'._-/'.includes(ch))
+
+// 转义文本里的实体还原出一个字符，供边界判断用：`&quot;` 的原身是 `"`（标点），
+// 否则实体的尾字符 `;` 会被误当边界。
+const ENT_DECODE = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" }
+const ENT_RE = /&(amp|lt|gt|quot|#\d+);/
+const entBefore = (s, i) => {
+  const start = Math.max(0, i - 12)
+  const m = ENT_RE.exec(s.slice(start, i))
+  if (m && start + m.index + m[0].length === i) return ENT_DECODE[m[1]]
+  return i > 0 ? s[i - 1] : undefined
+}
+const entAfter = (s, j) => {
+  const m = /^&(amp|lt|gt|quot|#\d+);/.exec(s.slice(j, j + 12))
+  if (m) return ENT_DECODE[m[1]]
+  return s[j]
+}
+
+/** 把文本段里映射表命中的相对路径换成锚点；part 已是转义后的文本。锚点先以
+ *  \x01 占位符存放，等粗斜体处理完再回填，避免文件名里的 Markdown 记号字符
+ *  （如 `a_b *x*.md`）被二次渲染。 */
+function linkShared(part, links, stash) {
+  const keys = Object.keys(links).sort((a, b) => b.length - a.length)
+  let out = ''
+  let i = 0
+  while (i < part.length) {
+    let hit = null
+    for (const k of keys) {
+      if (!part.startsWith(k, i)) continue
+      const before = entBefore(part, i)
+      const after = entAfter(part, i + k.length)
+      if (!isBoundary(before) || !isBoundary(after)) continue // 更长路径的一部分
+      if (before === '[' || after === ']') continue // 引用式链接的用法 [path][1]
+      // HTML 属性值位置（href="path"）不认：转义后是 =&quot;path&quot;
+      if (/=&quot;$/.test(part.slice(0, i)) && part.startsWith('&quot;', i + k.length)) continue
+      hit = k
+      break
+    }
+    if (hit) {
+      out += `\x01${stash.push(`<a class="sf-inline-link" href="${escAttr(links[hit])}">${part.slice(i, i + hit.length)}</a>`) - 1}\x01`
+      i += hit.length
+    } else {
+      out += part[i++]
+    }
+  }
+  return out
+}
+
+/** 文本段（已转义）里做共享链接替换：跳过 <a> 内部与一切标签内部。替换结果
+ *  存进 stash，返回带 \x01 占位符的文本。 */
+function renderSharedLinks(s, links, stash) {
+  let out = ''
+  let anchor = 0
+  for (const part of s.match(/<[^>]*>|[^<]+/g) || []) {
+    if (part[0] === '<') {
+      if (/^<a\b/i.test(part)) anchor++
+      else if (/^<\/a\s*>/i.test(part)) anchor = Math.max(0, anchor - 1)
+      out += part
+      continue
+    }
+    out += anchor > 0 ? part : linkShared(part, links, stash)
+  }
+  return out
+}
+
+/** 一段文字按哪个选项渲染：共享链接在这些情况下关闭——引用式链接定义行
+ *  `[1]: report.html`、缩进 4 空格的代码行。 */
+function renderLine(line, opts) {
+  if (opts && opts.sharedLinks &&
+      (/^\s*\[[^\]]*\]:\s*/.test(line) || /^ {4}/.test(line))) {
+    return renderInline(escapeHtml(line), { ...opts, sharedLinks: null })
+  }
+  return renderInline(escapeHtml(line), opts)
+}
 function renderMentions(html, map) {
   if (!map) return html
   let out = ''
@@ -59,6 +148,7 @@ function renderMentions(html, map) {
 // Runs on already-escaped text, so tag characters inside code spans stay escaped.
 function renderInline(text, opts) {
   const codes = []
+  const shared = opts && opts.sharedLinks
   // stash inline code first so other patterns can't match inside it
   let s = text.replace(/`([^`\n]+)`/g, (_, c) => {
     codes.push('<code>' + c.trim() + '</code>')
@@ -69,9 +159,20 @@ function renderInline(text, opts) {
     return u ? `<img alt="${alt}" src="${u}">` : m
   })
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
-    const u = safeUrl(url)
+    let u = safeUrl(url)
+    if (!u && shared) {
+      // 目标本身就是该共享文件的相对路径（可带 #片段）：只换目标，标签与片段
+      // 原样保留（ADR 0143）。
+      const hash = url.indexOf('#')
+      const target = shared[hash === -1 ? url : url.slice(0, hash)]
+      if (target) u = target + (hash === -1 ? '' : url.slice(hash))
+    }
     return u ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${label}</a>` : m
   })
+  // 共享链接在粗斜体之前换：锚点以 \x01 占位，文件名里的 Markdown 记号字符
+  // （a_b *x*.md）不会被二次渲染；回填在行内代码之后。
+  const stash = []
+  if (shared) s = renderSharedLinks(s, shared, stash)
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
   s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
   s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
@@ -82,6 +183,16 @@ function renderInline(text, opts) {
   s = s.replace(/^\[[xX]\] /, '<span class="task-box done">☑</span> ')
   if (opts && opts.mentions) s = renderMentions(s, opts.mentions)
   s = s.replace(/\x00(\d+)\x00/g, (_, n) => codes[+n])
+  if (stash.length) s = s.replace(/\x01(\d+)\x01/g, (_, n) => stash[+n])
+  if (shared) {
+    // 行内代码里的共享文件路径：保留代码样式、着 accent、可点（§6.2 code.sf-inline-link）
+    s = s.replace(/<code>([^<]*)<\/code>/g, (m, c) => {
+      const target = shared[unescapeHtml(c).trim()]
+      return target
+        ? `<code class="sf-inline-link"><a class="sf-inline-link" href="${escAttr(target)}">${c}</a></code>`
+        : m
+    })
+  }
   return s
 }
 
@@ -241,7 +352,15 @@ export function renderMarkdown(src, opts) {
     ) {
       para.push(lines[i++])
     }
-    html += '<p>' + para.map((l) => renderInline(escapeHtml(l), opts)).join('<br>') + '</p>'
+    // 整段可按 JSON 解析的结果不换链接（ADR 0143）：识别仍记录，只是不替换
+    let paraOpts = opts
+    if (opts && opts.sharedLinks) {
+      const t = para.join('\n').trim()
+      if (t.startsWith('{') || t.startsWith('[')) {
+        try { JSON.parse(t); paraOpts = { ...opts, sharedLinks: null } } catch {}
+      }
+    }
+    html += '<p>' + para.map((l) => renderLine(l, paraOpts)).join('<br>') + '</p>'
   }
   return html
 }

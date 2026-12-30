@@ -1010,6 +1010,10 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 .agent-chip.main { background: var(--idle-bg); color: var(--idle); }
 .agent-chip.err { background: var(--err-bg); color: var(--err); }
 .agent-chip.err:hover { border-color: var(--err); }
+/* 运行电脑图标（2026-12-30）：并进 agent 名字胶囊里（名字后、转圈/状态点前），不再单独成颗胶囊；
+   电脑离线或不可用时转红，悬停仍显示电脑名与 id */
+.agent-chip .pc-ico { display: inline-flex; align-items: center; flex: none; opacity: 0.85; }
+.agent-chip .pc-ico.bad { color: var(--err); opacity: 1; }
 /* 只读用例（列表行/标题旁/轮次头）不可点：光标跟所在元素走 */
 .session .agent-chip, .conv-head .agent-chip, .turn-agent .agent-chip { cursor: inherit; }
 .agent-slot { position: relative; flex: none; display: inline-flex; align-items: center; gap: var(--chip-gap); }

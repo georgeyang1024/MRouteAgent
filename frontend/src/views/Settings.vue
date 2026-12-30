@@ -5,11 +5,9 @@ import ChatSettings from './ChatSettings.vue'
 import IntegrationSettings from './IntegrationSettings.vue'
 import AssistantSettings from './AssistantSettings.vue'
 import GenerationSettings from './GenerationSettings.vue'
-import TaskSettings from './TaskSettings.vue'
 import Prompts from './Prompts.vue'
 import Downstream from './Downstream.vue'
 import SystemSkills from './SystemSkills.vue'
-import AgentSettings from './AgentSettings.vue'
 import ComputersSettings from './ComputersSettings.vue'
 import AgentsMdSettings from './AgentsMdSettings.vue'
 import SystemSettings from './SystemSettings.vue'
@@ -20,16 +18,15 @@ import { permissions } from '../api'
 // The settings page holds one section per concern; the sub-tab is the second
 // hash part (#/settings/chat, …), the first one by default. Models live at #/models.
 const props = defineProps({ sub: { type: String, default: '' } })
-// Multi-agent settings first, then prompt, chat, sub-agent and integration
-// settings (ADR 0058); the first one is what the page opens on. The terminal
-// is there only for a token ticked for it (ADR 0062): without it there is no
-// tab, and its address opens the first one.
+// Multi-agent and sub-agent settings moved to the Agents page (ADR 0144 §6):
+// #/settings/agents → #/agents/custom, #/settings/task → #/agents/subagents
+// (rewritten in App.vue). Prompt settings is now the first section. The
+// terminal is there only for a token ticked for it (ADR 0062): without it
+// there is no tab, and its address opens the first one.
 const sections = computed(() => [
-  ['agents', AgentSettings],
   ['computers', ComputersSettings],
   ['prompts', Prompts],
   ['chat', ChatSettings],
-  ['task', TaskSettings],
   ['integration', IntegrationSettings],
   ['assistant', AssistantSettings],
   ['generation', GenerationSettings],

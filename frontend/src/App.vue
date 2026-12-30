@@ -1,15 +1,14 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { lang, setLang, t } from './i18n'
-import { api, auth, assistantOn, integrationsOn, login, logout, restoreLogin } from './api'
+import { api, auth, assistantOn, login, logout, restoreLogin } from './api'
+import { normalizeHash } from './agentRoutes'
 import { THEME_MODES, setTheme, theme } from './theme'
 import brandIcon from './assets/mrouteagent.png'
 import Chat from './views/Chat.vue'
-import TaskList from './views/TaskList.vue'
 import Stats from './views/Stats.vue'
-import TaskDetail from './views/TaskDetail.vue'
-import Mcp from './views/Mcp.vue'
 import Models from './views/Models.vue'
+import Agents from './views/Agents.vue'
 import Settings from './views/Settings.vue'
 import Memory from './views/Memory.vue'
 import Integrations from './views/Integrations.vue'
@@ -20,19 +19,20 @@ import UiIcon from './components/UiIcon.vue'
 
 const THEME_ICONS = { auto: 'monitor', light: 'sun', dark: 'moon' }
 
-// The integration page is a tab only while integrations are switched on
-// (ADR 0057), the assistant page the same way (ADR 0073). The settings
-// switches share these refs, so they show or hide the tabs as soon as they
-// are flipped; the /meta read here covers page load/login.
-const tabs = computed(() => ['chat', 'tasks', ...(integrationsOn.value ? ['integrations'] : []),
+// The integration page is a tab only while some token is ticked for "API
+// access" (meta.api_enabled, ADR 0145), the assistant page while the
+// sentinel is on (ADR 0073); the /meta read here covers page load/login.
+// 任务与 MCP 服务并入「智能体」页（ADR 0144）：顶栏不再有这两个入口。
+const apiOn = ref(false)
+const tabs = computed(() => ['chat', 'agents', ...(apiOn.value ? ['integrations'] : []),
                              ...(assistantOn.value ? ['assistants'] : []),
-                             'memory', 'stats', 'mcp', 'models', 'settings'])
-const views = { integrations: Integrations, assistants: Assistants, memory: Memory, stats: Stats, mcp: Mcp, models: Models, settings: Settings }
+                             'memory', 'stats', 'models', 'settings'])
+const views = { integrations: Integrations, assistants: Assistants, memory: Memory, stats: Stats, models: Models, settings: Settings }
 watch(auth, async (state) => {
   if (state !== 'in') return
   try {
     const meta = await api.get('/meta')
-    integrationsOn.value = !!meta.integrations_enabled
+    apiOn.value = meta.api_enabled === undefined ? !!meta.integrations_enabled : !!meta.api_enabled
     assistantOn.value = !!meta.assistant_enabled
   } catch {}
 }, { immediate: true })
@@ -57,21 +57,31 @@ async function submitLogin() {
 }
 
 const hash = ref(location.hash)
-const onHash = () => (hash.value = location.hash)
+// 旧地址（#/tasks、#/mcp、#/settings/agents、#/settings/task、#/settings/a2a）
+// 与 #/agents/servers、未知页签就地改写（ADR 0144 §6）：replaceState 让后退
+// 不回到旧地址，改写后同步取新 hash，首帧即渲染新页。
+const onHash = () => {
+  const to = normalizeHash(location.hash)
+  if (to) history.replaceState(null, '', to)
+  hash.value = location.hash
+}
 onMounted(() => {
+  onHash()
   window.addEventListener('hashchange', onHash)
   setLang(lang.value)
   restoreLogin()
 })
 onUnmounted(() => window.removeEventListener('hashchange', onHash))
 
-// Routes: #/chat, #/chat/<session id>, #/tasks, #/tasks/<receipt>, #/memory, #/mcp,
-// #/models, #/settings, #/settings/<section>, …
+// Routes: #/chat, #/chat/<session id>, #/agents/<tab>, #/agents/tasks/<receipt>,
+// #/memory, #/models, #/settings, #/settings/<section>, …
 const route = computed(() => {
   const parts = hash.value.replace(/^#\/?/, '').split('/').filter(Boolean)
   const tab = tabs.value.includes(parts[0]) ? parts[0] : 'chat'
-  return { tab, id: tab === 'chat' || tab === 'tasks' ? parts[1] : undefined,
-           sub: tab === 'settings' || tab === 'memory' ? parts[1] : undefined }
+  return { tab,
+           id: tab === 'chat' ? parts[1] : tab === 'agents' && parts[1] === 'tasks' ? parts[2] : undefined,
+           sub: tab === 'settings' || tab === 'memory' ? parts[1] : undefined,
+           agentsTab: tab === 'agents' ? (parts[1] || 'custom') : undefined }
 })
 </script>
 
@@ -121,8 +131,7 @@ const route = computed(() => {
     </header>
     <main :class="{ wide: route.tab === 'chat' || route.tab === 'assistants' }">
       <Chat v-if="route.tab === 'chat'" :id="route.id" />
-      <TaskDetail v-else-if="route.tab === 'tasks' && route.id" :key="route.id" :id="route.id" />
-      <TaskList v-else-if="route.tab === 'tasks'" />
+      <Agents v-else-if="route.tab === 'agents'" :tab="route.agentsTab" :id="route.id" />
       <component :is="views[route.tab]" v-else :sub="route.sub" />
     </main>
     <ImageLightbox />

@@ -6,8 +6,12 @@ import { FINAL, fmtContext, fmtDuration, fmtTime, midEllipsis, promptSectionsTex
 import { buildRows, findCall } from '../turnRows'
 import { touchesFiles } from '../changes'
 import { followTrace, singleFlight } from '../traceStream'
-import { MAX_IMAGES, classifyFile, classifyPath, packDraft, routeFile, shrinkImage, taskImages, unpackDraft } from '../images'
-import { MAX_FILE_REFS, insertFileRef, parseFileRefs, refLabel, removeFileRef } from '../fileRefs'
+import { MAX_IMAGES, classifyPath, packDraft, shrinkImage, taskImages, unpackDraft } from '../images'
+import { parseFileRefs, refLabel, removeFileRef } from '../fileRefs'
+import {
+  fmtBytes, sfSendBlock, sfPaths, routeUpload,
+} from '../sharedRefs'
+import SharedFilePreview from '../components/SharedFilePreview.vue'
 import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceClock, insecureOriginGuide, insertAt, micUnavailable } from '../voice'
 import ChatTurn from '../components/ChatTurn.vue'
 import CopyMenu from '../components/CopyMenu.vue'
@@ -928,6 +932,10 @@ const headerTitle = computed(() => {
 const agentBroken = computed(() => !!agentInfo.value && agentInfo.value.status !== 'ok')
 const agentTitle = computed(() => chipTitle(agentInfo.value, t('chat.agentMain'),
   { missing: t('chat.agentMissing'), error: t('chat.agentInvalid') }))
+// 运行电脑（2026-12-30）：聊天界面不再单独显示电脑胶囊，改成 agent 名字胶囊里的一个电脑图标
+// （名字后、转圈/状态点前）。离线或不可用标红，悬停仍显示电脑名与 id。
+const pcBad = (c) => !!c && (!c.exists || ['offline', 'unauthorized', 'missing', 'disabled', 'incompatible', 'error'].includes(c.status))
+const pcTitle = (c) => t('chat.computer') + '：' + c.name + (c.id ? '（' + c.id + '）' : '')
 
 // "@" completion: the same interaction as the "/" skill popup (ADR 0090), on
 // its own trigger — a mention at the start of the message or after whitespace.
@@ -1651,22 +1659,28 @@ const DRAFTS_KEY = 'chat.drafts'
 function loadDrafts() {
   try { return JSON.parse(localStorage.getItem(DRAFTS_KEY) || '{}') } catch { return {} }
 }
-function saveDraft(sid, text, images = []) {
+function saveDraft(sid, text, images = [], shared = []) {
   if (sid == null) return
   const drafts = loadDrafts()
-  const value = packDraft(text, images)
+  const value = packDraft(text, images, shared)
   if (value) drafts[sid] = value
   else delete drafts[sid]
   try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts)) } catch {}
 }
-function savedDraft(sid) { // { text, images }
+function savedDraft(sid) { // { text, images, shared }
   return unpackDraft(loadDrafts()[sid || ''])
 }
 // An upload that finished after its session was left joins that session's stored draft.
 function addToSavedDraft(sid, image) {
   const d = savedDraft(sid)
   if (d.images.some((im) => im.id === image.id) || d.images.length >= MAX_IMAGES) return
-  saveDraft(sid, d.text, [...d.images, image])
+  saveDraft(sid, d.text, [...d.images, image], d.shared)
+}
+// 同上的共享文件版（票 11）：上传完成时会话已被切走，胶囊并入那份草稿。
+function addSharedToSavedDraft(sid, sf) {
+  const d = savedDraft(sid)
+  if (d.shared.some((s) => s.path === sf.path)) return
+  saveDraft(sid, d.text, d.images, [...d.shared, { path: sf.path, size: sf.size, name: sf.name }])
 }
 
 // -- the images of the message being written (ADR 0053) ------------------------------
@@ -1721,6 +1735,101 @@ function uploadError(e) {
   return e.message
 }
 
+// -- 共享文件胶囊（票 11，ADR 0143）-----------------------------------------
+// 非图片文件先传到会话共享目录（POST /api/sessions/{id}/shared-files），发送时
+// 以 shared_files 随消息带上；点 × 只是不随这条消息发出，文件留在共享目录。
+// 草稿归各会话保存（与图片同一机制）；切换会话时仍在跑的上传完成后并入那份草稿。
+const shared = ref([]) // [{ key, sid, name, size, path, status: 'uploading'|'done'|'error', progress, error }]
+const sfDoneKey = computed(() => JSON.stringify(shared.value.filter((s) => s.status === 'done').map((s) => s.path)))
+const sharedDone = computed(() => shared.value.filter((s) => s.status === 'done' && s.path))
+const sfUploading = computed(() => shared.value.some((s) => s.status === 'uploading'))
+const sfFailedCount = computed(() => shared.value.filter((s) => s.status === 'error').length)
+// 只有人在面板里说话的对话能上传（spec §4.3）：普通对话、值守会话与团队群会话；
+// 任务、接入（ext_source 非空）、A2A 对话与远程 A2A Agent 会话不行。
+const uploadAllowed = computed(() => {
+  const s = session.value
+  if (!s) return false
+  if (isTeam.value) return true
+  if (s.ext_source) return false
+  // 远程 A2A Agent 的会话只收文字（ADR 0149），不给上传入口
+  const info = agentOptions.value.find((a) => a.name === (s.agent || ''))
+  return info?.source !== 'remote'
+})
+
+/** 开一个共享文件上传：立即出现在胶囊区，进度/状态随请求更新。 */
+function startShared(file) {
+  const sid = props.id || ''
+  const item = reactive({ key: ++imageSeq, sid, name: file.name || '', size: file.size || 0, path: '',
+    status: 'uploading', progress: 0, error: '', detached: false })
+  shared.value.push(item)
+  uploadFile(`/api/sessions/${sid}/shared-files`, file, String(file?.name || ''),
+    (f) => (item.progress = f)).then((r) => {
+    if (item.removed) return
+    if (!r?.path) throw new Error('upload failed')
+    if (item.detached) {
+      // 会话已被切走：胶囊并入那个会话的草稿
+      addSharedToSavedDraft(item.sid, { path: r.path, size: r.size || item.size, name: item.name })
+      return
+    }
+    item.path = r.path
+    item.size = r.size || item.size
+    item.status = 'done'
+    item.progress = 1
+  }).catch((e) => {
+    if (item.removed) return
+    item.status = 'error'
+    // 413 用服务端 detail（带了上限）或本地文案；其它失败携带服务端 detail
+    item.error = e.status === 413 && !/上限|limit/i.test(String(e.message || ''))
+      ? t('chat.sfTooBig', { max: sharedMaxMb.value, name: item.name })
+      : String(e.message || e)
+    if (props.id === item.sid && !item.detached) composerNote.value = { text: item.error }
+  })
+}
+
+function setShared(items) {
+  for (const s of shared.value) {
+    s.removed = true
+    if (s.status === 'uploading') s.detached = true // 仍在跑：完成后并入那份草稿
+  }
+  shared.value = (items || []).map((s) => reactive({
+    key: ++imageSeq, sid: props.id || '', name: s.name || s.path.split('/').pop(), size: s.size || 0,
+    path: s.path, status: 'done', progress: 1, error: '',
+  }))
+}
+
+/** 点 ×：只从这条消息移除，文件留在共享目录（没有删除接口，§4.3）。 */
+function removeShared(item) {
+  item.removed = true
+  shared.value = shared.value.filter((x) => x !== item)
+}
+
+// 预览层（SharedFilePreview.vue）触发：回复链接、上传胶囊与用户消息胶囊共用一份。
+const preview = ref(null) // { shareId, path, size } | null
+const publicUrl = ref('')
+const sharedMaxMb = ref(50) // shared_upload_max_mb 的提示用值；服务端为准
+async function loadPublicUrl() {
+  if (publicUrl.value) return
+  try {
+    const s = await api.get('/settings')
+    publicUrl.value = String(s.public_url || '')
+    sharedMaxMb.value = Number(s.shared_upload_max_mb) || 50
+  } catch {}
+}
+function openSharedPreview(path, size = 0) {
+  const shareId = session.value?.share_id || ''
+  if (!shareId) return
+  loadPublicUrl()
+  preview.value = { shareId, path, size }
+}
+function closeSharedPreview() {
+  preview.value = null
+  nextTick(() => lastSharedTrigger.value?.focus?.()) // 焦点回触发链接（§6.3）
+}
+let lastSharedTrigger = null
+function noteSharedTrigger(e) {
+  lastSharedTrigger = e?.currentTarget || null
+}
+
 // Shrink (images.js) and upload one image, updating its thumbnail as it goes.
 async function startImage(file) {
   const item = reactive({ key: ++imageSeq, sid: props.id || '', id: '', width: 0, height: 0, url: '',
@@ -1762,92 +1871,46 @@ async function startImage(file) {
   }
 }
 
-// Pasted, dropped or picked items. With the image switch on an image goes through
-// the image branch; every other file becomes a file reference uploaded right away
-// (spec 0103). With the switch off an image becomes a file reference too: nothing
-// is held back for a later switch-on, and the note just says so. Folders get a
-// clear "not supported" note instead of failing silently.
+// Pasted, dropped or picked items (票 11，ux-review M4)：图片一律走附件（现有
+// /api/attachments 流程，发送闸门另有 vision 提示）；其它文件一律先上传到会话
+// 共享目录（不再新插入 [文件 path] 引用）；SVG/HEIC 仍拒；文件夹拒绝并提示。
 function addFiles(files, dirs = []) {
   if (!session.value) return
   const notes = []
-  // A folder cannot become a reference in the browser tab: no local path for it ever
-  // reaches the page and POST /api/files takes single files (spec 0103).
   let dirCount = dirs.length
-  for (const f of files) if (classifyFile(f) === 'dir') dirCount++
+  for (const f of files) if (routeUpload(f) === 'dir') dirCount++
   if (dirCount > 0) notes.push(t('chat.folderDrop'))
   if (!files.length) {
     composerNote.value = notes.length ? { text: notes.join(' ') } : null
     return
   }
-  const vision = visionOn.value
-  let asFile = false
   let room = MAX_IMAGES - attached.value.length
   for (const file of files) {
-    const kind = classifyFile(file)
-    const { route, asFile: off } = routeFile(kind, vision)
-    if (route === 'refused') notes.push(t(kind === 'heic' ? 'chat.imageHeic' : 'chat.imageSvg'))
-    else if (route === 'dir') {} // folders were noted above, once for the whole drop
-    else if (route === 'file') {
-      if (startFileRef(file)) { if (off) asFile = true }
-      else notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
-    } else if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
-    else {
-      room--
-      startImage(file)
-    }
+    const route = routeUpload(file)
+    if (route === 'dir') {} // folders were noted above, once for the whole drop
+    else if (route === 'heic' || route === 'svg') notes.push(t(route === 'heic' ? 'chat.imageHeic' : 'chat.imageSvg'))
+    else if (!uploadAllowed.value) notes.push(t('chat.sfNotAllowed')) // 任务/接入/A2A 对话/远程会话不收文件
+    else if (route === 'image') {
+      if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
+      else {
+        room--
+        startImage(file)
+      }
+    } else startShared(file) // 其余一律共享文件，浏览器与桌面版一致
   }
-  if (asFile) notes.push(t('chat.imageAsFile'))
   composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
 }
 
-// -- file references (spec 0103) -------------------------------------------------------
-// The upload of a dropped or pasted non-image file starts at once; when it succeeds,
-// its `[文件 path]` token joins the draft text — the chips above the editor are parsed
-// from that text, so drafts and restore keep them with no new stored form. An upload
-// still running holds one slot of the cap meanwhile.
+// -- file references（旧草稿兼容，票 11 / ux-review M4）----------------------------------
+// 非图片不再新插入 `[文件 path]` 引用（一律上传为共享文件）；但旧草稿里已有的
+// 引用保留解析、显示与发送兼容（走原 file refs 路径），/api/files 接口保留。
 const fileRefs = computed(() => parseFileRefs(draft.value)) // what the chip strip shows
-let refUploads = 0 // uploads in flight; they count against the cap while they run
-
-function startFileRef(file) {
-  if (parseFileRefs(draft.value).length + refUploads >= MAX_FILE_REFS) return false
-  const sid = props.id || ''
-  refUploads++
-  uploadFileRef(file, sid).finally(() => { refUploads-- })
-  return true
-}
-
-/** The draft text with one more reference at the end — unless it already carries that
- *  path: content-addressed storage makes the same file twice one reference. */
-function withRef(text, path) {
-  const s = String(text || '')
-  if (parseFileRefs(s).some((r) => r.path === path)) return s
-  return insertFileRef(s, path)
-}
-
-async function uploadFileRef(file, sid) {
-  try {
-    // The endpoint takes the session as a query parameter too (ticket 01), so the
-    // shared multipart uploader works unchanged; it resolves to { id, path, name, bytes }.
-    const r = await uploadFile('/api/files?session_id=' + encodeURIComponent(sid), file, String(file?.name || ''))
-    if (!r?.path) throw new Error('upload failed')
-    if (props.id === sid) draft.value = withRef(draft.value, r.path) // still on that session
-    else {
-      // the session was left while the upload ran: the reference joins its stored draft
-      const d = savedDraft(sid)
-      if (parseFileRefs(d.text).length < MAX_FILE_REFS) saveDraft(sid, withRef(d.text, r.path))
-    }
-  } catch (e) {
-    // 413 is the endpoint's own size limit; anything else carries the server's detail.
-    composerNote.value = { text: e.status === 413 ? t('chat.fileTooBig') : String(e.message || e) }
-  }
-}
 
 function removeRefChip(i) {
   draft.value = removeFileRef(draft.value, i) // the watch on `draft` saves the new text
 }
 
-// "Add images" in the + menu opens the file chooser; with the switch off the
-// picked images are added as file references like any dropped one (spec 0103).
+// 「上传图片或文件」（票 11）：文件选择器不再限制类型，可多选；分流在 addFiles。
 function pickImages() {
   menu.value = ''
   filePicker.value?.click()
@@ -1942,29 +2005,31 @@ function finishDesktopDrop(paths) {
   addRefPaths(paths, wait.files)
 }
 
-/** References for the paths the desktop window handed over: the originals, never
- *  uploaded. An image goes on as an attachment only when the switch is on — then
- *  the matching File of the drop is shrunk and uploaded as in a browser tab; with
- *  the switch off it becomes a reference too, like any other file. */
+/** 票 11（ux-review M4，已钉）：桌面版拖入与浏览器一致——非图片也上传为共享文件
+ *  （超过上限 413 明示、不静默复制，不再用本机路径引用）；图片仍作为附件上传
+ *  （发送闸门另有 vision 提示）；读不到内容的文件明示失败，不静默复制。 */
 function addRefPaths(paths, files) {
   if (!session.value) return
   const notes = []
-  let asFile = false
+  let room = MAX_IMAGES - attached.value.length
   for (const path of paths) {
     const kind = classifyPath(path)
     if (kind === 'heic') notes.push(t('chat.imageHeic'))
     else if (kind === 'svg') notes.push(t('chat.imageSvg'))
-    else if (kind === 'image' && visionOn.value) {
+    else if (!uploadAllowed.value) notes.push(t('chat.sfNotAllowed'))
+    else if (kind === 'image') {
+      if (room <= 0) { notes.push(t('chat.imageMax', { n: MAX_IMAGES })); continue }
       const file = files.find((f) => f && f.name === path.split(/[\\/]/).pop())
-      if (file) startImage(file) // the picture as pixels: an upload, a path tells the model nothing it can look at
-      else draft.value = withRef(draft.value, path) // no matching file: the path still tells the model where it is
-    } else if (parseFileRefs(draft.value).length >= MAX_FILE_REFS) notes.push(t('chat.fileMax', { n: MAX_FILE_REFS }))
-    else {
-      draft.value = withRef(draft.value, path)
-      if (kind === 'image') asFile = true // the switch is off: say the image went in as a path
+      if (file) {
+        room--
+        startImage(file) // the picture as pixels: an upload, a path tells the model nothing it can look at
+      } else notes.push(t('chat.sfUnreadable', { name: path.split(/[\\/]/).pop() }))
+    } else {
+      const file = files.find((f) => f && f.name === path.split(/[\\/]/).pop())
+      if (file) startShared(file)
+      else notes.push(t('chat.sfUnreadable', { name: path.split(/[\\/]/).pop() }))
     }
   }
-  if (asFile) notes.push(t('chat.imageAsFile'))
   composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
 }
 // A file dropped beside the composer must not make the page (or the desktop
@@ -2215,7 +2280,7 @@ async function retryAsrDownload() {
   showVoiceNote()
 }
 
-watch([draft, doneKey], () => saveDraft(props.id || '', draft.value, doneImages())) // every keystroke lands in storage
+watch([draft, doneKey, sfDoneKey], () => saveDraft(props.id || '', draft.value, doneImages(), sharedDone.value)) // every keystroke lands in storage
 let activeSid = '' // the session the editor's text belongs to, for saving on switch
 
 async function loadSession() {
@@ -2307,7 +2372,7 @@ async function open() {
   teamMembers.value = []
   teamError.value = ''
   saveCurrentScroll() // the outgoing session's position, before it is dropped
-  saveDraft(activeSid, draft.value, doneImages()) // the outgoing session's unsent text and images
+  saveDraft(activeSid, draft.value, doneImages(), sharedDone.value) // the outgoing session's unsent text, images and shared files
   activeSid = props.id || ''
   composerNote.value = null
   pendingRestore.value = ''
@@ -2330,11 +2395,13 @@ async function open() {
     }
     draft.value = savedDraft('').text // the empty state has a draft of its own
     setAttached([])
+    setShared([])
     return
   }
-  const saved = savedDraft(props.id) // this session's unsent text and images, if any
+  const saved = savedDraft(props.id) // this session's unsent text, images and shared files, if any
   draft.value = saved.text
   setAttached(saved.images)
+  setShared(saved.shared)
   rememberSession(props.id)
   if (unreadDone.value.has(props.id)) { // opened: it has been read now
     unreadDone.value.delete(props.id)
@@ -2509,8 +2576,9 @@ onUnmounted(() => {
   recorder?.close() // 录音中离开：关掉麦克风，录音丢弃
   recorder = null
   saveCurrentScroll()
-  saveDraft(props.id || '', draft.value, doneImages()) // leaving the tab: the text and images stay with the session
+  saveDraft(props.id || '', draft.value, doneImages(), sharedDone.value) // leaving the tab: text, images and shared files stay with the session
   setAttached([])
+  setShared([])
   stopStream()
   stopTeamStream()
   stopMemberContext()
@@ -2649,7 +2717,8 @@ function imageNote(text, images) {
 async function send(text = draft.value.trim()) {
   if (voice.phase) return // 录音、识别期间不发
   const images = attached.value
-  if (!text && !images.length) return
+  const sfs = sharedDone.value // 发送用的共享文件：error 胶囊不随消息发出（ux-review H2）
+  if (!text && !images.length && !sfs.length) return
   if (isTeam.value && images.length) {
     composerNote.value = { text: t('chat.teamImagesHint') }
     return // 群时间线这版只存文字，不把图片悄悄丢掉
@@ -2665,6 +2734,26 @@ async function send(text = draft.value.trim()) {
       return
     }
   }
+  // 共享文件闸门（ux-review H2，已钉）：上传中拦发送；有 error 胶囊拦发送并提示
+  // 点 × 移除（不提供「继续发不含失败文件」分支，服务端对不存在路径仍 400/404 兑底）；
+  // 带文件必须有文字；/compact 不能带文件。
+  const sfBlock = sfSendBlock(shared.value, text, COMPACT.test(text))
+  if (sfBlock === 'uploading') {
+    composerNote.value = { text: t('chat.sfUploading') }
+    return
+  }
+  if (typeof sfBlock === 'number') {
+    composerNote.value = { text: t('chat.sfFailed', { n: sfBlock }) }
+    return
+  }
+  if (sfBlock === 'needText') {
+    composerNote.value = { text: t('chat.sfNeedsText') }
+    return
+  }
+  if (sfBlock === 'compact') {
+    composerNote.value = { text: t('chat.sfCompact') }
+    return
+  }
   await loadChoices()
   const blocked = checkPinned() || (images.length ? checkVision() : '')
   if (blocked) {
@@ -2673,6 +2762,7 @@ async function send(text = draft.value.trim()) {
   }
   draft.value = ''
   attached.value = []
+  shared.value = []
   try {
     const command = COMPACT.exec(text)
     let sent
@@ -2680,6 +2770,7 @@ async function send(text = draft.value.trim()) {
     else {
       const body = { text }
       if (images.length) body.attachments = images.map((a) => a.id)
+      if (sfs.length) body.shared_files = sfPaths(sfs)
       sent = await api.post(`/sessions/${props.id}/messages`, body)
     }
     rememberClientTask(sent.task_id, props.id)
@@ -2693,6 +2784,7 @@ async function send(text = draft.value.trim()) {
   } catch (e) {
     draft.value = text
     attached.value = [...images, ...attached.value]
+    shared.value = [...sfs, ...shared.value] // 发送失败：文字与胶囊都保留（同图片）
     error.value = e.message
   }
 }
@@ -3125,12 +3217,10 @@ async function confirmPurge() {
             <div class="conv-head-text">
               <div class="row" style="flex-wrap: nowrap; align-items: center">
                 <strong class="ellipsis">{{ headerTitle }}</strong>
-                <!-- 成员详情标题已是成员名，胶囊只在该 agent 不可用时用来提示 -->
-                <span v-if="session.agent && (!isMember || agentBroken)" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle"><span class="nm">{{ agentLabel }}</span></span>
-                <span v-if="agentInfo && agentInfo.computer" class="pc-chip"
-                      :class="{ offline: agentInfo.computer.status === 'offline' || agentInfo.computer.status === 'unauthorized', missing: !agentInfo.computer.exists || agentInfo.computer.status === 'missing' || agentInfo.computer.status === 'disabled' }"
-                      :title="t('chat.computer') + '：' + agentInfo.computer.name + '（' + agentInfo.computer.id + '）'">
-                  <UiIcon name="monitor" :size="12" /> {{ agentInfo.computer.name }}
+                <!-- 成员详情标题已是成员名，胶囊只在该 agent 不可用（或要显示运行电脑）时用来提示 -->
+                <span v-if="session.agent && (!isMember || agentBroken || (agentInfo && agentInfo.computer))" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle">
+                  <span class="nm">{{ agentLabel }}</span>
+                  <span v-if="agentInfo && agentInfo.computer" class="pc-ico" :class="{ bad: pcBad(agentInfo.computer) }" :title="pcTitle(agentInfo.computer)"><UiIcon name="monitor" :size="12" /></span>
                 </span>
                 <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
               </div>
@@ -3149,14 +3239,10 @@ async function confirmPurge() {
              :href="'#/chat/' + m.session_id" :title="t('chat.teamOpenChat')">
             <span class="agent-chip">
               <span class="nm">{{ m.icon }} {{ m.name }}</span>
+              <span v-if="m.computer" class="pc-ico" :class="{ bad: pcBad(m.computer) }" :title="pcTitle(m.computer)"><UiIcon name="monitor" :size="11" /></span>
               <span v-if="m.state === 'running'" class="team-dot run" :title="t('chat.teamProcessing')"></span>
               <span v-else-if="m.state === 'queued'" class="team-dot idle" :title="t('chat.teamPendingQueued')"></span>
             </span>
-            <span v-if="m.computer" class="pc-chip" :class="{ offline: m.computer.status === 'offline', missing: !m.computer.exists || m.computer.status === 'missing' || m.computer.status === 'disabled' }"
-                  :title="t('chat.computer') + '：' + m.computer.name + '（' + m.computer.id + '）'">
-              <UiIcon name="monitor" :size="11" /> {{ m.computer.name }}
-            </span>
-
           </a>
         </div>
 
@@ -3189,11 +3275,13 @@ async function confirmPurge() {
                 <!-- 成员回复与成员位置的错误气泡都署名；发言人也可直接进该成员的会话（票 07） -->
                 <template v-else>
                   <div class="team-speaker">
-                    <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ row.icon }} {{ row.name }}</span></a>
-                    <span v-else class="agent-chip" :title="row.name"><span class="nm">{{ row.icon }} {{ row.name }}</span></span>
-                    <span v-if="row.computer" class="pc-chip" :class="{ offline: row.computer.status === 'offline', missing: !row.computer.exists || row.computer.status === 'missing' || row.computer.status === 'disabled' }"
-                          :title="t('chat.computer') + '：' + row.computer.name + '（' + row.computer.id + '）'">
-                      <UiIcon name="monitor" :size="11" /> {{ row.computer.name }}
+                    <a v-if="row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + row.session_id" :title="t('chat.teamOpenChat')">
+                      <span class="nm">{{ row.icon }} {{ row.name }}</span>
+                      <span v-if="row.computer" class="pc-ico" :class="{ bad: pcBad(row.computer) }" :title="pcTitle(row.computer)"><UiIcon name="monitor" :size="11" /></span>
+                    </a>
+                    <span v-else class="agent-chip" :title="row.name">
+                      <span class="nm">{{ row.icon }} {{ row.name }}</span>
+                      <span v-if="row.computer" class="pc-ico" :class="{ bad: pcBad(row.computer) }" :title="pcTitle(row.computer)"><UiIcon name="monitor" :size="11" /></span>
                     </span>
                   </div>
                   <!-- 提示行（ADR 0125）：统一左对齐卡片；终态带状态徽标，进度提示为中性信息 -->
@@ -3217,9 +3305,14 @@ async function confirmPurge() {
                    气泡里尾巴有字显示最后一段（带光标）、没字退回思考中打字机；回复气泡一出现就随数据消失 -->
               <div v-for="run in teamRunRows" :key="'run' + run.key" class="team-row team-run-row">
                 <div class="team-speaker">
-                  <a v-if="run.runner && run.runner.session_id" class="agent-chip team-member-link" :href="'#/chat/' + run.runner.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ run.runner.icon }} {{ run.runner.name }}</span></a>
-                  <span v-else class="agent-chip"><span class="nm">…</span></span>
-                  <span v-if="run.runner && run.runner.computer" class="pc-chip" :title="t('chat.computer') + '：' + run.runner.computer.name"><UiIcon name="monitor" :size="11" /> {{ run.runner.computer.name }}</span>
+                  <a v-if="run.runner && run.runner.session_id" class="agent-chip team-member-link" :href="'#/chat/' + run.runner.session_id" :title="t('chat.teamOpenChat')">
+                    <span class="nm">{{ run.runner.icon }} {{ run.runner.name }}</span>
+                    <span v-if="run.runner.computer" class="pc-ico" :class="{ bad: pcBad(run.runner.computer) }" :title="pcTitle(run.runner.computer)"><UiIcon name="monitor" :size="11" /></span>
+                  </a>
+                  <span v-else class="agent-chip">
+                    <span class="nm">…</span>
+                    <span v-if="run.runner && run.runner.computer" class="pc-ico" :class="{ bad: pcBad(run.runner.computer) }" :title="pcTitle(run.runner.computer)"><UiIcon name="monitor" :size="11" /></span>
+                  </span>
                   <span class="badge working"><i></i><i></i><i></i></span>
                 </div>
                 <div class="bubble assistant">
@@ -3241,18 +3334,21 @@ async function confirmPurge() {
             <template v-else>
               <p v-if="!memberTimelineView.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
               <template v-for="item in memberTimelineView" :key="item.key">
-                <ChatTurn v-if="item.kind === 'turn'" :turn="item.turn" :live="live" :mentions="mentionMap" @diff="openDiff" />
+                <ChatTurn v-if="item.kind === 'turn'" :turn="item.turn" :live="live" :mentions="mentionMap"
+                          :share-id="session?.share_id || ''" @diff="openDiff" @shared="(p) => openSharedPreview(p)" />
                 <div v-else class="team-row" :class="['team-' + item.row.kind, { 'team-cancelled': item.row.cancelled }]">
                   <template v-if="item.row.kind === 'user'">
                     <div class="bubble user"><MarkdownView :text="item.row.text" :mentions="mentionMap" /></div>
                   </template>
                   <template v-else>
                     <div class="team-speaker">
-                      <a v-if="item.row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + item.row.session_id" :title="t('chat.teamOpenChat')"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></a>
-                      <span v-else class="agent-chip" :title="item.row.name"><span class="nm">{{ item.row.icon }} {{ item.row.name }}</span></span>
-                      <span v-if="item.row.computer" class="pc-chip" :class="{ offline: item.row.computer.status === 'offline', missing: !item.row.computer.exists || item.row.computer.status === 'missing' }"
-                            :title="t('chat.computer') + '：' + item.row.computer.name">
-                        <UiIcon name="monitor" :size="11" /> {{ item.row.computer.name }}
+                      <a v-if="item.row.session_id" class="agent-chip team-member-link" :href="'#/chat/' + item.row.session_id" :title="t('chat.teamOpenChat')">
+                        <span class="nm">{{ item.row.icon }} {{ item.row.name }}</span>
+                        <span v-if="item.row.computer" class="pc-ico" :class="{ bad: pcBad(item.row.computer) }" :title="pcTitle(item.row.computer)"><UiIcon name="monitor" :size="11" /></span>
+                      </a>
+                      <span v-else class="agent-chip" :title="item.row.name">
+                        <span class="nm">{{ item.row.icon }} {{ item.row.name }}</span>
+                        <span v-if="item.row.computer" class="pc-ico" :class="{ bad: pcBad(item.row.computer) }" :title="pcTitle(item.row.computer)"><UiIcon name="monitor" :size="11" /></span>
                       </span>
                     </div>
                     <div v-if="item.row.kind === 'notice'" class="bubble team-notice-bubble"
@@ -3278,7 +3374,8 @@ async function confirmPurge() {
             <div v-if="loadingHistory" class="history-loading muted"><UiIcon name="loader" :size="14" /> {{ t('common.loading') }}</div>
             <p v-if="!loadingHistory && !turns.length" class="muted" style="text-align: center; margin-top: 40px">{{ t('chat.firstMessage') }}</p>
             <template v-if="!loadingHistory">
-            <ChatTurn v-for="turn in turns" :key="turn.task.id" :turn="turn" :live="live" @diff="openDiff" />
+            <ChatTurn v-for="turn in turns" :key="turn.task.id" :turn="turn" :live="live"
+                      :share-id="session?.share_id || ''" @diff="openDiff" @shared="(p) => openSharedPreview(p)" />
             </template>
           </template>
         </div>
@@ -3326,7 +3423,8 @@ async function confirmPurge() {
               <button type="button" class="attach-x" :title="t('chat.imageRemove')" @click="removeImage(a)">×</button>
             </div>
           </div>
-          <!-- File references (spec 0103): parsed from the [文件 path] tokens in the draft text -->
+          <!-- File references（旧草稿兼容，票 11）：旧草稿里的 [文件 path] 仍解析与显示，
+               输入框不再新插入；新上传的非图片文件在下面的共享文件胶囊区 -->
           <div v-if="fileRefs.length" class="ref-strip">
             <span v-for="(r, i) in fileRefs" :key="'ref' + i" class="ref-chip" :title="r.path">
               <span class="ref-ico"><UiIcon name="file-text" :size="13" /></span>
@@ -3334,6 +3432,18 @@ async function confirmPurge() {
               <button type="button" class="ref-x" :title="t('chat.imageRemove')" @click="removeRefChip(i)">×</button>
             </span>
           </div>
+          <!-- 共享文件胶囊（票 11）：先上传到会话共享目录，发送时随 shared_files 带上；
+               点 × 只是不随这条消息发出，文件留在共享目录 -->
+          <div v-if="shared.length" class="sf-strip">
+            <span v-for="s in shared" :key="s.key" class="sf-chip" :class="s.status" :title="s.error || `${s.name} · ${fmtBytes(s.size)}`">
+              <span class="ref-ico"><UiIcon v-if="s.status === 'error'" name="alert" :size="13" /><UiIcon v-else name="file-text" :size="13" /></span>
+              <span class="ref-name">{{ s.name }}</span>
+              <span class="small muted">{{ s.status === 'uploading' ? Math.round(s.progress * 100) + '%' : fmtBytes(s.size) }}</span>
+              <button type="button" class="ref-x" :title="t('chat.sfRemove')" @click="removeShared(s)">×</button>
+              <span v-if="s.status === 'uploading'" class="sf-chip-bar"><span :style="{ width: Math.round(s.progress * 100) + '%' }"></span></span>
+            </span>
+          </div>
+          <p v-if="shared.length && !draft.trim() && !sfUploading && !sfFailedCount" class="hint sf-need-text">{{ t('chat.sfNeedsText') }}</p>
           <div class="editor-wrap">
             <textarea ref="editor" v-model="draft" rows="3" :placeholder="editorPlaceholder" :readonly="!!voice.phase" @keydown="onKey" @keyup="onEditorKeyUp" @paste="onPaste"></textarea>
             <div v-if="completionOpen" ref="skillMenu" class="skill-menu" role="listbox">
@@ -3369,7 +3479,7 @@ async function confirmPurge() {
               </template>
             </div>
           </div>
-          <input ref="filePicker" type="file" accept="image/*" multiple hidden @change="onPicked" />
+          <input ref="filePicker" type="file" multiple hidden @change="onPicked" />
           <div class="composer-row">
             <div ref="menuBox" class="plus" @keydown.esc.stop="menu = ''">
               <button type="button" class="ghost plus-btn" :class="{ open: menu }" :title="t('chat.more')"
@@ -3455,10 +3565,10 @@ async function confirmPurge() {
             </div>
             <!-- agent 胶囊（spec 0116）：始终在模型下拉左边，主 agent 时灰态，点开与 @ 同一份列表 -->
             <div v-if="!isTeam" ref="agentSlot" class="agent-slot">
-              <span v-if="agentInfo && agentInfo.computer" class="pc-chip" :title="t('chat.computer') + '：' + agentInfo.computer.name"><UiIcon name="monitor" :size="11" /> {{ agentInfo.computer.name }}</span>
               <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
                       aria-haspopup="menu" :aria-expanded="agentMenu" @click="openAgentMenu">
                 <span class="nm">{{ agentLabel }}</span>
+                <span v-if="agentInfo && agentInfo.computer" class="pc-ico" :class="{ bad: pcBad(agentInfo.computer) }" :title="pcTitle(agentInfo.computer)"><UiIcon name="monitor" :size="12" /></span>
               </button>
               <div v-if="agentMenu" class="plus-menu agent-menu" :class="agentMenuPlacement" :style="agentMenuStyle" role="menu">
                 <button v-for="a in agentOptions" :key="a.name" type="button" role="menuitem" class="plus-item"
@@ -3500,7 +3610,8 @@ async function confirmPurge() {
             <!-- 停止按钮和普通对话一样放在输入框下方这一行（群聊停掉全群在跑/排队的成员轮） -->
             <button v-if="busy || (isTeam && teamBusy)" type="button" class="danger"
                     :title="isTeam ? t('chat.teamStopHint') : ''" @click="stop">{{ t('chat.stop') }}</button>
-            <button type="submit" :disabled="!draft.trim() && !attached.length">{{ busy ? t('chat.queueSend') : t('chat.send') }}</button>
+            <button type="submit" :disabled="(!draft.trim() && !attached.length) || (sharedDone.length && !draft.trim())"
+                    :title="sharedDone.length && !draft.trim() ? t('chat.sfNeedsText') : ''">{{ busy ? t('chat.queueSend') : t('chat.send') }}</button>
           </div>
         </form>
       </template>
@@ -3792,7 +3903,7 @@ async function confirmPurge() {
                 <dt>{{ t('chat.actModels') }}</dt><dd :title="(row.models || []).join(' → ')">{{ modelsText(row.models) }}</dd>
                 <dt>{{ t('chat.actStarted') }}</dt><dd>{{ fmtClock(row.started_at || row.created_at) }} · {{ actMeta(row) }}</dd>
               </dl>
-              <a :href="'#/tasks/' + row.id" class="small">{{ t('chat.actTrace') }} ▸</a>
+              <a :href="'#/agents/tasks/' + row.id" class="small">{{ t('chat.actTrace') }} ▸</a>
             </template>
           </div>
         </div>
@@ -4034,4 +4145,7 @@ async function confirmPurge() {
   <TeamTraceModal :row="traceRow" :turn="traceTurn" :status="traceStatus" :error="traceError" :live="live"
                   :mentions="mentionMap" @close="closeTeamTrace" @retry="loadTeamTrace(traceRow?.task_id)" @diff="openDiff" />
   <DiffModal :call="diffCall" @close="closeDiff" />
+  <!-- 共享文件预览层（票 11）：回复链接、上传胶囊与用户消息胶囊共用一份 -->
+  <SharedFilePreview v-if="preview" :share-id="preview.shareId" :path="preview.path" :size="preview.size"
+                     :public-url="publicUrl" @close="closeSharedPreview" />
 </template>

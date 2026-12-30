@@ -9,6 +9,7 @@ import { t } from '../i18n'
 import { fmtContext, fmtDuration, fmtSpeed, fmtStamp, groupModelEvents, modelSwitchSummary, prettyArgs, taskDuration, turnText } from '../util'
 import { mergedEntries } from '../team'
 import { taskImages } from '../images'
+import { fmtBytes, pathFromHref, sharedLinkMap } from '../sharedRefs'
 import { onReplyMenu } from '../copyMenu'
 import ImageThumb from './ImageThumb.vue'
 import LiveTail from './LiveTail.vue'
@@ -22,12 +23,49 @@ const props = defineProps({
   turn: Object, // { task, rows, running }
   live: Object, // the chat's streamed-text store, passed through to LiveTail
   mentions: { type: Object, default: null }, // 群里 @ 点名的渲染表（mentionLookup），透传给气泡与 LiveTail
+  // 会话的共享 id（票 11）：空串时回复里的路径保持纯文字（请求没带有效令牌时
+  // 服务端也不给共享 id）。非空时按 task.shared_files 把回复里的出现画成链接。
+  shareId: { type: String, default: '' },
 })
-const emit = defineEmits(['diff'])
+const emit = defineEmits(['diff', 'shared'])
 
 const groups = computed(() => groupModelEvents(props.turn.rows))
 // The images the message carries (ADR 0053), in the order they were added.
 const images = computed(() => taskImages(props.turn.task))
+// 本轮回复里的共享文件链接映射（票 11）：shared_files 是后端定稿时认出的相对
+// 路径集合；映射表交给 MarkdownView，点击由 onSharedClick 拦下开预览层。
+const sharedFiles = computed(() => {
+  let raw = props.turn.task?.shared_files
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw) } catch { raw = [] }
+  }
+  return Array.isArray(raw) ? raw.filter((x) => typeof x === 'string' && x) : []
+})
+const sharedLinks = computed(() => sharedLinkMap(sharedFiles.value, props.shareId))
+// 用户消息带的上传文件（§4.3）：[{path, size}]，画在气泡顶部，可点开预览层。
+const uploads = computed(() => {
+  let raw = props.turn.task?.uploads
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw) } catch { raw = [] }
+  }
+  return Array.isArray(raw) ? raw.filter((u) => u && typeof u.path === 'string' && u.path) : []
+})
+
+// 回复里的共享文件链接/用户气泡的上传胶囊：拦下点击开预览层，不在本页跳转。
+// 预览层由 Chat.vue 挂载（多层共用一份），这里只把相对路径发出去。
+function onSharedClick(e, path) {
+  if (path) {
+    emit('shared', path)
+    return
+  }
+  const a = e.target.closest?.('a')
+  if (!a) return
+  const href = a.getAttribute('href') || ''
+  if (!href.startsWith('/shared/')) return
+  e.preventDefault()
+  const p = pathFromHref(href)
+  if (p) emit('shared', p)
+}
 
 // A tool call's arguments and output are rendered when its fold is first
 // opened and kept after that (ADR 0048): most are never opened, and a long
@@ -43,6 +81,9 @@ const doneDuration = (task) => taskDuration(task, (task.finished_at || 0) * 1000
 // 合并轮（ADR 0138）：用户气泡按 task.merged_from 拆成 N 条子行分别渲染，
 // 不把 <queued-messages> 内部标记露给用户；缺失或坏数据回退为 instruction 原文。
 const merged = computed(() => mergedEntries(props.turn.task))
+// 运行电脑（2026-12-30）：不再单独显示电脑胶囊，塞进 agent 名字胶囊里，名字后、状态点前。
+const pcBad = (c) => !!c && (!c.exists || ['offline', 'unauthorized', 'missing', 'disabled', 'incompatible', 'error'].includes(c.status))
+const pcTitle = (c) => t('chat.computer') + '：' + c.name + (c.id ? '（' + c.id + '）' : '')
 const MERGED_SOURCES = { panel: 'mergedSource.panel', schedule: 'mergedSource.schedule', delivery: 'mergedSource.delivery' }
 const mergedSource = (caller) => (MERGED_SOURCES[caller] ? t(MERGED_SOURCES[caller]) : caller)
 </script>
@@ -52,6 +93,15 @@ const mergedSource = (caller) => (MERGED_SOURCES[caller] ? t(MERGED_SOURCES[call
     <div class="bubble user">
       <div v-if="images.length" class="thumbs">
         <ImageThumb v-for="(im, i) in images" :key="i + im.id" v-bind="im" />
+      </div>
+      <!-- 用户消息带的上传文件（票 11）：不可编辑的小胶囊，share_id 有才能点开预览 -->
+      <div v-if="uploads.length" class="sf-strip">
+        <button v-for="(u, i) in uploads" :key="i + u.path" type="button" class="sf-chip" :disabled="!shareId"
+                :title="shareId ? `${t('shared.previewTitle')} ${u.path}` : u.path" @click="onSharedClick(null, u.path)">
+          <span class="ref-ico"><UiIcon name="file-text" :size="13" /></span>
+          <span class="ref-name">{{ u.path.split('/').pop() }}</span>
+          <span v-if="u.size" class="small muted">{{ fmtBytes(u.size) }}</span>
+        </button>
       </div>
       <template v-if="merged">
         <div v-for="e in merged" :key="e.index" class="merged-item">
@@ -65,13 +115,12 @@ const mergedSource = (caller) => (MERGED_SOURCES[caller] ? t(MERGED_SOURCES[call
       <MarkdownView v-else :text="turnText(turn.task)" :mentions="mentions" />
     </div>
     <div class="trace">
-      <!-- 本轮跑在哪个 agent 下（ADR 0116）：主 agent 是空串，不显示 -->
+      <!-- 本轮跑在哪个 agent 下（ADR 0116）：主 agent 是空串，只在跑在电脑上时显示通用 Agent；
+           运行电脑并入 agent 胶囊，名字后、状态点前，不再拆成第二颗胶囊 -->
       <div v-if="turn.task.agent || turn.task.computer" class="turn-agent">
-        <span v-if="turn.task.agent" class="agent-chip" :title="turn.task.agent"><span class="nm">{{ turn.task.agent }}</span></span>
-        <span v-if="turn.task.computer" class="pc-chip"
-              :class="{ offline: turn.task.computer.status === 'offline' || turn.task.computer.status === 'unauthorized', missing: !turn.task.computer.exists || turn.task.computer.status === 'missing' }"
-              :title="t('chat.computer') + '：' + turn.task.computer.name + '（' + turn.task.computer.id + '）'">
-          <UiIcon name="monitor" :size="12" /> {{ turn.task.computer.name }}
+        <span class="agent-chip" :title="turn.task.agent || t('chat.agentMain')">
+          <span class="nm">{{ turn.task.agent || ('🤖 ' + t('chat.agentMain')) }}</span>
+          <span v-if="turn.task.computer" class="pc-ico" :class="{ bad: pcBad(turn.task.computer) }" :title="pcTitle(turn.task.computer)"><UiIcon name="monitor" :size="12" /></span>
         </span>
       </div>
       <template v-for="ev in groups" :key="ev.id">
@@ -124,7 +173,7 @@ const mergedSource = (caller) => (MERGED_SOURCES[caller] ? t(MERGED_SOURCES[call
             <pre>{{ ev.data.reasoning }}</pre>
           </details>
           <!-- Some models put only newlines before a tool call: no words, no bubble (as the TUI does). -->
-          <div v-if="ev.data.content?.trim()" class="bubble assistant" @contextmenu="onReplyMenu($event, () => ev.data.content)"><MarkdownView :text="ev.data.content" :mentions="mentions" /></div>
+          <div v-if="ev.data.content?.trim()" class="bubble assistant" @contextmenu="onReplyMenu($event, () => ev.data.content)" @click="onSharedClick"><MarkdownView :text="ev.data.content" :mentions="mentions" :shared-links="sharedLinks" /></div>
           <template v-for="call in ev.calls" :key="call.id">
           <details class="tool" :class="{ bad: call.result?.is_error }" @toggle="onToggle(call.id, $event)">
             <summary>

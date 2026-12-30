@@ -168,7 +168,7 @@ async function cancel() {
 </script>
 
 <template>
-  <p><a href="#/tasks">← {{ t('common.back') }}</a></p>
+  <p><a href="#/agents/tasks">← {{ t('common.back') }}</a></p>
   <p v-if="error" class="error-text">{{ error }}</p>
   <template v-if="task">
     <div class="card">

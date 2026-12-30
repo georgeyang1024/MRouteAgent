@@ -69,16 +69,30 @@ test('a draft without images is stored as plain text, as before', () => {
 test('a draft with images keeps their ids and sizes and comes back the same', () => {
   const packed = packDraft('look', [{ id: 'ab.png', width: 10, height: 20, url: 'blob:x', status: 'done' }])
   assert.deepEqual(packed, { text: 'look', images: [{ id: 'ab.png', width: 10, height: 20 }] })
-  assert.deepEqual(unpackDraft(JSON.parse(JSON.stringify(packed))), packed)
+  // 票 11：草稿多带一份共享文件胶囊（空时不写键），解包回统一的形状
+  assert.deepEqual(unpackDraft(JSON.parse(JSON.stringify(packed))), { ...packed, shared: [] })
   // images alone are a draft too
   assert.deepEqual(packDraft('', [{ id: 'c.jpg', width: 1, height: 1 }]), { text: '', images: [{ id: 'c.jpg', width: 1, height: 1 }] })
 })
 
+test('a draft with shared files keeps their paths and sizes (票 11)', () => {
+  const packed = packDraft('看看', [], [{ status: 'done', path: 'sub/report.html', size: 2048, name: 'report.html' }])
+  assert.deepEqual(packed, { text: '看看', images: [], shared: [{ path: 'sub/report.html', size: 2048, name: 'report.html' }] })
+  assert.deepEqual(unpackDraft(JSON.parse(JSON.stringify(packed))), packed)
+  // 没完成的（error/uploading）不进草稿
+  const mixed = packDraft('x', [], [
+    { status: 'uploading', path: '', name: 'a.txt' },
+    { status: 'error', path: '', name: 'b.txt' },
+    { status: 'done', path: 'ok.md', size: 3, name: 'ok.md' },
+  ])
+  assert.deepEqual(mixed, { text: 'x', images: [], shared: [{ path: 'ok.md', size: 3, name: 'ok.md' }] })
+})
+
 test('a stored draft of an older panel or a broken one unpacks safely', () => {
-  assert.deepEqual(unpackDraft('just text'), { text: 'just text', images: [] })
-  assert.deepEqual(unpackDraft(undefined), { text: '', images: [] })
+  assert.deepEqual(unpackDraft('just text'), { text: 'just text', images: [], shared: [] })
+  assert.deepEqual(unpackDraft(undefined), { text: '', images: [], shared: [] })
   assert.deepEqual(unpackDraft({ text: 5, images: [null, { id: 3 }, { id: 'ok.png' }] }),
-    { text: '', images: [{ id: 'ok.png', width: 0, height: 0 }] })
+    { text: '', images: [{ id: 'ok.png', width: 0, height: 0 }], shared: [] })
 })
 
 test('a task row lists its images, sized or not', () => {

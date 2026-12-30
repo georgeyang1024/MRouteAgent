@@ -75,7 +75,7 @@ test('a draft round-trips its references: the text keeps them, no new stored for
   assert.equal(packed, draftText)
   // what localStorage makes of it comes back with every token intact
   const back = unpackDraft(JSON.parse(JSON.stringify(packed)))
-  assert.deepEqual(back, { text: draftText, images: [] })
+  assert.deepEqual(back, { text: draftText, images: [], shared: [] })
   // and in the object form (images alongside), the text still rides along unchanged
   const packedIm = packDraft(draftText, [{ id: 'im1', width: 4, height: 3 }])
   const backIm = unpackDraft(JSON.parse(JSON.stringify(packedIm)))
