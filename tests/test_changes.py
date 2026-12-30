@@ -66,7 +66,7 @@ def test_replay_groups_records_and_reports_original(client, tmp_path):
     emit_edit(db, sid, tmp_path, "a.txt", "two", "TWO")
     emit_edit(db, sid, tmp_path, "a.txt", "TWO", "2")
     (tmp_path / "a.txt").write_text("one\n2\nthree\n", encoding="utf-8")  # 模型实际改完的盘面
-    out = client.get(f"/api/sessions/{sid}/changes").json()
+    out = client.get(f"/api/sessions/{sid}/changes/session").json()
     assert len(out["files"]) == 1
     f = out["files"][0]
     assert f["path"] == str(tmp_path / "a.txt")
@@ -82,7 +82,7 @@ def test_edit_call_with_edits_array_becomes_one_record_each(client, tmp_path):
     emit_edit(client.state.db, sid, tmp_path, "b.txt", None, None,
               edits=[{"oldText": "x", "newText": "X"}, {"oldText": "y", "newText": "Y"}])
     (tmp_path / "b.txt").write_text("X\nY\n", encoding="utf-8")
-    f = client.get(f"/api/sessions/{sid}/changes").json()["files"][0]
+    f = client.get(f"/api/sessions/{sid}/changes/session").json()["files"][0]
     assert len(f["records"]) == 2
 
 
@@ -96,14 +96,14 @@ def test_records_carry_start_lines_from_tool_results(client, tmp_path):
     db.add_event(list(db.all("SELECT id FROM tasks WHERE session_id = ?", (sid,)))[-1]["id"],
                  "tool_result", {"id": "c1", "output": "Successfully replaced 1 block(s) in x (line 2)."})
     emit_shell(db, sid, tmp_path, "true")  # 无关调用，不产生记录
-    out = client.get(f"/api/sessions/{sid}/changes").json()
+    out = client.get(f"/api/sessions/{sid}/changes/session").json()
     by_name = {Path(f["path"]).name: f for f in out["files"]}
     assert by_name["c.txt"]["records"][0]["line"] == 2
     assert out["shell_files"] == []
     # 老会话：edit 结果事件不在，line 为 None
     sid2 = new_session(client, tmp_path)
     emit_edit(client.state.db, sid2, tmp_path, "c.txt", "a", "A")
-    f2 = client.get(f"/api/sessions/{sid2}/changes").json()["files"][0]
+    f2 = client.get(f"/api/sessions/{sid2}/changes/session").json()["files"][0]
     assert f2["records"][0]["line"] is None
 
 
@@ -120,7 +120,7 @@ def test_revert_record_reverses_only_that_record(client, tmp_path):
     r = client.post(f"/api/sessions/{sid}/changes/revert-record", json={"path": str(target), "index": 1})
     assert r.status_code == 200, r.text
     assert target.read_text(encoding="utf-8") == "one\nTWO\nthree\n"
-    f = client.get(f"/api/sessions/{sid}/changes").json()["files"][0]
+    f = client.get(f"/api/sessions/{sid}/changes/session").json()["files"][0]
     assert f["records"][1]["reverted"] is True and f["records"][0]["reverted"] is False
     # 已撤回的条目再撤 → 409
     r = client.post(f"/api/sessions/{sid}/changes/revert-record", json={"path": str(target), "index": 1})
@@ -209,7 +209,7 @@ def test_revert_file_refused_when_original_unrebuildable(client, tmp_path):
     emit_edit(db, sid, tmp_path, "a.txt", "x", "y")
     emit_write(db, sid, tmp_path, "a.txt", "after\n")
     target.write_text("after\n", encoding="utf-8")
-    f = client.get(f"/api/sessions/{sid}/changes").json()["files"][0]
+    f = client.get(f"/api/sessions/{sid}/changes/session").json()["files"][0]
     assert f["status"] == "unknown"
     r = client.post(f"/api/sessions/{sid}/changes/revert-file", json={"path": str(target)})
     assert r.status_code == 409
@@ -238,7 +238,7 @@ def test_apply_writes_content_and_checks_conflict(client, tmp_path):
     assert r.status_code == 200
     assert target.read_text(encoding="utf-8") == "one\nTWO!\nthree\n"
     # 应用之后文件状态是 applied：记录成历史，可以继续编辑
-    f = client.get(f"/api/sessions/{sid}/changes").json()["files"][0]
+    f = client.get(f"/api/sessions/{sid}/changes/session").json()["files"][0]
     assert f["status"] == "applied"
     r = client.post(f"/api/sessions/{sid}/changes/apply",
                     json={"path": str(target), "content": "one\nTWO!\nthree\n and more\n"})
@@ -268,7 +268,7 @@ def test_revert_persists_immediately_and_close_logs_summary(client, tmp_path):
     r = client.post(f"/api/sessions/{sid}/changes/revert-record", json={"path": str(target), "index": 0})
     assert r.status_code == 200
     # 撤回立即入库：不收起抽屉、另起请求也看得见（跨进程状态正确）
-    f = client.get(f"/api/sessions/{sid}/changes").json()["files"][0]
+    f = client.get(f"/api/sessions/{sid}/changes/session").json()["files"][0]
     assert f["records"][0]["reverted"] is True
     r = client.post(f"/api/sessions/{sid}/changes/close", json={"reverts": [], "applies": []})
     assert r.status_code == 200
@@ -292,7 +292,7 @@ def test_shell_products_are_listed_but_unreconstructable(client, tmp_path):
     emit_shell(client.state.db, sid, tmp_path, "true > /dev/null 2>&1")
     emit_shell(client.state.db, sid, tmp_path, "rm gone.txt")
     (tmp_path / "gone.txt").unlink()
-    out = client.get(f"/api/sessions/{sid}/changes").json()
+    out = client.get(f"/api/sessions/{sid}/changes/session").json()
     assert out["files"] == []
     assert set(out["shell_files"]) == {str(tmp_path / "out.txt"), str(tmp_path / "gone.txt")}
 
@@ -313,18 +313,21 @@ def test_git_changes_lists_staged_unstaged_untracked(client, tmp_path):
     git(tmp_path, "add", "staged.txt")
     (tmp_path / "untracked.txt").write_text("u\n", encoding="utf-8")
     sid = new_session(client, tmp_path)
-    out = client.get(f"/api/sessions/{sid}/git-changes").json()
-    assert out["repo"] is True
+    out = client.get(f"/api/sessions/{sid}/changes/repository").json()
+    assert out["is_git"] is True
     by_name = {Path(f["path"]).name: f for f in out["files"]}
-    assert by_name["tracked.txt"]["staged"] is False and by_name["tracked.txt"]["diff"].count("+v2")
+    diffs = {name: client.get(f"/api/sessions/{sid}/changes/repository/diff",
+                              params={"path": f["path"]}).json()["diff"]
+             for name, f in by_name.items()}
+    assert by_name["tracked.txt"]["staged"] is False and diffs["tracked.txt"].count("+v2")
     assert by_name["staged.txt"]["staged"] is True
-    assert by_name["untracked.txt"]["untracked"] is True and by_name["untracked.txt"]["diff"].startswith("+u")
+    assert by_name["untracked.txt"]["untracked"] is True and diffs["untracked.txt"].startswith("+u")
 
 
 def test_git_changes_reports_no_repo(client, tmp_path):
     sid = new_session(client, tmp_path)
-    out = client.get(f"/api/sessions/{sid}/git-changes").json()
-    assert out == {"repo": False, "root": None, "files": []}
+    out = client.get(f"/api/sessions/{sid}/changes/repository").json()
+    assert out == {"is_git": False, "root": None, "git_error": "", "files": []}
 
 
 def test_git_changes_skips_line_ending_only_edits(client, tmp_path):
@@ -338,7 +341,7 @@ def test_git_changes_skips_line_ending_only_edits(client, tmp_path):
     (tmp_path / "real.py").write_bytes(b"x = 1\r\ny = 2\r\n")
     (tmp_path / "new.py").write_bytes(b"z = 3\r\n")
     sid = new_session(client, tmp_path)
-    out = client.get(f"/api/sessions/{sid}/git-changes").json()
+    out = client.get(f"/api/sessions/{sid}/changes/repository").json()
     names = {Path(f["path"]).name for f in out["files"]}
     assert "images.py" not in names
     assert {"real.py", "new.py"} <= names
@@ -394,8 +397,10 @@ def hunk_body(diff: str, index: int) -> list[str]:
 
 
 def git_file(client, sid: str, name: str) -> dict:
-    out = client.get(f"/api/sessions/{sid}/git-changes").json()
-    return next(f for f in out["files"] if Path(f["path"]).name == name)
+    out = client.get(f"/api/sessions/{sid}/changes/repository").json()
+    f = next(f for f in out["files"] if Path(f["path"]).name == name)
+    d = client.get(f"/api/sessions/{sid}/changes/repository/diff", params={"path": f["path"]}).json()
+    return {**f, "diff": d.get("diff", "")}
 
 
 def test_git_discard_hunk_reverts_only_that_hunk(client, tmp_path):

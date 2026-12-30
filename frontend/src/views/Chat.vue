@@ -1900,13 +1900,17 @@ function addFiles(files, dirs = []) {
     if (route === 'dir') {} // folders were noted above, once for the whole drop
     else if (route === 'heic' || route === 'svg') notes.push(t(route === 'heic' ? 'chat.imageHeic' : 'chat.imageSvg'))
     else if (!uploadAllowed.value) notes.push(sessionRemote.value ? t('chat.remoteNoAttach') : t('chat.sfNotAllowed'))
-    else if (route === 'image') {
+    else if (route === 'image' && visionOn.value) {
       if (room <= 0) notes.push(t('chat.imageMax', { n: MAX_IMAGES }))
       else {
         room--
         startImage(file)
       }
-    } else startShared(file) // 其余一律共享文件，浏览器与桌面版一致
+    } else {
+      // 图片开关关着时，非 SVG/HEIC 的图片与其它文件一样按共享文件发送（ADR 0143，票 11 定稿）
+      if (route === 'image') notes.push(t('chat.imageAsFile'))
+      startShared(file)
+    }
   }
   composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
 }
@@ -2027,7 +2031,7 @@ function addRefPaths(paths, files) {
     if (kind === 'heic') notes.push(t('chat.imageHeic'))
     else if (kind === 'svg') notes.push(t('chat.imageSvg'))
     else if (!uploadAllowed.value) notes.push(sessionRemote.value ? t('chat.remoteNoAttach') : t('chat.sfNotAllowed'))
-    else if (kind === 'image') {
+    else if (kind === 'image' && visionOn.value) {
       if (room <= 0) { notes.push(t('chat.imageMax', { n: MAX_IMAGES })); continue }
       const file = files.find((f) => f && f.name === path.split(/[\\/]/).pop())
       if (file) {
@@ -2036,8 +2040,10 @@ function addRefPaths(paths, files) {
       } else notes.push(t('chat.sfUnreadable', { name: path.split(/[\\/]/).pop() }))
     } else {
       const file = files.find((f) => f && f.name === path.split(/[\\/]/).pop())
-      if (file) startShared(file)
-      else notes.push(t('chat.sfUnreadable', { name: path.split(/[\\/]/).pop() }))
+      if (file) {
+        if (kind === 'image') notes.push(t('chat.imageAsFile'))
+        startShared(file)
+      } else notes.push(t('chat.sfUnreadable', { name: path.split(/[\\/]/).pop() }))
     }
   }
   composerNote.value = notes.length ? { text: [...new Set(notes)].join(' ') } : null
@@ -3646,7 +3652,7 @@ async function confirmPurge() {
       </template>
     </section>
     <!-- 改动抽屉（spec 0113）：悬浮在右侧，跟随当前选中的会话；会话中途有文件改动时展开按钮闪 3 下 -->
-    <ChangesDrawer :session-id="id" :flash="changesFlash" />
+    <ChangesDrawer :session-id="id" :flash="changesFlash" :ready="!loadingHistory" />
   </div>
   <!-- The new conversation's settings, asked for before it is created. Clicking
        outside never closes a dialog: only the explicit buttons do (ADR 0136).

@@ -100,7 +100,7 @@ export function logout() {
   auth.value = 'out'
 }
 
-async function request(method, path, body) {
+async function request(method, path, body, opts = {}) {
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' }
   const token = getToken()
   if (token) headers.Authorization = 'Bearer ' + token
@@ -108,6 +108,7 @@ async function request(method, path, body) {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: opts.signal,
   })
   if (!res.ok) {
     if (res.status === 401) logout() // the token was deleted or reset: back to the login form
@@ -122,7 +123,7 @@ async function request(method, path, body) {
 }
 
 export const api = {
-  get: (path) => request('GET', path),
+  get: (path, opts = {}) => request('GET', path, undefined, opts),
   post: (path, body = {}) => request('POST', path, body),
   put: (path, body) => request('PUT', path, body),
   del: (path) => request('DELETE', path),

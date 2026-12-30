@@ -12,8 +12,10 @@ import { fileFlags, fileParts, gitDiffBlocks, gitFlags, recordLines } from '../c
 
 const props = defineProps({
   sessionId: { type: String, default: '' },
-  // 会话中途每出现一次文件改动就加一（Chat.vue 数）：收起状态的展开按钮闪 3 下提醒。
+  // 会话中途每出现一次文件改动就加一（Chat.vue 数）：收起状态的展开按钮闪 3 下提醒，展开时 2 秒合并刷新。
   flash: { type: Number, default: 0 },
+  // 历史回放是否完成：回放期间不请求，完成后再取一次（ADR 0147）。
+  ready: { type: Boolean, default: true },
 })
 
 // 默认收起（2026-12-09 调整）：首次使用不自动弹出挡住会话框；用户展开过（存了 '0'）则保持展开。
@@ -36,9 +38,10 @@ const winW = ref(window.innerWidth)
 const storedW = ref((() => {
   try { return Number(localStorage.getItem('chat.changesWidth')) || 0 } catch { return 0 }
 })())
-const minW = computed(() => Math.min(1010, winW.value - 170))
-const maxW = computed(() => Math.max(minW.value, winW.value - 150 - RIGHT_GAP))
-const drawerWidth = computed(() => Math.max(minW.value, Math.min(maxW.value, storedW.value || minW.value)))
+// 抽屉宽度：至少 620、约 55% 屏宽、最多 980、且不超出会话区（ADR 0147 修订）。
+const minW = computed(() => Math.min(620, winW.value))
+const maxW = computed(() => Math.max(minW.value, Math.min(980, winW.value - 150 - RIGHT_GAP)))
+const drawerWidth = computed(() => Math.max(minW.value, Math.min(maxW.value, storedW.value || Math.round(winW.value * 0.55))))
 function startResize(e) {
   e.preventDefault()
   const move = (ev) => { storedW.value = window.innerWidth - ev.clientX - RIGHT_GAP }
@@ -55,14 +58,17 @@ onMounted(() => window.addEventListener('resize', onWinResize))
 onUnmounted(() => window.removeEventListener('resize', onWinResize))
 
 const tab = ref('sess')            // 'sess' | 'repo'
-const sess = ref({ files: [], shell_files: [] })  // GET /changes 的响应
-const git = ref(null)              // 仓库改动（GET /git-changes 的响应）
+const sess = ref({ files: [], shell_files: [] })  // GET /changes/session 的响应
+const git = ref(null)              // 仓库改动（GET /changes/repository 的响应）
 const sel = ref('')                // 当前选中的文件路径
 const mode = ref('diff')           // 'diff' 审阅 | 'edit' 编辑全文
 const draft = ref('')              // 编辑全文的内容
 const base = ref(null)             // 进入编辑时看到的磁盘内容（外部修改检测）
 const error = ref('')
 const loading = ref(false)
+const loaded = ref(false)
+const stale = ref(true)            // 折叠或回放期间标记数据已过期，展开时再取
+const diffLoading = ref(false)
 
 // 会话文件列表：重放出的记录文件 + 命令产物（不可重建，只展示禁操作）。
 const sessionFiles = computed(() => [
@@ -70,9 +76,129 @@ const sessionFiles = computed(() => [
   ...(sess.value.shell_files || []).map((p) => ({ path: p, status: 'unrec', isNew: false, records: [] })),
 ])
 const repoFiles = computed(() => git.value?.files || [])
-const showRepoTab = computed(() => !!git.value?.repo)   // 非 git 仓库时隐藏（spec 0113）
+const showRepoTab = computed(() => !!(git.value?.is_git || git.value?.git_error)) // Git 报错原话仍显示页签
 const currentFiles = computed(() => (tab.value === 'sess' ? sessionFiles.value : repoFiles.value))
 const selected = computed(() => currentFiles.value.find((f) => f.path === sel.value) || null)
+
+function track(fn) {
+  // 会话/页签切换时丢弃过期响应：捕获失效的 AbortError，也忽略已作废的请求
+  return Promise.resolve(fn()).catch((e) => {
+    if (e?.name === 'AbortError' || e?.code === 20) return
+    throw e
+  })
+}
+
+// 请求调度（ADR 0147）：每种请求同一时刻最多一个在途 + 一个待发；切换会话/折叠时中止在途。
+let generation = 0
+const controllers = { session: null, repo: null, diff: null }
+const inFlight = { session: false, repo: false }
+const pendingAgain = { session: false, repo: false }
+let refreshTimer = null
+
+function abortRequests() {
+  for (const key of Object.keys(controllers)) {
+    controllers[key]?.abort?.()
+    controllers[key] = null
+  }
+  inFlight.session = false
+  inFlight.repo = false
+  pendingAgain.session = false
+  pendingAgain.repo = false
+  clearTimeout(refreshTimer)
+  refreshTimer = null
+}
+
+async function fetchSessionList(force = false) {
+  if (!props.sessionId || folded.value || !props.ready) { stale.value = true; return }
+  if (inFlight.session) { pendingAgain.session = true; return }
+  inFlight.session = true
+  const gen = generation
+  const ctrl = new AbortController()
+  controllers.session = ctrl
+  try {
+    const sOut = await track(() => api.get(`/sessions/${props.sessionId}/changes/session`, { signal: ctrl.signal }))
+    if (gen !== generation) return
+    sess.value = sOut
+    if (sel.value && !sessionFiles.value.some((f) => f.path === sel.value)
+        && !repoFiles.value.some((f) => f.path === sel.value)) sel.value = ''
+  } catch (e) {
+    if (gen !== generation) return
+    error.value = e.message
+  } finally {
+    if (gen === generation) {
+      inFlight.session = false
+      if (pendingAgain.session) { pendingAgain.session = false; fetchSessionList(true) }
+    }
+  }
+}
+
+async function fetchRepoList(force = false) {
+  if (!props.sessionId || folded.value || !props.ready) { stale.value = true; return }
+  if (inFlight.repo) { pendingAgain.repo = true; return }
+  inFlight.repo = true
+  const gen = generation
+  const ctrl = new AbortController()
+  controllers.repo = ctrl
+  try {
+    const query = force ? '?refresh=1' : ''
+    const r = await track(() => api.get(`/sessions/${props.sessionId}/changes/repository${query}`, { signal: ctrl.signal }))
+    if (gen !== generation) return
+    git.value = r
+    if (!r.is_git && !r.git_error && tab.value === 'repo') tab.value = 'sess'
+    if (sel.value && !sessionFiles.value.some((f) => f.path === sel.value)
+        && !repoFiles.value.some((f) => f.path === sel.value)) sel.value = ''
+    else if (sel.value && tab.value === 'repo') loadRepoDiff()
+  } catch (e) {
+    if (gen !== generation) return
+    error.value = e.message
+  } finally {
+    if (gen === generation) {
+      inFlight.repo = false
+      if (pendingAgain.repo) { pendingAgain.repo = false; fetchRepoList(true) }
+    }
+  }
+}
+
+async function load(force = false) {
+  if (!props.sessionId || folded.value || !props.ready) { stale.value = true; return }
+  error.value = ''
+  stale.value = false
+  loading.value = true
+  try {
+    await Promise.all([fetchSessionList(force), fetchRepoList(force)])
+    loaded.value = true
+  } finally {
+    loading.value = false
+  }
+}
+
+// 仓库文件 diff：只在选中文件时取（ADR 0147）；切换选择/会话时中止在途请求。
+const gitBlocks = ref([])
+let diffSeq = 0
+async function loadRepoDiff() {
+  const seq = ++diffSeq
+  controllers.diff?.abort?.()
+  controllers.diff = null
+  gitBlocks.value = []
+  if (!props.sessionId || !sel.value || tab.value !== 'repo') { diffLoading.value = false; return }
+  const ctrl = new AbortController()
+  controllers.diff = ctrl
+  diffLoading.value = true
+  try {
+    const r = await track(() => api.get(`/sessions/${props.sessionId}/changes/repository/diff`,
+      { params: { path: sel.value }, signal: ctrl.signal }))
+    if (seq !== diffSeq) return
+    const f = (git.value?.files || []).find((x) => x.path === sel.value)
+    if (f) Object.assign(f, { diff: r.diff || '', current: r.current, binary: r.binary, oversized: r.oversized, staged: r.staged, untracked: r.untracked })
+    gitBlocks.value = gitDiffBlocks(r.diff || '')
+  } catch (e) {
+    if (seq !== diffSeq) return
+    error.value = e.message
+  } finally {
+    if (seq === diffSeq) diffLoading.value = false
+  }
+}
+watch([sel, tab], () => { loadRepoDiff() })
 
 function flags(f) {
   return tab.value === 'sess' ? fileFlags(f) : gitFlags(f)
@@ -84,8 +210,6 @@ function recordHtml(rec) {
   // rec.line 是工具结果报告的起始行号（write 从 1 起）；老会话没有结果时没有，不展示行号
   return diffHtml(recordLines(rec), rec.line)
 }
-// 仓库改动：逐 hunk 分块，行号取自 @@ 头的新旧起始行
-const gitBlocks = computed(() => (selected.value && tab.value === 'repo' ? gitDiffBlocks(selected.value.diff) : []))
 function recMeta(rec) {
   const head = tab.value === 'sess' ? `#${rec.index + 1} · ${t('chat.changesTool_' + rec.tool)} · ${fmtTime(rec.ts)}` : ''
   if (rec.reverted) return t('chat.changesRecordReverted')
@@ -94,46 +218,58 @@ function recMeta(rec) {
   return head
 }
 
-async function load() {
-  if (!props.sessionId || folded.value) return
-  loading.value = true
+function resetForSession() {
+  abortRequests()
+  generation++
+  diffSeq++
+  sess.value = { files: [], shell_files: [] }
+  git.value = null
+  gitBlocks.value = []
+  diffLoading.value = false
+  sel.value = ''
+  mode.value = 'diff'
+  draft.value = ''
+  base.value = null
   error.value = ''
-  try {
-    // 两个 tab 的数据一起拉：仓库 tab 的显隐依赖 repo 结果，不能等用户点（spec 0113）。
-    const [s, r] = await Promise.all([
-      api.get(`/sessions/${props.sessionId}/changes`),
-      api.get(`/sessions/${props.sessionId}/git-changes`),
-    ])
-    sess.value = s
-    git.value = r
-    if (!git.value.repo && tab.value === 'repo') tab.value = 'sess'
-    if (sel.value && !sessionFiles.value.some((f) => f.path === sel.value)
-        && !repoFiles.value.some((f) => f.path === sel.value)) sel.value = ''
-  } catch (e) {
-    error.value = e.message
-  } finally {
-    loading.value = false
-  }
+  loaded.value = false
+  stale.value = true
+  turn.reverts = []
+  turn.applies = []
 }
 
 watch(() => props.sessionId, () => {
-  sel.value = ''
-  mode.value = 'diff'
-  turn.reverts = []
-  turn.applies = []
-  load()
+  resetForSession()
+  if (!folded.value && props.ready) load()
 })
-watch(tab, () => { mode.value = 'diff'; load() })
+watch(() => props.ready, (ready) => {
+  if (ready && !folded.value && !loaded.value) load()
+})
+watch(() => props.flash, () => {
+  if (folded.value) { flashing.value = true; stale.value = true; return }
+  if (!props.ready) { stale.value = true; return }
+  // 运行中收到可能改文件的工具结果：等 2 秒合并成一次刷新（ADR 0147）
+  clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    if (!folded.value && props.ready) load(true)
+    else stale.value = true
+  }, 2000)
+})
 watch(folded, (f) => {
-  if (!f) load()
-  else if (turn.reverts.length || turn.applies.length) {
+  if (!f) {
+    if (stale.value || !loaded.value) load()
+    return
+  }
+  stale.value = true
+  if (turn.reverts.length || turn.applies.length) {
     // 收起抽屉：本次动作合并记一条汇总（规格 0113）。状态已即时入库，失败不阻塞。
     api.post(`/sessions/${props.sessionId}/changes/close`, turn).catch(() => {})
     turn.reverts = []
     turn.applies = []
   }
 })
-onMounted(load)
+watch(tab, () => { mode.value = 'diff' })
+onMounted(() => { if (!folded.value && props.ready) load() })
 
 function toggleFold() {
   folded.value = !folded.value
@@ -168,7 +304,7 @@ async function revertRecord(rec) {
   try {
     await api.post(`/sessions/${props.sessionId}/changes/revert-record`, { path: sel.value, index: rec.index })
     turn.reverts.push({ path: sel.value, index: rec.index })
-    await load()
+    await load(true)
   } catch (e) { error.value = e.message }
 }
 
@@ -181,7 +317,7 @@ async function revertFile() {
     await api.post(`/sessions/${props.sessionId}/changes/revert-file`, { path: sel.value })
     for (const rec of f.records) if (!rec.reverted) turn.reverts.push({ path: sel.value, index: rec.index })
     mode.value = 'diff'
-    await load()
+    await load(true)
   } catch (e) { error.value = e.message }
 }
 
@@ -198,7 +334,7 @@ async function applyEdit() {
     await api.post(url, body)
     turn.applies.push({ path: sel.value })
     mode.value = 'diff'
-    await load()
+    await load(true)
   } catch (e) { error.value = e.message }
 }
 
@@ -210,7 +346,7 @@ async function discardFile(f) {
   try {
     await api.post(`/sessions/${props.sessionId}/git-changes/discard`, { path: f.path })
     if (sel.value === f.path) { sel.value = ''; mode.value = 'diff' }
-    await load()
+    await load(true)
   } catch (e) { error.value = e.message }
 }
 
@@ -224,7 +360,7 @@ async function discardHunk(f, index, block) {
   try {
     await api.post(`/sessions/${props.sessionId}/git-changes/discard-hunk`,
       { path: f.path, index, header: block.header || null, body: block.lines.map((l) => l.sign + l.text) })
-    await load()
+    await load(true)
   } catch (e) { error.value = e.message }
 }
 
@@ -290,12 +426,13 @@ const editDisabled = computed(() => !selected.value || selected.value.current ==
         <div class="changes-tool">
           <span class="file" :title="sel">{{ selected ? parts(selected.path).name : '' }}</span>
           <span class="spacer"></span>
-          <button type="button" class="ghost" :disabled="loading" :title="t('chat.changesRefresh')" @click="load">⟳</button>
+          <button type="button" class="ghost" :disabled="loading" :title="t('chat.changesRefresh')" @click="load(true)">⟳</button>
           <button v-if="selected" type="button" class="ghost" :disabled="editDisabled" @click="mode === 'edit' ? (mode = 'diff') : startEdit()">
             {{ mode === 'edit' ? t('chat.changesBackToDiff') : t('chat.changesEditFull') }}
           </button>
         </div>
 
+        <p v-if="tab === 'repo' && git?.git_error" class="changes-note warn">{{ git.git_error }}</p>
         <p v-if="rightNote" class="changes-note" :class="{ warn: selected && (selected.status === 'conflict' || tab === 'sess' && selected.status === 'gone'), info: !(selected && selected.status === 'conflict') }">{{ rightNote }}</p>
         <p v-if="error" class="changes-note warn">{{ error }}</p>
 
@@ -306,6 +443,9 @@ const editDisabled = computed(() => !selected.value || selected.value.current ==
             <textarea ref="editorEl" class="changes-editor" v-model="draft" spellcheck="false" wrap="off" @scroll="syncGutter"></textarea>
           </div>
         </template>
+        <div v-else-if="selected && tab === 'repo' && diffLoading && !gitBlocks.length" class="changes-flow">
+          <p class="muted small" style="padding: 8px 12px">{{ t('common.loading') }}</p>
+        </div>
         <div v-else-if="selected && tab === 'sess'" class="changes-flow">
           <div v-for="rec in selected.records" :key="rec.index" class="changes-block" :class="{ reverted: rec.reverted }">
             <div class="changes-block-head">
