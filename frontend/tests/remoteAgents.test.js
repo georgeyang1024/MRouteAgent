@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
   REMOTE_PROTOCOLS, isRemoteAgent, isRemoteSession, normalizeRemoteUrl, probeReasonKey, probeSummary,
-  remoteBadge, remoteCreatePayload, remoteFormOk, remoteFormProblems, remoteNameProblem, remoteUpdatePayload,
+  remoteBadge, remoteCreatePayload, remoteFormOk, remoteFormProblems, remoteProbeOk, remoteNameProblem, remoteUpdatePayload,
   remoteUrlProblem,
 } from '../src/remoteAgents.js'
 import { slotAgentOptions } from '../src/slotAgent.js'
@@ -143,4 +143,13 @@ test('slotAgentOptions: remote items keep their source and carry the badge field
   assert.equal(far.remoteUrl, 'https://h')
   assert.equal(far.sourceLabel, 'Remote A2A')
   assert.equal(opts[1].remote, false)
+})
+
+test('remoteProbeOk: testing the connection only needs url + protocol (ux-review R2)', () => {
+  assert.equal(remoteProbeOk({ url: 'https://h.example/a2a', protocol: '1.0' }), true)
+  assert.equal(remoteProbeOk({ url: 'https://h.example', protocol: '0.3.0', token: 'x' }), true)
+  assert.equal(remoteProbeOk({ url: '', protocol: '1.0' }), false)
+  assert.equal(remoteProbeOk({ url: 'ftp://h', protocol: '1.0' }), false)
+  assert.equal(remoteProbeOk({ url: 'https://h', protocol: '2.0' }), false)
+  assert.equal(remoteProbeOk({ url: 'https://h', protocol: '1.0', token: 'x'.repeat(513) }), false)
 })

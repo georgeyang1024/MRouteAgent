@@ -3,11 +3,12 @@
 // 字段校验在前端（remoteAgents.js 纯函数），「测试连接」调 probe 接口展示
 // 名片摘要或原因码中文文案；保存调 POST/PUT；令牌不回显，编辑留空＝不改，
 // 勾「清除令牌」＝发空串。
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n'
 import {
-  remoteBadge, remoteCreatePayload, remoteFormOk, remoteFormProblems, remoteUpdatePayload,
+  normalizeRemoteUrl, probeSummary, remoteBadge, remoteCreatePayload, remoteFormOk, remoteFormProblems,
+  remoteProbeOk, remoteUpdatePayload,
 } from '../remoteAgents'
 
 const props = defineProps({ agent: { type: Object, default: null } }) // null = 新建
@@ -32,17 +33,22 @@ const probing = ref(false)
 
 const problems = computed(() => remoteFormProblems(form, { withName: !editing.value }))
 const problemText = (key) => (problems.value[key] ? t('remoteAgent.form.' + problems.value[key]) : '')
+const probeOk = computed(() => remoteProbeOk(form))
+
+// 地址/协议/令牌一改，旧的测试结果就作废（ux-review R4，同 H3）；勾「清除令牌」时输入框禁用并清空
+watch(() => [form.url, form.protocol, form.token, clearToken.value], () => { probe.value = null })
+watch(clearToken, (on) => { if (on) form.token = '' })
 
 async function runProbe() {
-  if (!remoteFormOk(form, { withName: !editing.value })) return
+  if (!remoteProbeOk(form)) return
   probing.value = true
   probe.value = null
   try {
-    const body = { url: form.url, protocol: form.protocol }
-    if (form.token) body.token = form.token
+    const body = { url: normalizeRemoteUrl(form.url), protocol: form.protocol }
+    if (form.token && !clearToken.value) body.token = form.token
     const out = await api.post('/agents/remote/probe', body)
     probe.value = out?.ok
-      ? { state: 'ok', lines: out.card ? [out.card.name, out.card.description].filter(Boolean) : [] }
+      ? { state: 'ok', lines: probeSummary(out.card) }
       : { state: 'fail', reason: out?.reason || 'other', detail: out?.detail || '', status: out?.status || 0 }
   } catch (e) {
     probe.value = { state: 'fail', reason: 'other', detail: e.message, status: 0 }
@@ -123,11 +129,12 @@ const badge = computed(() => remoteBadge(form.protocol))
             {{ t('remoteAgent.protocol') }} 0.3.0</label>
         </span>
         <span v-if="problemText('protocol')" class="error-text small">{{ problemText('protocol') }}</span>
+        <span class="hint">{{ t('remoteAgent.protocolHint') }}</span>
       </label>
       <label class="field">
         <span class="field-label">{{ t('remoteAgent.token') }}
           <span v-if="hasToken" class="src-tag">{{ t('remoteAgent.tokenSet') }}</span></span>
-        <input v-model="form.token" type="password" autocomplete="new-password"
+        <input v-model="form.token" type="password" autocomplete="new-password" :disabled="clearToken"
                :placeholder="t('remoteAgent.tokenHint')" />
         <span v-if="problemText('token')" class="error-text small">{{ problemText('token') }}</span>
         <span v-if="editing" class="hint">{{ t('remoteAgent.tokenEditHint') }}
@@ -136,11 +143,13 @@ const badge = computed(() => remoteBadge(form.protocol))
       </label>
 
       <div class="row" style="align-items: center">
-        <button type="button" class="ghost" :disabled="probing || !!problems.url || !!problems.protocol" @click="runProbe">
+        <button type="button" class="ghost" :disabled="probing || !probeOk" @click="runProbe">
           {{ probing ? t('remoteAgent.testing') : t('remoteAgent.test') }}</button>
-        <span v-if="probe" class="small" :class="probe.state === 'ok' ? 'ok-text' : 'error-text'">{{ probeText() }}</span>
+        <span v-if="probe" class="small" :class="probe.state === 'ok' ? 'ok-text' : 'error-text'" aria-live="polite">
+          <template v-if="probe.state === 'ok'">{{ t('remoteAgent.probeOk') }} {{ probe.lines.join(' · ') }}</template>
+          <template v-else>{{ probeText() }}</template>
+        </span>
       </div>
-      <p v-if="probe?.state === 'ok'" class="hint small" style="margin: 2px 0 0">{{ t('remoteAgent.probeOk') }}{{ probe.lines.join(' · ') }}</p>
 
       <div class="modal-foot">
         <button class="ghost" @click="emit('close')">{{ t('common.cancel') }}</button>

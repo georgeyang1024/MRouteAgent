@@ -58,6 +58,13 @@ export function remoteFormOk(form, opts) {
   return Object.values(remoteFormProblems(form, opts)).every((p) => !p)
 }
 
+/** 测试连接只要求地址与协议（可以先测再起名，ux-review R2）。 */
+export function remoteProbeOk(form) {
+  const f = form || {}
+  return remoteUrlProblem(f.url) === '' && REMOTE_PROTOCOLS.includes(f.protocol)
+    && String(f.token || '').length <= 512
+}
+
 /** POST /api/agents/remote 的 body（spec §2）：token 空就不带。 */
 export function remoteCreatePayload(form) {
   const f = form || {}

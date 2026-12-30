@@ -935,6 +935,10 @@ const agentBroken = computed(() => !!agentInfo.value && agentInfo.value.status !
 // 远程 A2A Agent 会话（票 15，spec 0149 §5）：只收文字——模型由远端决定、
 // 不显示上下文用量、不能 /compact、不收图片/共享文件。
 const sessionRemote = computed(() => isRemoteSession(agentInfo.value))
+const sessionRemoteUrl = computed(() => {
+  const info = agentInfo.value
+  return (info && (info.remote?.url || info.url)) || ''
+})
 const agentTitle = computed(() => chipTitle(agentInfo.value, t('chat.agentMain'),
   { missing: t('chat.agentMissing'), error: t('chat.agentInvalid') }))
 // 运行电脑（2026-12-30）：聊天界面不再单独显示电脑胶囊，改成 agent 名字胶囊里的一个电脑图标
@@ -1057,6 +1061,7 @@ function takeAgentKey(e) {
 // is why it is not listed as locked. Kept free of the browser's own state so a
 // dialog can show an agent that is not selected yet (the new-conversation one).
 const agentPreview = ref(null) // { name, config, error }
+const agentPreviewRemote = computed(() => !!agentPreview.value && isRemoteAgent(agentPreview.value))
 async function loadAgentPreview(name, cwd) {
   if (!name || name === MAIN_AGENT_NAME) {
     agentPreview.value = null
@@ -3236,7 +3241,7 @@ async function confirmPurge() {
                 <!-- 成员详情标题已是成员名，胶囊只在该 agent 不可用（或要显示运行电脑）时用来提示 -->
                 <span v-if="session.agent && (!isMember || agentBroken || (agentInfo && agentInfo.computer))" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle">
                   <span class="nm">{{ agentLabel }}</span>
-                  <span v-if="sessionRemote" class="a2a-tag">{{ t('chat.remoteBadge') }}</span>
+                  <span v-if="sessionRemote" class="a2a-tag" :title="sessionRemoteUrl ? t('remoteAgent.badgeTitle', { url: sessionRemoteUrl }) : ''">{{ t('chat.remoteBadge') }}</span>
                   <span v-if="agentInfo && agentInfo.computer" class="pc-ico" :class="{ bad: pcBad(agentInfo.computer) }" :title="pcTitle(agentInfo.computer)"><UiIcon name="monitor" :size="12" /></span>
                 </span>
                 <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
@@ -3589,7 +3594,7 @@ async function confirmPurge() {
               <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
                       aria-haspopup="menu" :aria-expanded="agentMenu" @click="openAgentMenu">
                 <span class="nm">{{ agentLabel }}</span>
-                <span v-if="sessionRemote" class="a2a-tag">{{ t('chat.remoteBadge') }}</span>
+                <span v-if="sessionRemote" class="a2a-tag" :title="sessionRemoteUrl ? t('remoteAgent.badgeTitle', { url: sessionRemoteUrl }) : ''">{{ t('chat.remoteBadge') }}</span>
                 <span v-if="agentInfo && agentInfo.computer" class="pc-ico" :class="{ bad: pcBad(agentInfo.computer) }" :title="pcTitle(agentInfo.computer)"><UiIcon name="monitor" :size="12" /></span>
               </button>
               <div v-if="agentMenu" class="plus-menu agent-menu" :class="agentMenuPlacement" :style="agentMenuStyle" role="menu">
@@ -3674,7 +3679,11 @@ async function confirmPurge() {
             <option v-for="a in dialogAgentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
           </select>
         </label>
-        <label v-if="!useDialogAgent" class="field" :title="t('chat.sessionModel')" style="flex: 1; min-width: 0; margin: 0">
+        <label v-if="useDialogAgent && agentPreviewRemote" class="field" :title="t('chat.remoteModelHint')" style="flex: 1; min-width: 0; margin: 0">
+          <span>{{ t('chat.modelLabel') }}</span>
+          <input :value="t('chat.remoteModelHint')" disabled />
+        </label>
+        <label v-else-if="!useDialogAgent" class="field" :title="t('chat.sessionModel')" style="flex: 1; min-width: 0; margin: 0">
           <span>{{ t('chat.modelLabel') }}</span>
           <UiSelect
             v-model="form.choice"
@@ -3693,11 +3702,17 @@ async function confirmPurge() {
       </div>
       <p v-if="isTeamChoice(form.agent)" class="hint" style="margin: -6px 0 10px">{{ t('chat.teamPickHint') }}</p>
       <template v-if="useDialogAgent">
-        <p v-if="agentPreview && agentPreview.brief?.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
-          ⚠ {{ agentPreview.brief?.error || t('chat.agentInvalid') }}
-        </p>
-        <AgentConfigCard v-else-if="agentPreview?.config?.keys && Object.keys(agentPreview.config.keys).length" :config="agentPreview.config" />
-        <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
+        <template v-if="agentPreviewRemote">
+          <!-- 远程 A2A Agent 没有本地配置与提示词；不能按本地 brief 判错（ux-review R1） -->
+          <p class="hint" style="margin: 0 0 6px">{{ t('remoteAgent.noYaml') }}</p>
+        </template>
+        <template v-else>
+          <p v-if="agentPreview && agentPreview.brief?.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
+            ⚠ {{ agentPreview.brief?.error || t('chat.agentInvalid') }}
+          </p>
+          <AgentConfigCard v-else-if="agentPreview?.config?.keys && Object.keys(agentPreview.config.keys).length" :config="agentPreview.config" />
+          <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
+        </template>
       </template>
       <template v-else>
       <!-- 工具次数、对话时限、压缩阈值一行，1:1:2，一个「跟随默认」管三个（ADR 0059、0047，2026-12-12） -->

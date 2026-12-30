@@ -84,7 +84,7 @@ test('the team mention list is general first, members with icon, broken ones dis
   assert.deepEqual(filterAgents(list, 'writer').map((a) => a.name), ['writer'])
   assert.deepEqual(filterAgents(list, '通').map((a) => a.name), [MAIN_AGENT_NAME])
   assert.deepEqual(mentionList(null).map((a) => a.name), [MAIN_AGENT_NAME])
-  assert.equal(mentionList([{ agent: 'w', status: 'ok' }])[0].label, '通用Agent') // 默认中文文案
+  assert.equal(mentionList([{ agent: 'w', status: 'ok' }])[0].label, '通用 Agent') // 默认中文文案
 })
 
 test('display_name (YAML name) is shown while the agent key stays the identity', () => {

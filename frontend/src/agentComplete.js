@@ -89,7 +89,7 @@ export function mentionTarget(member) {
 // 置灰不可选并在名字末尾标 ⚠，原因写在描述里。
 export function mentionList(members, labels = {}) {
   const general = {
-    name: MAIN_AGENT_NAME, label: labels.general || '通用Agent',
+    name: MAIN_AGENT_NAME, label: labels.general || '通用 Agent',
     icon: '🤖', description: labels.generalHint || '',
     source: 'main', status: 'ok', error: '', disabled: false,
   }
