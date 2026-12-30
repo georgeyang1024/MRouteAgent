@@ -13,6 +13,7 @@ import asyncio
 import datetime
 import hashlib
 import json
+from pathlib import Path
 import math
 import os
 import platform
@@ -31,7 +32,7 @@ from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, CALLER_MESSAGE_MARKER, CA
                        COMPACTION_THRESHOLD_MAX, COMPACTION_THRESHOLD_MIN, DEFAULT_MODE_PROMPTS,
                        DEFAULT_PARALLEL_MEMORY, DEFAULT_SETTINGS, MAIN_AGENT_NAME,
                        DEFAULT_SYSTEM_PROMPT, GUIDANCE_LEAD, OVER_LIMIT_NOT_RUN, OVER_LIMIT_PROMPT,
-                       OVER_LIMIT_REASONS, TASK_COMPACTION_THRESHOLD)
+                       OVER_LIMIT_REASONS, SHARED_PROMPT, TASK_COMPACTION_THRESHOLD)
 from .downstream import DownstreamManager
 from .scheduler import Scheduler
 from .tools import MODIFY_EXEC_TOOLS, ToolContext, ToolError, builtin_tools
@@ -556,6 +557,11 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
             template = template.rstrip() + "\n\n{background_funs}\n"
     if "{scratch}" not in template:  # a prompt saved before the scratchpad existed (ADR 0045)
         template = template.replace("{background_funs}", "{background_funs}\n{scratch}", 1)
+    if "{shared}" not in template:  # a prompt saved before shared files existed (ADR 0143)
+        if "{scratch}" in template:
+            template = template.replace("{scratch}", "{scratch}\n{shared}", 1)
+        else:
+            template = template.rstrip() + "\n\n{shared}\n"
     if "{vision}" not in template:  # a prompt saved before images existed (ADR 0053)
         if "{scratch}" in template:
             template = template.replace("{scratch}", "{scratch}\n{vision}", 1)
@@ -631,8 +637,13 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
     scratch_section = scratch.prompt_section(tool_names, db.path)
     if scratch_section:
         template = template.replace("{scratch}", scratch_section)
+        # Expand {shared} into the section with the session-level {session_id}
+        # placeholder still intact, so snapshots stay shareable (ADR 0110/0143).
+        template = template.replace("{shared}", SHARED_PROMPT)
     else:
         for chunk in ("\n\n{scratch}", "\n{scratch}", "{scratch}"):
+            template = template.replace(chunk, "")
+        for chunk in ("\n\n{shared}", "\n{shared}", "{shared}"):
             template = template.replace(chunk, "")
     # The memory section: only a turn with the memory switch on, which is the
     # turn that has the memory tools (ADR 0054).
@@ -1290,6 +1301,24 @@ class Agent:
         settings = load_settings(self.db)
         ctx = ToolContext(cwd=task["cwd"], settings=settings, manager=self.manager, task=task, db=self.db)
         session = self.db.get_session(task["session_id"])
+        # Turn env vars for shell subprocesses (spec §4.4/§6): only top-level
+        # turns get MROUTEAGENT_SHARED_DIR; delegated AgentTasks do not.
+        meta = {}
+        try:
+            meta = json.loads(task.get("meta") or "{}")
+        except (TypeError, ValueError):
+            pass
+        ctx.env = {
+            "MROUTEAGENT_SESSION_ID": task.get("session_id") or "",
+            "MROUTEAGENT_TASK_ID": task.get("id") or "",
+            "MROUTEAGENT_AGENT": task.get("agent") or "",
+            "MROUTEAGENT_MODEL": "",
+            "MROUTEAGENT_SLOT": session.get("source") or "task" if session else "task",
+            "MROUTEAGENT_DATA_DIR": str(Path(self.db.path).parent) if self.db.path != ":memory:" else "",
+        }
+        if not meta.get("parent_task_id") and (session is None or session.get("source") != "team"):
+            from . import shared as _shared
+            ctx.env["MROUTEAGENT_SHARED_DIR"] = str(_shared.ensure_dir(self.db, task["session_id"]))
         # The agent selected for this conversation (ADR 0116): its assembled
         # configuration replaces the session's switches, tools, prompt and
         # limits for this turn. A missing or invalid agent fails the turn — the

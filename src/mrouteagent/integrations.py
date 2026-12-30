@@ -69,7 +69,9 @@ def segment(text: str) -> str:
 
 
 def enabled(db: Database) -> bool:
-    return bool(db.get_setting("integration_enabled"))
+    """API 接入现算：是否有令牌勾着 api（ADR 0145）。"""
+    from .access import api_enabled
+    return api_enabled(db)
 
 
 def data_dir(db: Database) -> Path:

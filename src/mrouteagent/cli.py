@@ -118,6 +118,9 @@ def main(argv: list[str] | None = None) -> None:
     serve.add_argument("--host", default=None,
                        help=f"address to listen on (default {HOST}, or MROUTEAGENT_HOST); "
                             "anything else lets other machines reach the service")
+    # A2A 与主服务同端口（ADR 0144 §5）：留参数只为明确报错，不再开第二监听。
+    serve.add_argument("--a2a-port", type=int, default=None, help=argparse.SUPPRESS)
+    serve.add_argument("--a2a-host", default=None, help=argparse.SUPPRESS)
     token = sub.add_parser("token", help="access tokens for MCP and the write methods of the panel API")
     token.add_argument("--data-dir", help="where the database lives (default ~/.mrouteagent)")
     token.add_argument("--reset", action="store_true",
@@ -187,7 +190,7 @@ def main(argv: list[str] | None = None) -> None:
                 announce_new_token(data_dir, db.new_default_token, "the first access token", show_value=True)
             for t in db.list_tokens():
                 used = time.strftime("%Y-%m-%d %H:%M", time.localtime(t["last_used_at"])) if t["last_used_at"] else "never"
-                flags = ",".join(k for k in ("admin", "external", "terminal") if t.get(k)) or "-"
+                flags = ",".join(k for k in ("admin", "api", "panel", "terminal") if t.get(k)) or "-"
                 print(f"{t['id']}\t{t['name']}\t{t['prefix']}…\t{flags}\tlast used {used}")
             print("token values are only shown when they are created; use --reset to start over")
         db.close()
@@ -195,6 +198,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.command != "serve":
         parser.print_help()
         return
+
+    if args.a2a_port is not None or args.a2a_host is not None:
+        parser.error("A2A 与面板、MCP 在同一个端口；请用 --port/--host，不再支持 --a2a-port/--a2a-host")
+    for old_env in ("MROUTEAGENT_A2A_PORT", "MROUTEAGENT_A2A_HOST"):
+        if os.environ.get(old_env):
+            logging.warning("%s 已失效：A2A 与主服务同端口，用 --port/--host 与反向代理路径放行", old_env)
 
     import uvicorn
 

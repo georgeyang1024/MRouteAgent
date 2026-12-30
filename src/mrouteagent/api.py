@@ -20,7 +20,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import SERVER_NAME, __version__, agents, asr, attachments, assistant, changes, computers, computer_transport, files, generation, integrations, llm, ocr, skills
+from . import SERVER_NAME, __version__, a2a, access, agents, asr, attachments, assistant, changes, computers, computer_transport, files, generation, integrations, llm, ocr, shared, skills
 from . import modelimport
 from . import project_mcp
 from . import schedules as sched
@@ -201,6 +201,7 @@ PROVIDER_COSTS_WAIT_S = 10.0
 
 
 class SettingsIn(BaseModel):
+    model_config = {"extra": "allow"}  # 退役的旧键被显式 400 拒绝，而不是静默忽略
     mcp_enabled: bool | None = None
     currency: str | None = None  # "CNY" or "USD" (ADR 0105)
     max_concurrency: int | None = None
@@ -258,7 +259,9 @@ class SettingsIn(BaseModel):
     tool_descriptions: dict[str, str] | None = None
     # The integration settings (ADR 0057, 0058): the switch, and what every
     # integration session runs under; the working root is fixed.
-    integration_enabled: bool | None = None
+    public_url: str | None = None
+    a2a_main: bool | None = None
+    shared_upload_max_mb: int | None = None
     integration_model_id: int | None = None  # 0 = automatic
     integration_model_sort: str | None = None
     integration_max_steps: int | None = None  # 0 = no cap
@@ -486,6 +489,7 @@ class MessageIn(BaseModel):
     caller: str = "panel"
     interrupt: bool = False  # cut in: stop the turn in progress and start at once (ADR 0036)
     attachments: list[str] = []  # ids of uploaded images the message carries (ADR 0053)
+    shared_files: list[str] = []  # relative paths in the session's shared dir (ADR 0143)
 
 
 class CompactIn(BaseModel):
@@ -523,20 +527,31 @@ class SystemSkillImportIn(BaseModel):
 
 class TokenIn(BaseModel):
     name: str = ""
-    external: bool = False  # may call the integration API (ADR 0057)
+    api: bool | None = None  # API 接入（三入口合一，ADR 0144/0145）
+    panel: bool = True  # 界面操作（默认勾着，ADR 0146）
     admin: bool = False  # may manage the tokens (ADR 0061)
     terminal: bool | None = None  # may use the web terminal (ADR 0062); left out it follows admin
-    webhook: bool = False  # may wake the sentinel (ADR 0073)
     computer: bool = False  # may call the computer transport endpoints (ADR 0130)
+    # 旧名收下并按「或」合并进 api；响应不再输出
+    external: bool | None = None
+    webhook: bool | None = None
+    a2a: bool | None = None
 
 
 class TokenUpdateIn(BaseModel):
-    """The permissions to change; one left out keeps its value (ADR 0061)."""
-    external: bool | None = None
+    """The permissions to change; one left out keeps its value (ADR 0061/0144–0146)."""
+    api: bool | None = None
+    panel: bool | None = None
     admin: bool | None = None
     terminal: bool | None = None
-    webhook: bool | None = None
     computer: bool | None = None
+    external: bool | None = None
+    webhook: bool | None = None
+    a2a: bool | None = None
+
+
+class PublicUrlVerifyIn(BaseModel):
+    public_url: str = ""
 
 
 class ComputerIn(BaseModel):
@@ -605,6 +620,96 @@ class GuidanceIn(BaseModel):
     text: str
 
 
+async def _probe_url(url: str, *, timeout_s: float = 5.0) -> dict:
+    """One server-side GET with strict limits (spec §5): no redirect, no proxy,
+    max 64KiB, identity encoding only. Returns a result dict, never raises."""
+    import ssl
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=False,
+                                     trust_env=False, headers={"Accept-Encoding": "identity"}) as client:
+            async with client.stream("GET", url) as resp:
+                if 300 <= resp.status_code < 400:
+                    return {"ok": False, "reason": "redirect", "status": resp.status_code}
+                chunks = []
+                size = 0
+                async for chunk in resp.aiter_bytes():
+                    size += len(chunk)
+                    if size > 65536:
+                        break
+                    chunks.append(chunk)
+                body = b"".join(chunks)
+                if resp.status_code != 200:
+                    return {"ok": False, "reason": "status", "status": resp.status_code}
+                return {"ok": True, "status": 200, "body": body}
+    except httpx.TimeoutException:
+        return {"ok": False, "reason": "timeout"}
+    except ssl.SSLCertVerificationError:
+        return {"ok": False, "reason": "certificate"}
+    except (ssl.SSLError, httpx.ConnectError) as e:
+        cause = str(e.__cause__ or "").lower()
+        if "getaddrinfo" in cause or "name or service not known" in cause or "nodename nor servname" in cause:
+            return {"ok": False, "reason": "dns"}
+        if url.startswith("https://") and (isinstance(e, ssl.SSLError) or "ssl" in cause or "tls" in cause):
+            return {"ok": False, "reason": "tls"}
+        return {"ok": False, "reason": "connect"}
+    except httpx.HTTPError:
+        return {"ok": False, "reason": "not_http"}
+
+
+async def _verify_public_url(state: Any, url: str) -> dict:
+    ping_url = f"{url}/shared/-/ping"
+    ping = await _probe_url(ping_url)
+    if ping.get("ok"):
+        try:
+            payload = json.loads(ping.pop("body"))
+        except (ValueError, UnicodeDecodeError):
+            ping = {"ok": False, "reason": "not_mrouteagent"}
+        else:
+            value = payload.get("mrouteagent") if isinstance(payload, dict) else None
+            if not isinstance(value, str) or not value:
+                ping = {"ok": False, "reason": "not_mrouteagent"}
+            elif value != getattr(state, "ping_id", ""):
+                ping = {"ok": False, "reason": "other_instance"}
+    db = state.db
+    card = None
+    if access.api_enabled(db):
+        if db.get_setting("a2a_main"):
+            card_url = f"{url}/.well-known/agent-card.json"
+        else:
+            card_url = ""
+            # First published custom agent (safe fallback: A2A routes choose the same).
+            from . import agents as _agents
+            from pathlib import Path as _Path
+            root = _Path(db.path).parent / "agents"
+            for name in _agents.list_agents(root):
+                info = name if isinstance(name, dict) else {"name": str(name)}
+                if info.get("a2a") and not info.get("problems") and not info.get("project"):
+                    card_url = f"{url}/a2a/agents/{info['name']}/.well-known/agent-card.json"
+                    break
+        if card_url:
+            probe = await _probe_url(card_url)
+            if probe.get("ok"):
+                body = probe.pop("body")
+                try:
+                    payload = json.loads(body)
+                except (ValueError, UnicodeDecodeError):
+                    card = {"ok": False, "reason": "not_card"}
+                else:
+                    card_addr = payload.get("url") if isinstance(payload, dict) else None
+                    if not isinstance(card_addr, str) or not card_addr:
+                        card = {"ok": False, "reason": "not_card"}
+                    elif not card_addr.startswith(url):
+                        card = {"ok": False, "reason": "card_address"}
+                    else:
+                        card = {"ok": True}
+            else:
+                card = probe
+        if db.get_setting("public_url") != url:
+            card = {"ok": False, "reason": "card_unsaved"}
+    return {"ping": ping, "card": card}
+
+
 def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     api = FastAPI(title=SERVER_NAME, version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
     db = state.db
@@ -625,12 +730,18 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 return JSONResponse({"detail": "missing or invalid access token"}, status_code=401,
                                     headers={"WWW-Authenticate": "Bearer"})
             db.touch_token(row["id"])
+            if (not access.has_panel(row)
+                    and not access.is_api_entry_path(request.method, request.url.path)
+                    and not request.scope.get("mrouteagent_api_entry")):
+                return JSONResponse({"detail": "这个令牌只用于 API 接入，没有界面操作权限",
+                                     "code": "panel_forbidden"}, status_code=403)
         return await call_next(request)
 
     # -- meta ----------------------------------------------------------------
     @api.get("/meta")
     def meta():
         settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
+        on = access.api_enabled(db)
         return {
             "name": SERVER_NAME, "version": __version__, "mcp_enabled": bool(settings["mcp_enabled"]),
             "os": f"{platform.system()} {platform.release()}",
@@ -642,8 +753,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             "ocr": {"available": ocr.available(), "install": ocr.INSTALL_HINT},
             # 语音输入的本机识别：运行时与模型的状态，面板据此显示下载进度或失败原因（ADR 0060）。
             "asr": state.asr.status(),
-            # Whether the top bar shows the integration page (ADR 0057); read once per page load.
-            "integrations_enabled": bool(settings["integration_enabled"]),
+            # API 接入现算：是否有令牌勾着 api（ADR 0145）。integrations_enabled 保留兼容。
+            "api_enabled": on,
+            "integrations_enabled": on,
             # Whether the top bar shows the assistant tab (ADR 0073).
             "assistant_enabled": bool(settings["assistant_enabled"]),
         }
@@ -664,7 +776,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # integration sessions only on the integration page (ADR 0057), the
         # assistant's session only on the assistant tab (ADR 0073).
         where, params = ["s.deleted_at IS NULL", "s.ext_source = ''", "s.caller != 'assistant'",
-                         "s.team_id = ''", "s.source != 'computer'"], []
+                         "s.team_id = ''", "s.source != 'computer'",
+                         "NOT (s.source = 'chat' AND s.caller LIKE 'a2a:%')"], []
         if source:
             where.append("s.source = ?")
             params.append(source)
@@ -1267,7 +1380,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return _save_system_agent(name, body.yaml)
 
     @api.put("/agents/system/{name}")
-    def update_agent(name: str, body: AgentWriteIn, cwd: str = ""):
+    def update_agent(name: str, body: AgentWriteIn | dict[str, Any], cwd: str = ""):
+        # A2A 开关请求体只有 {"a2a": bool}；YAML 编辑请求体仍是 AgentWriteIn。
+        if isinstance(body, dict):
+            if set(body) != {"a2a"} or not isinstance(body["a2a"], bool):
+                raise HTTPException(400, "请求体只能是 {\"a2a\": true|false}")
+            return _update_agent_a2a(name, body["a2a"], cwd)
         path = _system_agent_path(name)
         if not path.is_file():
             # 项目 agent 只读：项目里的同名文件不能用系统写接口盖掉
@@ -1413,9 +1531,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.put("/sessions/{session_id}")
     def rename_session(session_id: str, body: SessionUpdateIn):
-        current = db.get_session(session_id)
-        if not current:
-            raise HTTPException(404, "session not found")
+        current = _session_writable(session_id)
         _not_integration(current)
         fields: dict[str, Any] = {}
         # The agent (ADR 0116 §6): a name selects it for the next turn, '' or
@@ -1559,6 +1675,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def session_revert_record(session_id: str, body: ChangesRevertIn):
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         ok, detail, code = changes.revert_record(db, session_id, body.path, body.index)
         if not ok:
             raise HTTPException(code, detail)
@@ -1568,6 +1685,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def session_revert_file(session_id: str, body: ChangesPathIn):
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         ok, detail, code = changes.revert_file(db, session_id, body.path)
         if not ok:
             raise HTTPException(code, detail)
@@ -1577,6 +1695,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def session_apply_edit(session_id: str, body: ChangesApplyIn):
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         ok, detail, code = changes.apply_edit(db, session_id, body.path, body.content, body.base)
         if not ok:
             raise HTTPException(code, detail)
@@ -1604,6 +1723,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def session_git_discard(session_id: str, body: ChangesPathIn):
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         ok, detail, code = changes.git_discard(db, session_id, body.path)
         if not ok:
             raise HTTPException(code, detail)
@@ -1613,6 +1733,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def session_git_discard_hunk(session_id: str, body: ChangesHunkIn):
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         ok, detail, code = changes.git_discard_hunk(db, session_id, body.path, body.index, body.header, body.body)
         if not ok:
             raise HTTPException(code, detail)
@@ -1622,6 +1743,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def session_git_apply(session_id: str, body: ChangesApplyIn):
         if not db.get_session(session_id):
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         ok, detail, code = changes.git_apply(db, session_id, body.path, body.content)
         if not ok:
             raise HTTPException(code, detail)
@@ -1649,6 +1771,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         session = db.get_session(session_id)
         if not session:
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         opts = session_options(session)
         opts["_skills"] = skills.discover(session["cwd"], system=True,
                                            system_off=skills.system_off(db))
@@ -1672,7 +1795,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/sessions/{session_id}/schedules")
     def create_schedule(session_id: str, body: ScheduleIn):
-        _session(session_id)
+        _session_writable(session_id)
         try:
             row = sched.create_schedule(db, session_id, body.prompt, body.kind, body.cron,
                                         body.at, body.interval_s, body.enabled)
@@ -1684,6 +1807,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.put("/schedules/{schedule_id}")
     def update_schedule(schedule_id: str, body: ScheduleUpdateIn):
+        _a2a_readonly_schedule(schedule_id, body=body)
         row = sched.set_schedule(db, schedule_id, body.enabled, body.prompt)
         if row is None:
             raise HTTPException(404, "schedule not found")
@@ -1821,24 +1945,38 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.post("/sessions/{session_id}/messages")
     async def send_message(session_id: str, body: MessageIn):
+        _session_writable(session_id)
         _not_integration(db.get_session(session_id))
+        shared_files = getattr(body, "shared_files", None) or []
         if not body.text.strip():
-            if body.attachments:
-                raise HTTPException(400, "a message with images needs text too")
+            if body.attachments or shared_files:
+                raise HTTPException(400, "a message with files needs text too")
             raise HTTPException(400, "the message is empty")
         session = db.get_session(session_id)
+        base = shared.shared_dir(db, session_id)
+        uploads = []
+        if shared_files:
+            _uploadable_session(session_id)
+            for rel in shared_files:
+                f = base / str(rel)
+                if not rel or not f.is_file() or not f.resolve().is_relative_to(base.resolve()):
+                    raise HTTPException(400, f"共享文件不存在：{rel}")
+                uploads.append({"path": str(rel), "size": f.stat().st_size})
+        text = shared.attach_uploaded(body.text.strip(), uploads, base) if uploads else body.text.strip()
         if session and session["source"] == TEAM_SOURCE:
             # agent 团队（ADR 0121）：路由、接力与时间线落库都在 TaskManager.send
             # 里做（定时任务与回送同一条路）；这里只做图片的会话级校验。
             general = next((m for m in db.team_members(session_id, deleted=False) if not m["agent"]), None)
             ids = _check_images(general["id"], body.attachments) if body.attachments else []
-            task_id = state.tasks.send(session_id, body.text.strip(), caller=body.caller.strip() or "panel",
-                                       interrupt=body.interrupt, attachments=ids)
+            task_id = state.tasks.send(session_id, text, caller=body.caller.strip() or "panel",
+                                       interrupt=body.interrupt, attachments=ids,
+                                       meta={"uploads": uploads} if uploads else None)
             return {"task_id": task_id, "is_team": True, "waiting": state.tasks.is_waiting(task_id)}
         ids = _check_images(session_id, body.attachments) if body.attachments else []
         try:
-            task_id = state.tasks.send(session_id, body.text.strip(), caller=body.caller.strip() or "panel",
-                                       interrupt=body.interrupt, attachments=ids)
+            task_id = state.tasks.send(session_id, text, caller=body.caller.strip() or "panel",
+                                       interrupt=body.interrupt, attachments=ids,
+                                       meta={"uploads": uploads} if uploads else None)
         except LookupError as e:
             raise HTTPException(404, str(e)) from e
         # A person's message clears any mark, follow-up and in progress too; a
@@ -1994,6 +2132,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         session = db.get_session(session_id)
         if not session:
             raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
         _not_integration(session)
         if json.loads(session["messages"]) == [] and not db.one(
                 "SELECT 1 AS x FROM tasks WHERE session_id = ? AND status IN ('queued', 'running') LIMIT 1",
@@ -2371,6 +2510,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     async def withdraw_task(task_id: str):
         """Take back a chat message that has not started yet; it is removed."""
         _task(task_id)
+        _a2a_readonly_task(task_id)
         task = state.tasks.withdraw(task_id)
         if task is None:
             raise HTTPException(409, "only a chat message that has not started can be taken back")
@@ -3005,8 +3145,28 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return out
 
     @api.put("/settings")
-    async def put_settings(body: SettingsIn):
+    async def put_settings(request: Request, body: SettingsIn):
         data = body.model_dump(exclude_none=True)
+        raw = body.model_dump(exclude_unset=True)
+        retired = [k for k in access.RETIRED_SETTINGS if k in raw]
+        if retired:
+            key = retired[0]
+            raise HTTPException(400, f"{key} 已取消：{access.RETIRED_SETTINGS[key]}")
+        admin = access.admin_token(db, request.headers) is not None
+        if ("public_url" in data or "a2a_main" in data) and not admin:
+            raise HTTPException(403, "只有管理员令牌可以修改对外地址与 A2A 设置")
+        if "public_url" in data:
+            try:
+                db.set_setting("public_url", access.validate_public_url(data["public_url"]))
+            except access.PublicUrlError as e:
+                raise HTTPException(400, str(e)) from None
+        if "a2a_main" in data:
+            db.set_setting("a2a_main", bool(data["a2a_main"]))
+        if "shared_upload_max_mb" in data:
+            value = int(data["shared_upload_max_mb"])
+            if not 1 <= value <= 10240:
+                raise HTTPException(400, "shared_upload_max_mb must be between 1 and 10240")
+            db.set_setting("shared_upload_max_mb", value)
         if "currency" in data:
             if data["currency"] not in prices.CURRENCIES:
                 raise HTTPException(400, f"currency must be one of {', '.join(prices.CURRENCIES)}")
@@ -3163,8 +3323,6 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                                                     str(integrations.root(db)))
             except agents.AgentError as e:
                 raise HTTPException(400, str(e)) from None
-        if "integration_enabled" in data:
-            db.set_setting("integration_enabled", bool(data["integration_enabled"]))
         if "integration_model_sort" in data:
             db.set_setting("integration_model_sort", data["integration_model_sort"])
         if "integration_model_id" in data:
@@ -3182,25 +3340,254 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             db.set_setting("integration_agent", data["integration_agent"])
         state.integrations.sync_sessions()
 
+    # -- public_url verify (ADR 0145 §3) ------------------------------------------
+    @api.post("/settings/public-url/verify")
+    async def verify_public_url(request: Request, body: PublicUrlVerifyIn):
+        """Server-side check of `<public_url>/shared/-/ping` (and the agent card
+        when API access is on). Only administrators; the result is not stored."""
+        if access.admin_token(db, request.headers) is None:
+            raise HTTPException(403, "只有管理员令牌可以验证对外地址")
+        try:
+            url = access.validate_public_url(body.public_url)
+        except access.PublicUrlError as e:
+            raise HTTPException(400, str(e)) from None
+        if not url:
+            raise HTTPException(400, "public_url 不能为空")
+        return await _verify_public_url(state, url)
+
+    # -- shared file upload (ADR 0143; spec §4.3) ----------------------------------
+    def _uploadable_session(session_id: str) -> dict:
+        session = _session_writable(session_id)
+        source = session.get("source") or ""
+        caller = session.get("caller") or ""
+        allowed = (source == "team" or
+                   (source == "chat" and not session.get("ext_source")
+                    and not session.get("team_id") and not caller.startswith("a2a:")))
+        if not allowed:
+            raise HTTPException(409, "该会话不能上传共享文件（只有人在面板里说话的对话与团队会话可以）")
+        return session
+
+    @api.post("/sessions/{session_id}/shared-files")
+    async def upload_shared_file(session_id: str, file: UploadFile = File(...)):
+        _uploadable_session(session_id)
+        limit = int(db.get_setting("shared_upload_max_mb"))
+
+        def reader(size: int = 64 * 1024):
+            return file.file.read(size)
+
+        try:
+            return await asyncio.to_thread(shared.save_upload, db, session_id,
+                                           file.filename or "", reader, limit)
+        except shared.TooLarge as e:
+            raise HTTPException(413, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
+    # -- A2A panel views (ADR 0145 §5–6; spec §5) ----------------------------------
+    @api.get("/a2a/agents")
+    def a2a_agents():
+        """Catalog for the A2A settings page (read open, per ADR 0145)."""
+        root = Path(agents.system_agents_dir())
+        out = [{"name": "main", "display_name": "通用 Agent", "main": True,
+                "a2a": bool(db.get_setting("a2a_main")),
+                "description": "General agent", "icon": "🤖", "status": "ok", "problems": []}]
+        base = (db.get_setting("public_url") or "").rstrip("/")
+        for item in agents.list_agents(system_dir=str(root)):
+            if item["source"] != "system" or item["shadowed"]:
+                continue
+            published = bool(item["ok"] and item.get("a2a"))
+            out.append({"name": item["name"], "display_name": item.get("display_name") or item["name"],
+                        "main": False, "a2a": published,
+                        "description": item.get("description") or "", "icon": item.get("icon") or "🤖",
+                        "status": "ok" if item["ok"] else "error",
+                        "problems": item.get("errors") or [],
+                        "card_url": a2a.card_url_for(base, item["name"]) if published and base else ""})
+        if out[0]["a2a"] and base:
+            out[0]["card_url"] = a2a.card_url_for(base, "main")
+        else:
+            out[0]["card_url"] = ""
+        return out[:100]
+
+    def _update_agent_a2a(name: str, enabled: bool, cwd: str = ""):
+        """In-place edit of only the `a2a` YAML key, preserving comments,
+        key order and line endings (spec §5)."""
+        path = _system_agent_path(name)
+        if not path.is_file():
+            if agents.find(_agent_cwd(cwd), name) is not None:
+                raise HTTPException(409, f"agent <{name}> 是项目 agent，只读，不能修改")
+            raise HTTPException(404, f"找不到系统 agent <{name}>")
+        try:
+            before = agents.parse(path.read_text(encoding="utf-8"), name)
+        except agents.AgentError as e:
+            raise HTTPException(400, str(e)) from None
+        text = path.read_text(encoding="utf-8")
+        nl = "\r\n" if "\r\n" in text else "\n"
+        lines = text.splitlines(keepends=True)
+        idx = next((i for i, line in enumerate(lines) if re.match(r"^\s*a2a\s*:", line)), None)
+        if idx is not None:
+            lines[idx] = re.sub(r"^(\s*a2a\s*:\s*).*?((\r?\n)?$)",
+                                lambda m: m.group(1) + ("true" if enabled else "false") + (m.group(2) or nl),
+                                lines[idx])
+            new_text = "".join(lines)
+        else:
+            new_text = text
+            if new_text and not new_text.endswith(("\n", "\r")):
+                new_text += nl
+            new_text += f"a2a: {'true' if enabled else 'false'}{nl}"
+        try:
+            after = agents.parse(new_text, name)
+        except agents.AgentError as e:
+            raise HTTPException(400, str(e)) from None
+        if {k: v for k, v in before["keys"].items() if k != "a2a"} != \
+                {k: v for k, v in after["keys"].items() if k != "a2a"}:
+            raise HTTPException(400, "改写 a2a 会影响其它配置，已拒绝")
+        path.write_text(new_text, encoding="utf-8")
+        return {"ok": True, "name": name, "a2a": enabled}
+
+    @api.get("/a2a/sessions")
+    def a2a_sessions():
+        """Custom-agent A2A conversations for the read-only viewer (read open)."""
+        rows = db.all(
+            "SELECT s.id, s.agent, s.title, s.caller, s.updated_at, s.deleted_at, "
+            "(SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS turns, "
+            "(SELECT t.status FROM tasks t WHERE t.session_id = s.id ORDER BY t.created_at DESC LIMIT 1) AS status "
+            "FROM sessions s WHERE s.source = 'chat' AND s.caller LIKE 'a2a:%' AND s.agent != '' "
+            "ORDER BY s.updated_at DESC LIMIT 100")
+        out = []
+        for r in rows:
+            meta = a2a._task_meta(db.one("SELECT meta FROM tasks WHERE session_id = ? ORDER BY created_at LIMIT 1",
+                                         (r["id"],)) or {})
+            out.append({"id": r["id"], "agent": r["agent"], "title": r["title"],
+                        "context_id": meta.get("a2a_context_id", ""),
+                        "token_name": meta.get("a2a_token_name", ""),
+                        "turns": r["turns"], "updated_at": r["updated_at"],
+                        "status": r["status"] or "", "deleted": bool(r["deleted_at"])})
+        return out
+
+    @api.get("/a2a/prompt-preview")
+    def a2a_prompt_preview(session: str = "", agent: str = ""):
+        """Prompt preview for an A2A session or a new conversation with an agent."""
+        if session:
+            row = db.get_session(session)
+            if row is None:
+                raise HTTPException(400, "session not found")
+            settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
+            out = state.agent._preview(row, "chat", settings,
+                                       bool(session_options(row).get("system_mcp")),
+                                       bool(session_options(row).get("system")))
+            return out
+        if agent == "main":
+            return state.agent.preview_task()
+        if not agent:
+            raise HTTPException(400, "session or agent is required")
+        path = _system_agent_path(agent)
+        if not path.is_file() or agents.find(_agent_cwd(""), agent) is not None:
+            raise HTTPException(400, f"agent <{agent}> 找不到或不可发布")
+        try:
+            definition = agents.parse(path.read_text(encoding="utf-8"), agent)
+        except agents.AgentError as e:
+            raise HTTPException(400, str(e)) from None
+        keys = definition["keys"]
+        opts = {"project_mcp": False, "system_mcp": False, "skills": False,
+                "system": False, "project_instructions": False, "system_instructions": False,
+                "vision": False, "schedules": False, "bash_bg": True,
+                "memory": bool(keys.get("memory")),
+                "tasks": bool(keys.get("subagents")), "modify_exec": True}
+        settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
+        out = state.agent._preview({"source": "chat", "cwd": "{cwd}", "options": json.dumps(opts)},
+                                   "chat", settings, False, False,
+                                   extra=(keys.get("prompt") or ""))
+        return out
+
     # -- access tokens ---------------------------------------------------------
     @api.post("/auth/check")
     def auth_check(request: Request):
-        """Tells the panel whether the token it holds is valid (the middleware
-        has already answered 401 if it is not) and what it may do: manage the
-        tokens, use the terminal (ADR 0061)."""
+        """Tells the panel whether the token it holds is valid and what it may do
+        (ADR 0061, 0146). A token without `panel` is refused with 403 by the
+        middleware, and the login box shows that it is API-only."""
         row = db.find_token(extract_token(request.headers)) or {}
         return {"ok": True, "admin": bool(row.get("admin")), "terminal": bool(row.get("terminal")),
-                "computer": bool(row.get("computer"))}
+                "computer": bool(row.get("computer")), "panel": bool(row.get("panel")),
+                "api": bool(row.get("api"))}
 
     def _token_out(t: dict) -> dict:
         out = {"id": t["id"], "name": t["name"], "prefix": t["prefix"],
                "created_at": t["created_at"], "last_used_at": t["last_used_at"],
-               "external": bool(t.get("external")), "admin": bool(t.get("admin")),
-               "terminal": bool(t.get("terminal")), "webhook": bool(t.get("webhook")),
+               "api": bool(t.get("api")), "panel": bool(t.get("panel")),
+               "admin": bool(t.get("admin")), "terminal": bool(t.get("terminal")),
                "computer": bool(t.get("computer"))}
         if t.get("token"):
             out["token"] = t["token"]  # stored in plain text, so the panel can copy it again
         return out
+
+    def _api_from_body(body) -> bool | None:
+        """Fold legacy external/webhook/a2a names into `api` (spec §2)."""
+        if body.api is not None:
+            return bool(body.api)
+        legacy = [bool(v) for v in (body.external, body.webhook, body.a2a) if v is not None]
+        return any(legacy) if legacy else None
+
+    def _check_token_permissions(body, *, creating: bool, current=None) -> tuple[bool, bool | None, bool | None]:
+        api = _api_from_body(body)
+        panel = bool(body.panel) if creating or body.panel is not None else None
+        if creating:
+            admin = bool(body.admin)
+            terminal = body.terminal
+        else:
+            admin = body.admin
+            terminal = body.terminal
+        if panel is False:
+            if admin is True or body.admin is True:
+                raise HTTPException(400, "先取消管理员，才能取消界面操作")
+            if terminal is True or body.terminal is True:
+                raise HTTPException(400, "先取消终端，才能取消界面操作")
+            if current is not None and (current.get("admin") or current.get("terminal")) and (
+                    body.admin is None and body.terminal is None):
+                raise HTTPException(400, "先取消管理员与终端，才能取消界面操作")
+        if terminal is True and panel is None and current is not None and not current.get("panel"):
+            raise HTTPException(400, "先勾上界面操作，才能勾终端")
+        if admin is True and panel is None:
+            panel = True
+        if creating and admin and terminal is None:
+            terminal = True
+        if creating and panel is True and not any((api, admin, terminal)) and body.computer:
+            panel = False
+        return api, panel, terminal
+
+    def _a2a_readonly(session_id: str) -> None:
+        """Panel writes to A2A custom-agent conversations are refused (spec §3.4)."""
+        session = db.get_session(session_id)
+        if session and session["source"] == "chat" and (session.get("caller") or "").startswith("a2a:"):
+            raise HTTPException(409, "A2A 会话只读：请通过 A2A 接口继续对话，或在面板里删除/停用该会话")
+
+    def _session_writable(session_id: str) -> dict:
+        session = db.get_session(session_id)
+        if not session or session["deleted_at"]:
+            raise HTTPException(404, "session not found")
+        _a2a_readonly(session_id)
+        return session
+
+    def _a2a_readonly_task(task_id: str) -> None:
+        task = db.get_task(task_id)
+        if task and task.get("session_id"):
+            session = db.get_session(task["session_id"])
+            if session and session["source"] == "chat" and (session.get("caller") or "").startswith("a2a:"):
+                raise HTTPException(409, "A2A 会话只读：请用 POST /api/tasks/{id}/cancel 取消，而不是删行")
+
+    def _a2a_readonly_schedule(schedule_id: str, *, disable_only: bool = False,
+                               body: Any = None) -> None:
+        row = sched.get_schedule(db, schedule_id)
+        if row is None:
+            return
+        session = db.get_session(row["session_id"])
+        if not (session and session["source"] == "chat" and (session.get("caller") or "").startswith("a2a:")):
+            return
+        if not disable_only:
+            raise HTTPException(409, "A2A 会话只读：新建定时任务不可用")
+        if body is not None:
+            raw = body.model_dump(exclude_unset=True)
+            if body.prompt is not None or body.enabled is not True or "enabled" not in raw:
+                raise HTTPException(409, "A2A 会话只读：定时任务只能停用或删除")
 
     def _admin(request: Request) -> dict:
         """Only an administrator token manages the tokens, the list included
@@ -3221,25 +3608,29 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     def create_token(request: Request, body: TokenIn):
         """The server generates the value; it is returned this once and cannot be retrieved later."""
         _admin(request)
-        out = db.create_token(body.name, external=body.external, admin=body.admin, terminal=body.terminal,
-                              webhook=body.webhook, computer=body.computer)
+        api, panel, terminal = _check_token_permissions(body, creating=True)
+        out = db.create_token(body.name, api=bool(api), panel=bool(panel),
+                              admin=bool(body.admin), terminal=terminal, computer=body.computer)
         return {**_token_out(out), "token": out["token"]}
 
     # Async: taking the terminal away drops that token's terminal connections,
     # which live on the event loop.
     @api.put("/tokens/{tid}")
     async def update_token(request: Request, tid: int, body: TokenUpdateIn):
-        """Tick or untick the token's permissions: administrator, external API
-        (ADR 0057), terminal (ADR 0062)."""
+        """Tick or untick the token's permissions (ADR 0061, 0144–0146)."""
         _admin(request)
+        current = db.one("SELECT * FROM tokens WHERE id = ?", (tid,))
+        if current is None:
+            raise HTTPException(404, "token not found")
+        api, panel, terminal = _check_token_permissions(body, creating=False, current=current)
         try:
-            row = db.update_token(tid, external=body.external, admin=body.admin, terminal=body.terminal,
-                                  webhook=body.webhook, computer=body.computer)
+            row = db.update_token(tid, api=api, panel=panel, admin=body.admin,
+                                  terminal=terminal, computer=body.computer)
         except LastAdminError as e:
             raise HTTPException(400, str(e)) from None
         if row is None:
             raise HTTPException(404, "token not found")
-        if not row["terminal"]:
+        if not row["terminal"] or not row["panel"]:
             state.terminal.revoke(tid)
         return {"ok": True, "token": _token_out(row)}
 
@@ -3424,7 +3815,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if row is None:
             await ws.close(code=terminal.CLOSE_UNAUTHORIZED)
             return
-        if not row.get("terminal"):
+        if not row.get("terminal") or not access.has_panel(row):
             await ws.close(code=terminal.CLOSE_FORBIDDEN)
             return
         db.touch_token(row["id"])
@@ -3432,25 +3823,25 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         def allowed() -> bool:
             # every message re-checks: the token may have lost the terminal or be gone,
             # also through `mrouteagent token --reset` from another process
-            now = db.one("SELECT terminal FROM tokens WHERE id = ?", (row["id"],))
-            return bool(now and now["terminal"])
+            now = db.one("SELECT terminal, panel FROM tokens WHERE id = ?", (row["id"],))
+            return bool(now and now["terminal"] and now["panel"])
 
         await state.terminal.serve(ws, row["id"], first, allowed)
 
-    # -- integrations (ADR 0057) --------------------------------------------------
+    # -- integrations (ADR 0057, 0144, 0145) ---------------------------------------
     def _integrations_on() -> None:
-        if not integrations.enabled(db):
-            raise HTTPException(404, "integrations are off: switch them on in the integration settings")
+        if not access.api_enabled(db):
+            raise HTTPException(404, "API 接入未启用：给令牌勾「API 接入」")
 
     def _external(request: Request) -> None:
-        """The integration API wants the switch on and a token ticked for it."""
+        """The integration API wants an existing token ticked for API access."""
         _integrations_on()
         row = db.find_token(extract_token(request.headers))
         if row is None:
             raise HTTPException(401, "missing or invalid access token", headers={"WWW-Authenticate": "Bearer"})
-        if not row.get("external"):
-            raise HTTPException(403, "this access token may not use the integration API: tick "
-                                     "\"external API\" for it under the access tokens")
+        if not access.has_api(row):
+            raise HTTPException(403, "this access token may not use the API: tick "
+                                     "\"API 接入\" for it under the access tokens")
         db.touch_token(row["id"])
 
     def _integration(fn, *args):
@@ -3516,8 +3907,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                             yield f"id: {ev['id']}\nevent: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
                         if len(rows) < 500:
                             break
-                    if not integrations.enabled(db):
-                        return  # switched off: the stream ends, reconnecting gets 404
+                    # Every event re-checks the token: losing `api` ends the stream.
+                    now = db.find_token(extract_token(request.headers))
+                    if not access.api_enabled(db) or not access.has_api(now):
+                        return
                     try:
                         await asyncio.wait_for(flag.wait(), 15)
                     except asyncio.TimeoutError:
@@ -3540,8 +3933,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         out["cwd"] = str(integrations.root(db))
         return out
 
-    # 面板详情弹窗的两个写操作（ADR 0095）：任何有效面板写令牌都能调用（中间件已校验），
-    # 不要求「外部 API 接入」勾选，所以不用 _external()；接入总开关仍然检查。
+    # 面板的接入会话管理（列表/预览/停止/撤排队）同样经 _integrations_on()：
+    # 「API 接入」关着时全部 404（spec 0142 §2；与旧 integration_enabled=false 一致）。
     def _panel_integration_session(session_id: str) -> dict:
         session = db.get_session(session_id)
         if session is None or not session["ext_source"]:
@@ -3663,9 +4056,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         row = db.find_token(extract_token(request.headers))
         if row is None:
             raise HTTPException(401, "missing or invalid access token", headers={"WWW-Authenticate": "Bearer"})
-        if not row.get("webhook"):
+        if not access.api_enabled(db):
+            raise HTTPException(404, "API 接入未启用：给令牌勾「API 接入」")
+        if not access.has_api(row):
             raise HTTPException(403, "this access token may not use the assistant webhook: tick "
-                                     "\"webhook\" for it under the access tokens")
+                                     "\"API 接入\" for it under the access tokens")
         if not assistant.enabled(db):
             raise HTTPException(404, "sentinel is off: switch it on in the sentinel settings")
         db.touch_token(row["id"])

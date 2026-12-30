@@ -64,7 +64,7 @@ def ensure_self_token(db) -> str:
     """
     row = db.one(
         "SELECT id, token FROM tokens WHERE name = ? AND computer = 1 AND admin = 0 "
-        "AND external = 0 AND terminal = 0 AND webhook = 0 ORDER BY id LIMIT 1",
+        "AND api = 0 AND panel = 0 AND terminal = 0 ORDER BY id LIMIT 1",
         (SELF_TOKEN_NAME,))
     if row is not None and row.get("token"):
         return str(row["token"])

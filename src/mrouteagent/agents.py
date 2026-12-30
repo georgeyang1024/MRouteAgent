@@ -61,7 +61,7 @@ ASSISTANT_MAX_STEPS = 90  # 值守常驻会话的步数（assistant.ensure_sessi
 
 # agent 可写的布尔开关（ADR 0116 第 4 节）；委派能力由 subagents 一项决定。
 BOOL_KEYS = ("modify_exec", "bash_bg", "schedules", "subagents", "vision", "image_gen", "video_gen",
-             "memory", "project_instructions", "system_instructions")
+             "memory", "project_instructions", "system_instructions", "a2a")
 LIST_KEYS = ("skills", "mcp", "tools_allow", "tools_deny")
 ALL_KEYS = ("name", "description", "icon", "prompt", "model", "computer", *BOOL_KEYS, *LIST_KEYS,
             "compaction_threshold", "max_steps", "timeout_s")
@@ -248,7 +248,8 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
             item = {"name": name, "display_name": name, "path": file, "source": source,
                     "system": source == "system",
                     "ok": False, "errors": [], "notes": [], "description": "", "icon": "🤖",
-                    "model": None, "computer": "", "subagents": None, "shadowed": any(f["name"] == name for f in found)}
+                    "model": None, "computer": "", "subagents": None, "a2a": False,
+                    "shadowed": any(f["name"] == name for f in found)}
             problem = name_problem(name)
             if problem:
                 item["errors"].append(problem)
@@ -260,7 +261,8 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
                                 icon=definition["keys"].get("icon", "🤖"),
                                 model=definition["keys"].get("model"),
                                 computer=definition["keys"].get("computer") or "",
-                                subagents=definition["keys"].get("subagents"), notes=definition["notes"])
+                                subagents=definition["keys"].get("subagents"),
+                                a2a=bool(definition["keys"].get("a2a")), notes=definition["notes"])
                 except AgentError as e:
                     item["errors"].append(str(e))
             found.append(item)

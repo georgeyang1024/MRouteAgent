@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import datetime
+import logging
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from typing import Any
 from . import files
 from .auth import hash_token, new_token
 from .defaults import DEFAULT_SETTINGS, RETENTION_MAX, RETENTION_MIN
+
+log = logging.getLogger(__name__)
 
 
 class LastAdminError(ValueError):
@@ -163,6 +166,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   team_seen INTEGER NOT NULL DEFAULT 0,
   options TEXT NOT NULL DEFAULT '{}',
   messages TEXT NOT NULL DEFAULT '[]',
+  -- 共享文件的随机会话级 32 位 hex 标识（ADR 0143）；不是会话 id。
+  share_id TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
   deleted_at REAL
@@ -217,7 +222,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   depends_on TEXT NOT NULL DEFAULT '[]',
   attachments TEXT NOT NULL DEFAULT '[]',
   exchange INTEGER NOT NULL DEFAULT 0,
-  meta TEXT NOT NULL DEFAULT '{}'
+  meta TEXT NOT NULL DEFAULT '{}',
+  -- 定稿回复里识别出的共享文件相对路径，JSON 数组（ADR 0143）。
+  shared_files TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at);
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
@@ -250,7 +257,11 @@ CREATE TABLE IF NOT EXISTS tokens (
   admin INTEGER NOT NULL DEFAULT 0,
   terminal INTEGER NOT NULL DEFAULT 0,
   webhook INTEGER NOT NULL DEFAULT 0,
-  computer INTEGER NOT NULL DEFAULT 0
+  computer INTEGER NOT NULL DEFAULT 0,
+  -- API 接入（三入口合一）与界面操作权限（ADR 0144/0145/0146）。
+  -- 旧列 external/webhook/a2a 留表只为升级与退回旧版本，运行逻辑不再读写。
+  api INTEGER NOT NULL DEFAULT 0,
+  panel INTEGER NOT NULL DEFAULT 1
 );
 -- Computers (ADR 0130): remote MRouteAgent instances a turn can be dispatched to.
 -- The token is stored in plain text like provider keys (never returned by the API).
@@ -743,7 +754,8 @@ class Database:
                 "UPDATE sessions SET updated_at = MAX(updated_at,"
                 "  COALESCE((SELECT MAX(tm.created_at) FROM team_messages tm WHERE tm.group_id = sessions.id), 0))"
                 " WHERE source = 'team'")
-            if "tasks" in tables:
+            task_cols_now = {r["name"] for r in self._conn.execute("PRAGMA table_info(tasks)")}
+            if "tasks" in tables and {"session_id", "finished_at", "started_at", "created_at"} <= task_cols_now:
                 self._conn.execute(
                     "UPDATE sessions SET updated_at = MAX(updated_at,"
                     "  COALESCE((SELECT MAX(COALESCE(t.finished_at, t.started_at, t.created_at)) FROM tasks t "
@@ -808,18 +820,143 @@ class Database:
         # A turn that ran out of time is one kind of over-limit now (ADR 0103).
         if cols:
             self._conn.execute("UPDATE tasks SET status = 'over_limit' WHERE status = 'timeout'")
-        if not cols or "session_id" in cols:
+        if cols and "session_id" not in cols:
+            # Databases from before sessions existed: give every task its own session.
+            self._conn.executescript(SCHEMA.split("CREATE TABLE IF NOT EXISTS tasks")[0])
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE")
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'task'")
+            for t in self._conn.execute("SELECT * FROM tasks").fetchall():
+                sid = "s_" + t["id"]
+                self._conn.execute(
+                    "INSERT INTO sessions(id, title, cwd, source, caller, created_at, updated_at) VALUES(?, ?, ?, 'mcp', ?, ?, ?)",
+                    (sid, t["instruction"][:60], t["cwd"], t["caller"], t["created_at"], t["finished_at"] or t["created_at"]),
+                )
+                self._conn.execute("UPDATE tasks SET session_id = ? WHERE id = ?", (sid, t["id"]))
+        self._migrate_a2a_shared_files()
+
+    def _migrate_a2a_shared_files(self) -> None:
+        """One-shot migration for A2A / shared files / token api+panel (ADR 0144–0146).
+
+        A single BEGIN IMMEDIATE covers identifying the old computer-only
+        tokens before `panel` is added, adding the columns, folding the old
+        external/webhook/a2a bits into `api`, clearing the api bit when the old
+        master switch was off, and stamping `api_switch_retired`. Failure rolls
+        everything back so the next start tries again. New databases get these
+        columns from SCHEMA and only need the stamp.
+        """
+        from . import access
+
+        # New databases get every column from SCHEMA and need only the stamp.
+        token_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tokens)")}
+        session_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(sessions)")}
+        task_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tasks)")}
+        if not token_cols:
+            return  # _migrate runs before run_schema(SCHEMA) on a fresh database
+        if ({"api", "panel"} <= token_cols and "share_id" in session_cols
+                and "shared_files" in task_cols):
+            if {r["name"] for r in self._conn.execute("PRAGMA table_info(settings)")}:
+                self._conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('api_switch_retired', '1')")
+                self._conn.execute("UPDATE tokens SET panel = 1 WHERE admin = 1 AND panel = 0")
             return
-        self._conn.executescript(SCHEMA.split("CREATE TABLE IF NOT EXISTS tasks")[0])
-        self._conn.execute("ALTER TABLE tasks ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE")
-        self._conn.execute("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'task'")
-        for t in self._conn.execute("SELECT * FROM tasks").fetchall():
-            sid = "s_" + t["id"]
-            self._conn.execute(
-                "INSERT INTO sessions(id, title, cwd, source, caller, created_at, updated_at) VALUES(?, ?, ?, 'mcp', ?, ?, ?)",
-                (sid, t["instruction"][:60], t["cwd"], t["caller"], t["created_at"], t["finished_at"] or t["created_at"]),
-            )
-            self._conn.execute("UPDATE tasks SET session_id = ? WHERE id = ?", (sid, t["id"]))
+
+        old_computer_only = []
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            token_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tokens)")}
+            # Inside the transaction, before adding `panel`: old computer-only
+            # tokens must stay computer-only or the migration would hand them
+            # the whole panel (security-a2a-shared-files-design risk 1).
+            if {"computer", "admin", "terminal"} <= token_cols and "panel" not in token_cols:
+                api_bits = [k for k in ("external", "webhook", "a2a") if k in token_cols]
+                cond = ["computer = 1", "admin = 0", "terminal = 0"]
+                cond += [f"COALESCE({k}, 0) = 0" for k in api_bits]
+                old_computer_only = [r["id"] for r in self._conn.execute(
+                    f"SELECT id FROM tokens WHERE {' AND '.join(cond)} ORDER BY id")]
+            if "api" not in token_cols:
+                self._conn.execute("ALTER TABLE tokens ADD COLUMN api INTEGER NOT NULL DEFAULT 0")
+            if "panel" not in token_cols:
+                self._conn.execute("ALTER TABLE tokens ADD COLUMN panel INTEGER NOT NULL DEFAULT 1")
+            if old_computer_only:
+                ids = ", ".join(str(i) for i in old_computer_only)
+                self._conn.execute(f"UPDATE tokens SET panel = 0 WHERE id IN ({ids})")
+                log.warning("旧 computer-only 令牌升级后保持只限电脑接口：%s", ids)
+            if session_cols and "share_id" not in session_cols:
+                self._conn.execute("ALTER TABLE sessions ADD COLUMN share_id TEXT NOT NULL DEFAULT ''")
+            if task_cols and "shared_files" not in task_cols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN shared_files TEXT NOT NULL DEFAULT '[]'")
+            old_bits = [k for k in ("external", "webhook", "a2a") if k in token_cols]
+            if old_bits:
+                expr = " OR ".join(f"COALESCE({k}, 0)" for k in old_bits)
+                self._conn.execute(f"UPDATE tokens SET api = CASE WHEN {expr} THEN 1 ELSE 0 END")
+            else:
+                self._conn.execute("UPDATE tokens SET api = 0")
+            settings_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(settings)")}
+            if settings_cols:
+                if not self._conn.execute("SELECT 1 FROM settings WHERE key = 'api_enabled'").fetchone():
+                    self._conn.execute("INSERT INTO settings(key, value) VALUES('api_enabled', 'false')")
+                retired = self._conn.execute("SELECT 1 FROM settings WHERE key = 'api_switch_retired'").fetchone()
+            else:
+                retired = True
+            if not retired:
+                old = self._conn.execute("SELECT value FROM settings WHERE key = 'api_enabled'").fetchone()
+                if old is None:
+                    # Legacy install with no master switch saved: old behaviour was off.
+                    self._conn.execute("INSERT INTO settings(key, value) VALUES('api_enabled', 'false')")
+                    old_value = False
+                else:
+                    try:
+                        old_value = bool(json.loads(old["value"]))
+                    except (ValueError, TypeError):
+                        old_value = False
+                if not old_value:
+                    cleared = [r["name"] for r in self._conn.execute(
+                        "SELECT name FROM tokens WHERE api = 1 ORDER BY id")]
+                    if cleared:
+                        self._conn.execute("UPDATE tokens SET api = 0")
+                        log.warning("API 接入总开关原来关着，已取消这些令牌的 api 勾选：%s；要用的话去面板重新勾上",
+                                    ", ".join(cleared))
+                a2a_cwd = self._conn.execute("SELECT value FROM settings WHERE key = 'a2a_cwd'").fetchone()
+                if a2a_cwd:
+                    try:
+                        cwd = json.loads(a2a_cwd["value"])
+                    except (ValueError, TypeError):
+                        cwd = a2a_cwd["value"]
+                    if cwd:
+                        log.warning("设置 a2a_cwd=%s 已失效：A2A 工作目录现在按令牌分在 <数据目录>/a2a/<令牌名>-<令牌编号>/", cwd)
+                inherited = []
+                for key in ("shared_public_url", "a2a_public_url"):
+                    row = self._conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+                    if not row:
+                        continue
+                    try:
+                        candidate = json.loads(row["value"])
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(candidate, str) or not candidate.strip():
+                        continue
+                    inherited.append((key, candidate))
+                if inherited:
+                    if len(inherited) > 1 and inherited[0][1] != inherited[1][1]:
+                        log.warning("旧的对外地址 shared_public_url 与 a2a_public_url 不同，取前者：%s", inherited[0][1])
+                    elif inherited[0][0] == "a2a_public_url":
+                        log.warning("对外地址由 a2a_public_url 迁移而来，现在也用于共享文件链接与接入回复")
+                    chosen = inherited[0][1]
+                    try:
+                        normalized = access.validate_public_url(chosen)
+                    except access.PublicUrlError:
+                        log.warning("旧的对外地址 %r 不合新格式，未迁移，请重新设置 public_url", chosen)
+                    else:
+                        if not self._conn.execute("SELECT 1 FROM settings WHERE key = 'public_url'").fetchone():
+                            self._conn.execute("INSERT INTO settings(key, value) VALUES('public_url', ?)",
+                                               (json.dumps(normalized, ensure_ascii=False),))
+                if settings_cols:
+                    self._conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('api_switch_retired', '1')")
+            if settings_cols:
+                self._conn.execute("UPDATE tokens SET panel = 1 WHERE admin = 1 AND panel = 0")
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         with self._lock:
@@ -896,29 +1033,39 @@ class Database:
     def list_tokens(self) -> list[dict]:
         return self.all("SELECT * FROM tokens ORDER BY id")
 
-    def create_token(self, name: str, external: bool = False, admin: bool = False,
-                     terminal: bool | None = None, webhook: bool = False,
-                     computer: bool = False) -> dict:
-        """A new token. `terminal` left out follows `admin`: an administrator
-        gets the terminal unless told otherwise (ADR 0061)."""
+    def create_token(self, name: str, api: bool = False, admin: bool = False,
+                     terminal: bool | None = None, panel: bool = True,
+                     computer: bool = False, external: bool = False,
+                     webhook: bool = False) -> dict:
+        """A new token. `terminal` left out follows `admin`; `panel` is on by
+        default (ADR 0144–0146). Old names are accepted for callers and folded
+        into `api`."""
         value = new_token()
         now = time.time()
         name = name.strip()[:60] or "default"
         terminal = admin if terminal is None else terminal
+        api = bool(api or external or webhook)
+        # Only `computer` requested: keep the ADR 0130 computer-only lock
+        # (security-a2a-shared-files-design risk 2).
+        if panel is True and not any((api, admin, terminal)) and computer:
+            panel = False
+        panel = True if admin else bool(panel)
+        terminal = bool(terminal) if panel else False
         self.execute(
-            "INSERT INTO tokens(name, token, token_hash, prefix, created_at, external, admin, terminal, webhook, computer) "
+            "INSERT INTO tokens(name, token, token_hash, prefix, created_at, api, admin, terminal, panel, computer) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (name, value, hash_token(value), value[:12], now, int(bool(external)), int(bool(admin)),
-             int(bool(terminal)), int(bool(webhook)), int(bool(computer))),
+            (name, value, hash_token(value), value[:12], now, int(api), int(bool(admin)),
+             int(terminal), int(panel), int(bool(computer))),
         )
         row = self.one("SELECT * FROM tokens WHERE token_hash = ?", (hash_token(value),))
         out = dict(row)
         out["token"] = value  # convenience for the one-time "copy it now" box
         return out
 
-    def update_token(self, token_id: int, external: bool | None = None, admin: bool | None = None,
-                     terminal: bool | None = None, webhook: bool | None = None,
-                     computer: bool | None = None) -> dict | None:
+    def update_token(self, token_id: int, api: bool | None = None, admin: bool | None = None,
+                     terminal: bool | None = None, panel: bool | None = None,
+                     computer: bool | None = None, external: bool | None = None,
+                     webhook: bool | None = None) -> dict | None:
         """Change the token's permissions; a value left out keeps its own. Ticking
         administrator ticks the terminal too unless `terminal` says otherwise.
         Returns the updated row, None when there is no such token, and raises
@@ -930,11 +1077,23 @@ class Database:
             if admin is False and row["admin"] and self._admin_count() <= 1:
                 raise LastAdminError("the last administrator token must stay an administrator; "
                                      "make another token administrator first")
-            if admin and not row["admin"] and terminal is None:
-                terminal = True
+            if api is None and (external is not None or webhook is not None):
+                api = bool((row.get("api") if external is None else external)
+                           or (row.get("api") if webhook is None else webhook))
             changes = {k: int(bool(v)) for k, v in
-                       (("external", external), ("admin", admin), ("terminal", terminal),
-                        ("webhook", webhook), ("computer", computer)) if v is not None}
+                       (("api", api), ("admin", admin), ("terminal", terminal),
+                        ("panel", panel), ("computer", computer)) if v is not None}
+            if panel is False:
+                changes["terminal"] = 0
+            if admin:
+                changes["panel"] = 1
+                if terminal is None:
+                    changes.setdefault("terminal", 1)
+            # Adding `computer` to a plain token makes it computer-only (ADR 0130).
+            if ("computer" in changes and changes["computer"] and "panel" not in changes
+                    and not changes.get("api") and not changes.get("admin") and not changes.get("terminal")
+                    and not any(row.get(k) for k in ("api", "admin", "terminal"))):
+                changes["panel"] = 0
             if changes:
                 sets = ", ".join(f"{k} = ?" for k in changes)
                 self.execute(f"UPDATE tokens SET {sets} WHERE id = ?", (*changes.values(), token_id))
@@ -1645,6 +1804,8 @@ class Database:
         exist, the recycle bin included, and nothing else (ADR 0038, 0050)."""
         with self._lock:
             self.archive_session(session_id)
+            from . import shared as _shared
+            _shared.delete_session_dir(self, session_id)
             self.execute("DELETE FROM model_usage WHERE task_id IN "
                          "(SELECT id FROM tasks WHERE session_id = ?)", (session_id,))
             self.execute("DELETE FROM model_delivery WHERE task_id IN "

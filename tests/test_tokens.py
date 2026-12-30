@@ -24,7 +24,7 @@ def test_first_start_generates_a_default_token(tmp_path):
     tokens = s.db.list_tokens()
     assert len(tokens) == 1 and tokens[0]["name"] == "default"
     assert tokens[0]["prefix"].startswith("nat_")
-    assert tokens[0]["admin"] and tokens[0]["terminal"] and not tokens[0]["external"]  # ADR 0061
+    assert tokens[0]["admin"] and tokens[0]["terminal"] and tokens[0]["panel"] and not tokens[0]["api"]  # ADR 0061/0146
     assert s.db.promoted_admin is None
     assert s.db.new_default_token and s.db.new_default_token.startswith("nat_")
     s.db.close()
@@ -123,10 +123,12 @@ def test_auth_check_tells_the_panel_whether_a_token_is_valid(state):
     assert c.post("/api/auth/check", headers={"Authorization": "Bearer nat_wrong"}).status_code == 401
     token = state.db.list_tokens()[0]["token"]
     r = c.post("/api/auth/check", headers={"Authorization": f"Bearer {token}"})
-    assert r.status_code == 200 and r.json() == {"ok": True, "admin": True, "terminal": True, "computer": False}
+    assert r.status_code == 200 and r.json() == {"ok": True, "admin": True, "terminal": True,
+                                                 "computer": False, "panel": True, "api": False}
     plain = state.db.create_token("plain")["token"]
     r = c.post("/api/auth/check", headers={"Authorization": f"Bearer {plain}"})
-    assert r.json() == {"ok": True, "admin": False, "terminal": False, "computer": False}
+    assert r.json() == {"ok": True, "admin": False, "terminal": False,
+                        "computer": False, "panel": True, "api": False}
 
 
 def test_an_old_database_makes_its_oldest_token_the_administrator(tmp_path):
@@ -150,7 +152,7 @@ def test_an_old_database_makes_its_oldest_token_the_administrator(tmp_path):
     db = Database(path)
     assert db.promoted_admin == "first" and db.new_default_token is None
     first, second = db.list_tokens()
-    assert (first["admin"], first["terminal"], first["external"]) == (1, 1, 1)
+    assert (first["admin"], first["terminal"], first["api"]) == (1, 1, 1)
     assert (second["admin"], second["terminal"]) == (0, 0)
     db.close()
     again = Database(path)
@@ -161,7 +163,8 @@ def test_an_old_database_makes_its_oldest_token_the_administrator(tmp_path):
 def test_only_an_administrator_manages_tokens(state, tmp_path):
     admin = TestClient(create_app(state), headers={"Authorization": f"Bearer {state.db.new_default_token}"})
     made = admin.post("/api/tokens", json={"name": "plain"}).json()
-    assert (made["admin"], made["external"], made["terminal"]) == (False, False, False)  # nothing by default
+    assert (made["admin"], made["api"], made["terminal"]) == (False, False, False)
+    assert made["panel"] is True  # 界面操作默认勾着（ADR 0146）
     plain = TestClient(create_app(state), headers={"Authorization": f"Bearer {made['token']}"})
     assert plain.get("/api/tokens").status_code == 403
     assert plain.post("/api/tokens", json={"name": "mine", "admin": True}).status_code == 403

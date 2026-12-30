@@ -96,7 +96,8 @@ async def test_prompt_differs_only_in_the_mode_section(db, tmp_path):
     # parallel-tasks section; the MCP task is delegated and has none of those.
     import re as _re
     # each prompt names its own session in the memory section (ADR 0054)
-    same_session = lambda p: _re.sub(r"Session ID: \S+", "Session ID: {session_id}", p)
+    same_session = lambda p: _re.sub(r"/shared/[^/\s]+/", "/shared/{session_id}/",
+                                     _re.sub(r"Session ID: \S+", "Session ID: {session_id}", p))
     cut_task = _re.sub(r"\n\n<caller_messages>.*?</caller_messages>", "", same_session(cut(task_prompt)), flags=_re.S)
     # the section sits between <parallel_tools> and whatever follows it (system
     # skills, when this machine has any); on a machine without system skills it

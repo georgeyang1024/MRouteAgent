@@ -25,6 +25,8 @@ dependencies = [
   "tomli>=1.1; python_version < '3.11'",
   # model import reads dsh's profile config, which is YAML (ADR 0072)
   "pyyaml>=6",
+  # A2A 1.0 server (ADR 0142); pinned to the 1.x protocol line
+  "a2a-sdk>=1.0,<2",
 ]
 
 [project.optional-dependencies]

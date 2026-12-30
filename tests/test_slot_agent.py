@@ -40,8 +40,8 @@ def client(tmp_path, layout):
     state.db.set_setting("assistant_active_start", "")
     state.db.set_setting("assistant_active_end", "")
     panel = {"Authorization": f"Bearer {state.db.new_default_token}"}
-    ext = state.db.create_token("bot", external=True)["token"]
-    hook = state.db.create_token("pusher", webhook=True)["token"]
+    ext = state.db.create_token("bot", api=True)["token"]
+    hook = state.db.create_token("pusher", api=True)["token"]
     with TestClient(create_app(state), headers=panel) as c:
         c.state = state
         c.fake = fake
@@ -156,8 +156,9 @@ def test_agents_endpoint_lists_both_sources_and_assembles_each_slot(client):
 def test_integration_turn_follows_the_selected_agent_and_setting_changes(client):
     first = make_agent(client, "integration", "int-a", "description: 第一版\nmax_steps: 7\nprompt: |\n  你是接入甲。\n")
     second = make_agent(client, "integration", "int-b", "description: 第二版\nmax_steps: 11\n")
-    assert client.put("/api/settings", json={"integration_enabled": True,
-                                             "integration_agent": "int-a"}).status_code == 200
+    assert client.put(f"/api/tokens/{client.state.db.one('SELECT id FROM tokens WHERE name = ?', ('bot',))['id']}",
+                      json={"api": True}).status_code == 200
+    assert client.put("/api/settings", json={"integration_agent": "int-a"}).status_code == 200
     out = message(client).json()
     task = wait_task(client, out["task_id"])
     assert task["status"] == "succeeded", task
@@ -183,7 +184,7 @@ def test_integration_turn_follows_the_selected_agent_and_setting_changes(client)
 
 def test_integration_hard_limits_and_delegation_tools(client):
     make_agent(client, "integration", "int-tools", "description: 工具\nvision: true\nschedules: true\nsubagents: true\n")
-    assert client.put("/api/settings", json={"integration_enabled": True,
+    assert client.put("/api/settings", json={
                                              "integration_agent": "int-tools"}).status_code == 200
     out = message(client).json()
     wait_task(client, out["task_id"])
@@ -205,7 +206,7 @@ def test_integration_hard_limits_and_delegation_tools(client):
 
 def test_a_missing_integration_agent_fails_the_turn_and_reports_it(client):
     file = make_agent(client, "integration", "int-gone", "description: 会被删掉\n")
-    assert client.put("/api/settings", json={"integration_enabled": True,
+    assert client.put("/api/settings", json={
                                              "integration_agent": "int-gone"}).status_code == 200
     file.unlink()
     out = message(client).json()
@@ -222,7 +223,7 @@ def test_a_missing_integration_agent_fails_the_turn_and_reports_it(client):
 
 def test_an_invalid_yaml_agent_fails_integration_without_falling_back(client):
     file = make_agent(client, "system", "int-bad", "description: 起初是好的\n")
-    assert client.put("/api/settings", json={"integration_enabled": True,
+    assert client.put("/api/settings", json={
                                              "integration_agent": "int-bad"}).status_code == 200
     file.write_text("description: 坏的\nmax_steps: 不是整数\n", encoding="utf-8")
     out = message(client).json()
@@ -269,7 +270,8 @@ def test_assistant_hard_limits_and_delegation_tools(client):
     names = tool_names(client, session, cfg)
     assert "schedule_create" not in names and "mcp__mrouteagent__submit_tasks" in names
     # 有白名单仍由白名单决定，agent 只决定工具组
-    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    assert client.put(f"/api/tokens/{client.state.db.one('SELECT id FROM tokens WHERE name = ?', ('bot',))['id']}",
+                      json={"api": True}).status_code == 200
     assert client.put("/api/assistant", json={
         "assistant_outbound": [{"source": "dingtalk", "conversation": CONV, "alert": False}]}).status_code == 200
     assert assembled_in(client, client.state.db.get_session(sid))["switches"]["send_message"] is True
@@ -277,7 +279,8 @@ def test_assistant_hard_limits_and_delegation_tools(client):
 
 def test_a_missing_assistant_agent_fails_the_turn_and_alerts(client):
     file = make_agent(client, "assistant", "asst-gone", "description: 会被删掉\n")
-    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    assert client.put(f"/api/tokens/{client.state.db.one('SELECT id FROM tokens WHERE name = ?', ('bot',))['id']}",
+                      json={"api": True}).status_code == 200
     conv = message(client, "seed", message_id="seed-1")
     wait_task(client, conv.json()["task_id"])
     assert client.put("/api/assistant", json={

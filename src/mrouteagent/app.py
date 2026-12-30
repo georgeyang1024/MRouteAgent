@@ -4,16 +4,18 @@ the panel itself at /."""
 from __future__ import annotations
 
 import mimetypes
+import secrets
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse
-from starlette.routing import Mount, Route
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.routing import Match, Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import asr, llm, prices
+from . import a2a, asr, llm, prices, shared
 from .agent import Agent
 from .api import build_api
 from .tasks import team_timeline_listener
@@ -49,6 +51,8 @@ then reload this page. The MCP endpoint at <code>/mcp</code> works without it.</
 
 class State:
     def __init__(self, db_path: str | Path | None = None):
+        # 本进程启动随机标识，供 /shared/-/ping 与对外地址验证使用（ADR 0145）。
+        self.ping_id = secrets.token_hex(16)
         self.db = Database(db_path or default_data_dir() / "data.db")
         prices.fill_existing(self.db)  # once: models without a price get the default table's (ADR 0105)
         prices.record_rate(self.db)  # today's dollar rate, when the table's changed (ADR 0105)
@@ -85,6 +89,9 @@ class State:
         self.terminal = TerminalHub()
         # The costs Magpie's request log tells for the calls it served (ADR 0105).
         self.magpie = MagpieCosts(self.db, self.http)
+        # A2A 阻塞等待上限与停机唤醒（spec §3.3）。
+        self.a2a_wait_max_s = a2a.A2A_WAIT_MAX_S
+        self.a2a_stop_event = threading.Event()
 
     async def start(self) -> None:
         await self.downstream.start()
@@ -121,6 +128,7 @@ class State:
         await probe_versions(parse_probe_programs(self.db.get_setting("probe_programs")))
 
     async def stop(self) -> None:
+        self.a2a_stop_event.set()
         await self.terminal.close()
         await self.magpie.stop()
         await self.assistant.stop()
@@ -155,6 +163,8 @@ class McpSwitch:
                 response = JSONResponse({"error": "The MCP service is turned off in the panel."}, status_code=503)
                 await response(scope, receive, send)
                 return
+        if scope["type"] == "http":
+            scope["mrouteagent_state"] = self.state
         await self.app(scope, receive, send)
 
 
@@ -174,6 +184,9 @@ class ComputerGate:
             path = scope.get("path") or ""
             is_computer = path == "/api/computer" or path.startswith("/api/computer/")
             if is_computer:
+                # /api/computer/* is its own entrance: panel middleware must
+                # not apply its `panel` check here (ADR 0130).
+                scope["mrouteagent_api_entry"] = True
                 if "origin" in headers:
                     resp = JSONResponse({"detail": "cross-origin requests are not allowed", "code": "forbidden"}, status_code=403)
                     await resp(scope, receive, send)
@@ -214,7 +227,8 @@ def create_app(state: State | None = None, host: str = "127.0.0.1", allowed_orig
             return FileResponse(page, headers={"Cache-Control": "no-cache"})
         return HTMLResponse(NO_PANEL)
 
-    routes = [Mount("/api", app=build_api(state, allowed_origins)), Route("/", index)]
+    routes = [*a2a.build_a2a_routes(state), Mount("/shared", app=shared.make_shared_app(state)),
+              Mount("/api", app=build_api(state, allowed_origins)), Route("/", index)]
     if (STATIC / "assets").is_dir():
         routes.append(Mount("/assets", app=StaticFiles(directory=STATIC / "assets")))
 

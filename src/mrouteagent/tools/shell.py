@@ -16,6 +16,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+from pathlib import Path
 import re
 import sys
 import tempfile
@@ -155,10 +156,26 @@ def tail_text(data: bytes, total: int) -> tuple[str, bool, int]:
     return "\n".join(kept), dropped_head or len(kept) < len(lines), len(kept)
 
 
-async def _run(argv: list[str], cwd: str, timeout: float | None, by_default: bool = False) -> str:
+def child_env(ctx) -> dict[str, str]:
+    """The MROUTEAGENT_* turn variables for shell subprocesses (spec §4.4/§6)."""
+    env = dict(os.environ)
+    path = shutil.which("mrouteagent")
+    if not path:
+        pkg = Path(__file__).resolve().parents[1]
+        parent = str(pkg.parent)
+        if parent not in env.get("PATH", "").split(os.pathsep):
+            env["PATH"] = env.get("PATH", "") + os.pathsep + parent
+    for key, value in (getattr(ctx, "env", None) or {}).items():
+        if key.startswith("MROUTEAGENT_"):
+            env[key] = str(value)
+    return env
+
+
+async def _run(argv: list[str], cwd: str, timeout: float | None,
+               by_default: bool = False, ctx=None) -> str:
     if not os.path.isdir(cwd):
         raise ToolError(f"Working directory does not exist: {cwd}")
-    kwargs: dict = {}
+    kwargs: dict = {"env": child_env(ctx) if ctx is not None else None}
     if IS_WINDOWS:
         # ADR 0137: a hidden console, and the process group kill_tree targets.
         kwargs["creationflags"] = hidden_creationflags(group=True)
@@ -364,12 +381,12 @@ def _timeout(args: dict, ctx: ToolContext) -> tuple[float | None, bool]:
 
 
 async def bash(args: dict, ctx: ToolContext) -> str:
-    return await _run([find_bash(), "-c", args["command"]], ctx.cwd, *_timeout(args, ctx))
+    return await _run([find_bash(), "-c", args["command"]], ctx.cwd, *_timeout(args, ctx), ctx=ctx)
 
 
 async def wsl_bash(args: dict, ctx: ToolContext) -> str:
     return await _run(
-        ["wsl.exe", "--cd", ctx.cwd, "--", "bash", "-c", args["command"]], ctx.cwd, *_timeout(args, ctx)
+        ["wsl.exe", "--cd", ctx.cwd, "--", "bash", "-c", args["command"]], ctx.cwd, *_timeout(args, ctx), ctx=ctx
     )
 
 
@@ -379,7 +396,7 @@ async def powershell(args: dict, ctx: ToolContext) -> str:
         raise ToolError("PowerShell was not found on this machine.")
     return await _run(
         [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _PS_PREFIX + args["command"]],
-        ctx.cwd, *_timeout(args, ctx),
+        ctx.cwd, *_timeout(args, ctx), ctx=ctx,
     )
 
 

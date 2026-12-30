@@ -43,11 +43,21 @@ def has_computer(row) -> bool:
     return bool(row and row.get("computer"))
 
 
+def has_api(row) -> bool:
+    """Whether the token may use the API entry points (ADR 0144/0145)."""
+    return bool(row and row.get("api"))
+
+
+def has_panel(row) -> bool:
+    """Whether the token may use the web panel (ADR 0146)."""
+    return bool(row and row.get("panel"))
+
+
 def computer_only(row) -> bool:
     """A token ticked for computers and nothing else: only /api/computer/*."""
     if not has_computer(row):
         return False
-    return not any(bool(row.get(k)) for k in ("admin", "external", "terminal", "webhook"))
+    return not any(bool(row.get(k)) for k in ("admin", "api", "panel", "terminal"))
 
 
 def extract_token(headers) -> str:

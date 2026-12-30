@@ -34,8 +34,8 @@ def client(tmp_path):
     fake = FakeLLM({"m": [sse("hello from the sentinel")]})
     state.agent.http = fake.client()
     panel = {"Authorization": f"Bearer {state.db.new_default_token}"}
-    hook = state.db.create_token("pusher", webhook=True)["token"]
-    ext = state.db.create_token("bot", external=True)["token"]
+    hook = state.db.create_token("pusher", api=True)["token"]
+    ext = state.db.create_token("bot", api=True)["token"]
     with TestClient(create_app(state), headers=panel) as c:
         c.state = state
         c.fake = fake
@@ -101,7 +101,8 @@ def notices(client):
 
 def with_alerts(client, **more):
     """The sentinel on, with an integration conversation as its alert channel."""
-    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    assert client.put(f"/api/tokens/{client.state.db.one('SELECT id FROM tokens WHERE name = ?', ('bot',))['id']}",
+                      json={"api": True}).status_code == 200
     wait_task(client, integration_message(client).json()["task_id"])
     switch_on(client, assistant_outbound=[{"source": "dingtalk", "conversation": CONV, "alert": True}], **more)
 
@@ -661,7 +662,8 @@ def test_the_preset_prompt_is_injected_into_the_system_prompt(client):
 
 def test_the_pusher_reads_its_own_turns_only(client):
     switch_on(client)
-    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    assert client.put(f"/api/tokens/{client.state.db.one('SELECT id FROM tokens WHERE name = ?', ('bot',))['id']}",
+                      json={"api": True}).status_code == 200
     integration = integration_message(client).json()
     wait_task(client, integration["task_id"])
     out = client.post("/api/assistant/message", json={"text": "巡检"}).json()
@@ -677,7 +679,8 @@ def test_the_pusher_reads_its_own_turns_only(client):
 
 def test_send_message_reaches_every_allowlisted_target(client):
     """send_message 只带正文，写给外发白名单里的每个目标（3ca21fd 起的设计，模型不再自选目标）。"""
-    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    assert client.put(f"/api/tokens/{client.state.db.one('SELECT id FROM tokens WHERE name = ?', ('bot',))['id']}",
+                      json={"api": True}).status_code == 200
     out = integration_message(client).json()
     wait_task(client, out["task_id"])
     switch_on(client, assistant_outbound=[{"source": "dingtalk", "conversation": CONV}])
@@ -701,7 +704,8 @@ def test_send_message_reaches_every_allowlisted_target(client):
 
 def test_send_message_reports_a_refused_target_as_a_tool_error(client, tmp_path):
     """白名单里的会话已不存在时，模型拿到的是可读的 ToolError，而不是 AttributeError。"""
-    assert client.put("/api/settings", json={"integration_enabled": True}).status_code == 200
+    assert client.put(f"/api/tokens/{client.state.db.one('SELECT id FROM tokens WHERE name = ?', ('bot',))['id']}",
+                      json={"api": True}).status_code == 200
     switch_on(client)
     client.state.db.set_setting("assistant_outbound", [{"source": "dingtalk", "conversation": "dm-gone"}])
     tool = client.state.assistant.outbound_tool()

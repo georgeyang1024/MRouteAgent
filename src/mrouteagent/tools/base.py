@@ -23,6 +23,8 @@ class ToolContext:
     # The service's Database, for the tools that keep records of their own (a
     # generation job, ADR 0091); a context built without one has None.
     db: Any = None
+    # Turn env vars for child processes (ADR 0143/0148); filled by Agent.run.
+    env: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

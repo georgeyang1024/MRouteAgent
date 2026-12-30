@@ -270,7 +270,8 @@ async def _register(argv: list[str], shell: str, ctx: ToolContext, command: str,
     ended = [k for k, v in reg.items() if v.status != "running"]
     while len(reg) >= MAX_TRACKED and ended:
         reg.pop(ended.pop(0), None)
-    kwargs: dict = {}
+    from .shell import child_env
+    kwargs: dict = {"env": child_env(ctx)}
     if IS_WINDOWS:
         # ADR 0137: a hidden console, and the process group kill_tree targets.
         kwargs["creationflags"] = hidden_creationflags(group=True)

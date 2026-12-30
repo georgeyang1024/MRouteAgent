@@ -1128,7 +1128,8 @@ class AssistantManager:
 
     # -- the model's outbound tool -----------------------------------------------
     def has_outbound(self) -> bool:
-        return bool(allowlist(self.db)) and bool(self.db.get_setting("integration_enabled"))
+        from .access import api_enabled
+        return bool(allowlist(self.db)) and api_enabled(self.db)
 
     def outbound_tool(self) -> Tool:
         return send_message_tool(self.db, self.integrations, self)
@@ -1148,7 +1149,8 @@ def send_message_tool(db: Database, integrations, manager) -> Tool:
         task_id = ctx.task.get("id") or ""
         manager.tasks.publish_client_notice(task_id, text)
         targets = allowlist(db)
-        if targets and not bool(db.get_setting("integration_enabled")):
+        from .access import api_enabled
+        if targets and not api_enabled(db):
             return "已发送软件通知；接入未启用，主动发送目标未发送。"
         sent = 0
         for target in targets:

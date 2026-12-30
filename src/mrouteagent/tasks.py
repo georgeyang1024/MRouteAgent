@@ -675,7 +675,7 @@ class TaskManager:
     def submit(self, instruction: str, cwd: str, caller: str = "", timeout_s: float | None = None,
                source: str = "mcp", model_id: int | None = None,
                max_steps: int | None = None, compaction_threshold: float | None = None,
-               computer: str = "") -> str:
+               computer: str = "", meta: dict | None = None) -> str:
         """A stand-alone task, from MCP or from the panel: a new session with this one turn.
         `timeout_s` overrides the default time limit for this task only.
         Every AgentTask runs under the General agent (ADR 0133).
@@ -692,8 +692,8 @@ class TaskManager:
                                          options=json.dumps(overrides) if overrides else None)
         if model_id:
             self.db.update_session(session_id, model_id=model_id)
-        meta = {"computer_id": computer} if computer else None
-        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s, meta=meta)
+        task_meta = {**(meta or {}), "computer_id": computer} if computer or meta else None
+        return self._enqueue(session_id, instruction, cwd, caller, "task", timeout_s, meta=task_meta)
 
     def new_session_switches(self, cwd: str = "", source: str = "chat") -> dict:
         """The switches a new conversation starts with: the panel's system
@@ -2102,8 +2102,14 @@ class TaskManager:
             # Cancelling still ends at once: unread messages are dropped (ADR 0126).
             self.db.discard_queued_messages(receipt)
         # 结束时一并打上沟通标记（ADR 0063）：这时本轮用过的模型已全部记进 `models`。
+        shared_files = None
+        if status in FINAL_STATUSES and result and task.get("session_id"):
+            from . import shared as _shared
+            shared_files = _shared.detect_refs(_shared.shared_dir(self.db, task["session_id"]), result)
         self.db.update_task(receipt, status=status, result=result, error=error, finished_at=time.time(),
-                            **({"exchange": 1} if is_exchange(task, status) else {}))
+                            **({"exchange": 1} if is_exchange(task, status) else {}),
+                            **({"shared_files": json.dumps(shared_files, ensure_ascii=False)}
+                               if shared_files is not None else {}))
         # A task session is one turn: when it ends, the background shells it
         # started die with it (ADR 0026). A conversation keeps its shells for
         # the turns still to come.

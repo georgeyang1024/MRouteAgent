@@ -409,7 +409,9 @@ async def test_an_agent_task_loads_nothing_from_the_project(db, tmp_path, monkey
     # one prompt for all three: only the working directory would differ, and
     # the session id next to it (ADR 0054)
     import re as _re
-    assert len({_re.sub(r"Session ID: \S+", "", r["messages"][0]["content"]) for r in tasks}) == 1
+    def _same_prompt(p):
+        return _re.sub(r"/shared/[^/\s]+/", "/shared/{session_id}/", _re.sub(r"Session ID: \S+", "", p))
+    assert len({_same_prompt(r["messages"][0]["content"]) for r in tasks}) == 1
     assert [t["function"]["name"] for t in tasks[0]["tools"]] == [t["function"]["name"] for t in tasks[2]["tools"]]
     # the conversation itself is untouched: it has all of it
     parent = by_task["delegate"]

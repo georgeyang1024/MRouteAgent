@@ -95,9 +95,11 @@ DEFAULT_SETTINGS = {
     # Commands whose --version is probed once at server start; every version
     # found is listed in the prompt's Runtime line, missing ones are left out.
     "probe_programs": "node, python, git, rust, java",
-    # Integrations (ADR 0057): outside programs hand in conversations through
-    # /api/integrations with a token ticked for it. Off until switched on.
-    "integration_enabled": False,
+    # API 接入（ADR 0144/0145）：取消了总开关，是否有令牌勾着 api 现算。
+    # 旧键 integration_enabled 留在已有库里只为退回旧版本，不再出现在默认集合/读写中。
+    "public_url": "",  # 对外地址：A2A 名片、目录与共享文件链接的根（管理员专属，ADR 0144）
+    "a2a_main": True,  # 通用 Agent 是否经 A2A 对外（管理员专属，ADR 0145）
+    "shared_upload_max_mb": 50,  # 共享文件上传上限，1–10240（ADR 0143）
     "integration_model_id": 0,  # a pinned model for every integration session; 0 = automatic
     "integration_model_sort": "high",  # the automatic order when no model is pinned
     "integration_max_steps": 60,  # tool-call cap per turn of an integration session; 0 = no cap
@@ -576,6 +578,17 @@ If a previous summary is supplied, merge it into the new summary instead of repe
 {transcript}
 </chat>
 """
+
+# What `{shared}` in the system prompt becomes for a turn that can write files
+# (ADR 0143): rendered per turn, never part of a stored prompt snapshot.
+SHARED_PROMPT = """\
+<shared_files>
+This conversation has a shared directory: <data dir>/shared/{session_id}/.
+Put deliverables the person should preview or download in it, then mention only
+their relative filenames inside that directory in your reply (for example
+`report.html` or `sub/notes.md`). Do not write the random share id or a full
+/shared/... URL; the panel turns those filenames into links for the person.
+</shared_files>"""
 
 COMPACTION_RESUME = """\
 You were carrying out work for a user. Your earlier work log was replaced by the progress \

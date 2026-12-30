@@ -49,7 +49,7 @@ def client(tmp_path):
     fake = FakeLLM({"m": [sse("hello from mrouteagent")]})
     state.agent.http = fake.client()
     panel = {"Authorization": f"Bearer {state.db.new_default_token}"}
-    external = state.db.create_token("messenger", external=True)["token"]
+    external = state.db.create_token("messenger")["token"]
     with TestClient(create_app(state), headers=panel) as c:
         c.state = state
         c.fake = fake
@@ -59,8 +59,13 @@ def client(tmp_path):
 
 
 def switch_on(client, tmp_path, **more):
-    body = {"integration_enabled": True, **more}
-    assert client.put("/api/settings", json=body).status_code == 200
+    """API 接入现算：给外部令牌勾上 api（ADR 0145）。"""
+    body = {"api": True, **more}
+    ext = next(t for t in client.state.db.list_tokens() if t["name"] == "messenger")
+    assert client.put(f"/api/tokens/{ext['id']}", json=body).status_code == 200
+    settings = {k: v for k, v in more.items() if k.startswith("integration_")}
+    if settings:
+        assert client.put("/api/settings", json=settings).status_code == 200
 
 
 def message(client, text="hi", conversation="group-cidAB+/c==", kind="group", message_id="m1",
@@ -96,23 +101,23 @@ def events(client, after=0):
 
 
 def test_off_by_default_and_the_token_must_be_ticked(client, tmp_path):
-    assert client.get("/api/meta").json()["integrations_enabled"] is False
+    assert client.get("/api/meta").json()["api_enabled"] is False
     assert message(client).status_code == 404
-    assert client.get("/api/integrations/sessions").status_code == 404
+    assert client.get("/api/integrations/status").status_code == 404
     switch_on(client, tmp_path)
-    assert client.get("/api/meta").json()["integrations_enabled"] is True
-    # the panel's own token is valid but not ticked for the integration API
+    assert client.get("/api/meta").json()["api_enabled"] is True
+    # the panel's own token is valid but not ticked for API access
     assert client.post("/api/integrations/messages", json={}).status_code == 403
     assert client.get("/api/integrations/status", params={"source": "dingtalk", "conversation": "x"},
                       headers={"Authorization": "Bearer nope"}).status_code == 401
     tokens = client.get("/api/tokens").json()
     default = next(t for t in tokens if t["name"] == "default")
-    assert default["external"] is False and next(t for t in tokens if t["name"] == "messenger")["external"]
-    assert client.put(f"/api/tokens/{default['id']}", json={"external": True}).status_code == 200
+    assert default["api"] is False and next(t for t in tokens if t["name"] == "messenger")["api"]
+    assert client.put(f"/api/tokens/{default['id']}", json={"api": True}).status_code == 200
     assert client.post("/api/integrations/messages", json={"source": "BAD"}).status_code == 400
     # a token created ticked from the panel
-    made = client.post("/api/tokens", json={"name": "other", "external": True}).json()
-    assert made["external"] is True
+    made = client.post("/api/tokens", json={"name": "other", "api": True}).json()
+    assert made["api"] is True
 
 
 def test_a_message_opens_a_session_in_its_own_directory_and_the_reply_comes_back(client, tmp_path):
@@ -280,10 +285,13 @@ def test_panel_actions_with_nothing_to_cancel_keep_quiet_and_work_on_old_session
     switch_on(client, tmp_path)
     first = message(client, "one", message_id="a").json()
     wait_task(client, first["task_id"])
-    # the switch still guards the new panel endpoints
-    client.put("/api/settings", json={"integration_enabled": False})
+    # 取消令牌 api 勾选后 API 接入关着：面板的接入会话管理也全部 404（spec 0142 §2）
+    ext = next(t for t in client.state.db.list_tokens() if t["name"] == "messenger")
+    assert client.put(f"/api/tokens/{ext['id']}", json={"api": False}).status_code == 200
     assert panel_stop(client, first["session_id"]).status_code == 404
     assert panel_cancel_queued(client, first["session_id"]).status_code == 404
+    assert client.get("/api/integrations/prompt-preview").status_code == 404
+    assert client.get("/api/integrations/sessions").status_code == 404
     switch_on(client, tmp_path)
     assert panel_stop(client, first["session_id"]).json() == {"cancelled": 0}
     assert panel_cancel_queued(client, first["session_id"]).json() == {"cancelled": 0}
@@ -400,7 +408,7 @@ def test_the_event_stream_replays_after_the_last_id(tmp_path):
     add_model(state.db, "m")
     fake = FakeLLM({"m": [sse("hello from mrouteagent")]})
     state.agent.http = fake.client()
-    external = state.db.create_token("messenger", external=True)["token"]
+    external = state.db.create_token("messenger")["token"]
     with live_server(state) as base, \
             httpx.Client(base_url=base, timeout=10, trust_env=False) as client:
         client.state = state
@@ -454,7 +462,6 @@ def test_directory_names_are_made_safe():
 
 
 def test_the_prompt_preview_follows_the_integration_settings(client, tmp_path):
-    assert client.get("/api/integrations/prompt-preview").status_code == 404
     switch_on(client, tmp_path)
     p = client.get("/api/integrations/prompt-preview").json()
     assert "{cwd}" in p["system_prompt"] and p["cwd"] == str(tmp_path / "integrations")
