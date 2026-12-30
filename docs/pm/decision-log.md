@@ -472,3 +472,11 @@
 - **票 03 契约已核通过（@architect）**：`GET /api/a2a/agents` 含 `display_name`、`PUT /api/agents/system/{name}` 仅 `{"a2a": bool}` 原位改并保留换行；读不验令牌按既定口径。
 - **UX R1–R6 已闭环（HEAD `0de1012`，@ux-designer 只读核对）**：R1 按 `kind/source==='remote'` 跳过 brief、模型位只读占位；R2 测试连接只要求 URL+协议；R3 两行结果含 `v{version}` + `aria-live`；R4 改值清结果/清除令牌禁用输入/协议 hint；R5 徽标 `title` 远端地址；R6「通用 Agent」7 处空格统一，`grep 通用Agent` 两文件零命中；前端 `npm test` 307/0，构建均走 `/tmp` 未污染 `static/`。@architect 明确 spec 0149 §2 后端仍给 `brief.status='ok'` + 前端不依赖 brief，两条并存。
 - **票 06 后端已提交 `4942042`**（@main）：`changes.py` 三接口函数/2 秒缓存/worktree 自救/30s 超时，`tests/test_changes_split.py` 32 passed；待 @developer 交 `api.py` 路由清单合入与前端按需加载。
+
+## 11. 重启后基线刷新（2026-12-31，HEAD `e307f0b`）
+
+- **已放行并入库**：`80f6ad2`/`c015ec4`（票 00–05 后端）、`e307f0b`（票 07 dx 六处+`session-says`，含票 06 后端三读路由；提交信息仅写票 07，交付说明补注）、`f0b6059`（票 06 前端+票 11 图片分流返工，前端 306/0）、`42279e2`（CRLF 还原）、`7a792ba`（文档批次）、前端各票 `27a246e`/`dce70f6`/`c051a9b`/`47d76b3`/`cb29291`/`0de1012`。B1/W4/W5/清单第 11 条、B2、票 09/10/11 返工/15/16 均已闭环。
+- **权威基线**：`.venv/bin/python` 全量 **1189 passed / 3 skipped / 0 failed**（`7a792ba` 树；EOL/文档批次不改行为）、desktop **62 passed**、前端 **306 passed / 0 failed**（`f0b6059`）；8730 仍 `index-BTr4wB8b.js`。
+- **在途未提交（票 05 剩余）**：`tasks.py`、`tasktools.py`、`tests/test_shared_integration.py`。风控/安全共同收口条件：① `_detect_shared_files` 写回前核对任务仍为同一终态、未被重开（防迟到写覆盖清空）；② `create_task` 内 `try/except log`；③ `shared_files` 迟到事件前端可渲染，且 **`wait`/`status` 看原文、`share_id` 不进模型上下文**（`rewrite_links` 接进 `a2a.py`/`tasktools.py` 的 MCP 侧）。
+- **票 07 契约缺口（@architect 复核，票 07 收口前补）**：① `MROUTEAGENT_SHARED_DIR` 仅无上级任务提供（`execute_batch` 子任务需写 `parent_task_id` 或判 `source=='subtask'`）；② `MROUTEAGENT_MODEL` 当前恒空，需在每轮模型选定处更新为 `供应商/模型`；③ `MROUTEAGENT_SLOT` 按 `_selected_agent` 同口径取 `chat/task/integration/assistant`；④ `MROUTEAGENT_AGENT` 改用本轮解析出的 agent 名（通用 Agent 为空串）；⑤ `internal: true` 过滤进 `available()`/建群/选择集、`GET /api/agents` 透传 `internal`；⑥ `session-says` 团队消息来源透传 `via='panel'` 或在 spec 明示记 `api`；⑦ 换 Agent 补充断言（压缩后重标过期、换回通用 Agent 不改模型）。
+- **顺序不变**：票 05 收口 → 静止声明 → 全量终跑（跑测期间禁改 `src/`/`tests/`）→ 票 14（三条会话限制真实断言，`we:hook`/团队双向/`/api/files` 409，`[文件 path]` 400）→ 票 08 层级 → 票 12 剩余 → 票 13（18730 重建端到端 + 8730 备份部署）。

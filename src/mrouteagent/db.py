@@ -287,6 +287,18 @@ CREATE TABLE IF NOT EXISTS computers (
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, id);
 -- Action records for the "changes drawer" (spec 0113 / ADR 0113): one row per revert (per record, per file, or edit apply) performed on a session. ts = time, data = JSON text.
+-- 远程 A2A 自定义 Agent（ADR 0149）：token 明文存库，接口只回 has_token。
+CREATE TABLE IF NOT EXISTS remote_agents (
+  name TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  icon TEXT NOT NULL DEFAULT '🌐',
+  url TEXT NOT NULL,
+  protocol TEXT NOT NULL DEFAULT '1.0',
+  token TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS changes_actions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1002,6 +1014,32 @@ class Database:
         with self._lock:
             row = self._conn.execute(sql, params).fetchone()
             return dict(row) if row else None
+
+    # -- remote A2A agents (ADR 0149) ---------------------------------------
+    def list_remote_agents(self) -> list[dict]:
+        return self.all("SELECT * FROM remote_agents ORDER BY name")
+
+    def get_remote_agent(self, name: str) -> dict | None:
+        return self.one("SELECT * FROM remote_agents WHERE name = ?", (name,))
+
+    def create_remote_agent(self, name: str, url: str, protocol: str, token: str = "",
+                            display_name: str = "", description: str = "", icon: str = "🌐") -> dict:
+        now = time.time()
+        self.execute(
+            "INSERT INTO remote_agents(name, display_name, description, icon, url, protocol, token, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, display_name, description, icon, url, protocol, token, now, now))
+        return self.get_remote_agent(name)
+
+    def update_remote_agent(self, name: str, **fields: Any) -> dict | None:
+        if fields:
+            fields["updated_at"] = time.time()
+            sets = ", ".join(f"{k} = ?" for k in fields)
+            self.execute(f"UPDATE remote_agents SET {sets} WHERE name = ?", (*fields.values(), name))
+        return self.get_remote_agent(name)
+
+    def delete_remote_agent(self, name: str) -> bool:
+        return self.execute("DELETE FROM remote_agents WHERE name = ?", (name,)).rowcount > 0
 
     # -- settings ----------------------------------------------------------
     def get_setting(self, key: str, default: Any = None) -> Any:
