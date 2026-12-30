@@ -2,17 +2,23 @@
 // 与 Chat.vue 共用主 agent 的名字和 agent 列表接口；这里只做纯函数，便于 node --test。
 import { MAIN_AGENT_NAME } from './agentComplete.js'
 
-// 下拉的第一项永远是主 agent（保存时空串），后面是系统 agent 与所选固定工作目录的项目 agent。
+// 下拉的第一项永远是主 agent（保存时空串），后面是系统 agent、项目 agent 与
+// 远程 A2A agent（票 15，spec 0149 §5：接入/值守设置同样可选远程，带 A2A 徽标）。
 export function slotAgentOptions(items, labels) {
-  const { main, project, system } = labels || {}
+  const { main, project, system, remote } = labels || {}
   return [
     { name: '', label: main || MAIN_AGENT_NAME, source: 'main', icon: '🤖', ok: true },
-    ...(items || []).map((a) => ({
-      name: a.name, label: a.display_name || a.name, icon: a.icon || '🤖',
-      source: a.source === 'project' ? 'project' : 'system',
-      ok: a.ok !== false, description: a.description || '',
-      sourceLabel: a.source === 'project' ? project : system,
-    })),
+    ...(items || []).map((a) => {
+      const isRemote = a.source === 'remote' || a.kind === 'remote'
+      return {
+        name: a.name, label: a.display_name || a.name, icon: a.icon || '🤖',
+        source: isRemote ? 'remote' : (a.source === 'project' ? 'project' : 'system'),
+        remote: isRemote, remoteUrl: (a.remote && a.remote.url) || '',
+        ok: a.ok !== false, description: a.description || '',
+        sourceLabel: isRemote ? (remote || '远程 A2A')
+          : (a.source === 'project' ? project : system),
+      }
+    }),
   ]
 }
 

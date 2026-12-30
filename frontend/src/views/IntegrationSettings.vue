@@ -31,6 +31,7 @@ const agentItems = ref([])
 const agentInfo = ref(null)
 const agentOptions = computed(() => slotAgentOptions(agentItems.value, {
   main: t('chat.agentMain'), project: t('chat.agentSrcProject'), system: t('chat.agentSrcSystem'),
+  remote: t('chat.agentSrcRemote'),
 }))
 const chosenAgent = computed(() => agentOptions.value.find((a) => a.name === (form.value?.agent || '')))
 const agentError = computed(() => {

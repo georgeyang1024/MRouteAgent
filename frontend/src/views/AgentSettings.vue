@@ -9,7 +9,9 @@ import { askConfirm } from '../confirm'
 import PromptSections from '../components/PromptSections.vue'
 import DirPicker from '../components/DirPicker.vue'
 import AgentEditor from '../components/AgentEditor.vue'
+import RemoteAgentEditor from '../components/RemoteAgentEditor.vue'
 import UiIcon from '../components/UiIcon.vue'
+import { isRemoteAgent, remoteBadge } from '../remoteAgents'
 import {
   agentStatus, detailKeyRows, filterAgentRows, foldConfigRows, modelText, rowSource, usedParts, usedSummary,
 } from '../agentForm'
@@ -40,10 +42,32 @@ const formError = ref('')
 const notice = ref('')
 const busy = ref(false)
 
-const systemCount = computed(() => items.value.filter((a) => a.system).length)
-const projectCount = computed(() => items.value.filter((a) => !a.system).length)
+// 远程 A2A Agent（票 15，spec 0149 §5）：全局生效，归在系统页签里混排；
+// 没有本地 YAML，点行直接开编辑弹窗，不开 YAML 详情。
+const systemCount = computed(() => items.value.filter((a) => a.system || isRemoteAgent(a)).length)
+const projectCount = computed(() => items.value.filter((a) => !a.system && !isRemoteAgent(a)).length)
 const shown = computed(() => filterAgentRows(
-  items.value.filter((a) => (tab.value === 'system' ? a.system : !a.system)), query.value, statusFilter.value))
+  items.value.filter((a) => (tab.value === 'system'
+    ? (a.system || isRemoteAgent(a)) : (!a.system && !isRemoteAgent(a)))),
+  query.value, statusFilter.value))
+const remoteEditing = ref(null) // null＝关；{}＝新建；agent 行＝编辑
+function openRemoteEditor(row) {
+  remoteEditing.value = row ? { ...row } : {}
+}
+async function onRemoteSaved() {
+  remoteEditing.value = null
+  notice.value = t('remoteAgent.saved')
+  await load()
+}
+async function doDeleteRemote(row) {
+  if (!(await askConfirm({ tone: 'danger', title: t('remoteAgent.deleteTitle'),
+    message: t('remoteAgent.deleteHint', { name: row.name }) }))) return
+  try {
+    await api.del('/agents/remote/' + encodeURIComponent(row.name))
+    notice.value = t('remoteAgent.deleted', { name: row.name })
+    await load()
+  } catch (e) { error.value = e.message }
+}
 
 const statusLabel = (row) => t('agentSettings.status.' + agentStatus(row))
 const computerLabel = (b) => {
@@ -373,6 +397,7 @@ function copyProject(row) {
       </template>
       <template v-else>
         <button :disabled="busy" @click="openCreate">＋ {{ t('agentSettings.new') }}</button>
+        <button class="ghost" :disabled="busy" @click="openRemoteEditor()">＋ {{ t('remoteAgent.add') }}</button>
         <button class="ghost" :disabled="busy" @click="openImport">{{ t('agentSettings.import') }}</button>
       </template>
     </div>
@@ -396,35 +421,61 @@ function copyProject(row) {
             <th>{{ t('agentSettings.usedBy') }}</th><th></th></tr>
         </thead>
         <tbody>
-          <tr v-for="row in shown" :key="row.source + row.name" :class="{ dim: rowSource(row) === 'shadowed' }">
-            <td class="nowrap">{{ row.icon || '🤖' }}
-              <button class="link mono" :title="row.name" @click="openDetail(row)">{{ row.display_name || row.name }}</button>
-              <span v-if="row.display_name && row.display_name !== row.name" class="mono muted small" style="margin-left: 4px">{{ row.name }}</span></td>
-            <td class="nowrap"><span class="src-tag" :class="{ agent: rowSource(row) === 'project' }"
-              :title="rowSource(row) === 'shadowed' ? t('agentSettings.shadowedHint') : ''">{{ sourceLabel(row) }}</span></td>
-            <td>{{ row.description || (row.errors || []).join('；') || '—' }}</td>
-            <td class="small">{{ modelCell(row) }}</td>
-            <td class="nowrap small">
-              <span v-if="row.computer" class="pc-chip" :class="{ offline: computerBad(row.computer), missing: !row.computer.exists }"
-                    :title="row.computer.name + '（' + row.computer.id + '）· ' + computerLabel(row.computer)">
-                <UiIcon name="monitor" :size="12" /> {{ row.computer.name }}
-              </span>
-              <span v-else class="muted">—</span>
-            </td>
+          <tr v-for="row in shown" :key="row.source + row.name"
+              :class="{ dim: rowSource(row) === 'shadowed' || isRemoteAgent(row) && row.shadowed }">
+            <template v-if="isRemoteAgent(row)">
+              <!-- 远程 A2A Agent 行（票 15）：徽标＋地址，无 YAML 详情/预览入口 -->
+              <td class="nowrap">{{ row.icon || '🤖' }}
+                <button class="link mono" :title="t('remoteAgent.badgeTitle', { url: row.remote?.url || row.url || '' })"
+                        @click="openRemoteEditor(row)">{{ row.display_name || row.name }}</button>
+                <span v-if="row.display_name && row.display_name !== row.name" class="mono muted small" style="margin-left: 4px">{{ row.name }}</span></td>
+              <td class="nowrap"><span class="src-tag a2a" :title="row.remote?.url || row.url || ''">{{ remoteBadge(row.remote?.protocol || row.protocol) }}</span>
+                <span v-if="row.shadowed" class="src-tag" :title="t('remoteAgent.shadowedHint')">{{ t('remoteAgent.shadowed') }}</span></td>
+              <td>{{ row.description || '—' }}
+                <div class="mono muted small" :title="row.remote?.url || row.url">{{ row.remote?.url || row.url }}</div></td>
+              <td class="small muted">{{ t('remoteAgent.modelCell') }}</td>
+              <td class="nowrap small muted">—</td>
+              <td class="nowrap"><span class="tag" :class="agentStatus(row)">{{ statusLabel(row) }}</span>
+                <span v-if="statusTitle(row)" class="small muted" :title="statusTitle(row)"> ⓘ</span></td>
+              <td class="small">
+                <span v-if="!usedParts(row.used).length" class="muted">{{ t('agentSettings.usedNone') }}</span>
+                <span v-for="part in usedParts(row.used)" :key="part.key" class="src-tag" style="margin-right: 4px">{{ usedLabel(part) }}</span>
+              </td>
+              <td class="nowrap"><div class="row-actions">
+                <button class="link" @click="openRemoteEditor(row)">{{ t('common.edit') }}</button>
+                <button class="danger" @click="doDeleteRemote(row)">{{ t('common.delete') }}</button>
+              </div></td>
+            </template>
+            <template v-else>
+              <td class="nowrap">{{ row.icon || '🤖' }}
+                <button class="link mono" :title="row.name" @click="openDetail(row)">{{ row.display_name || row.name }}</button>
+                <span v-if="row.display_name && row.display_name !== row.name" class="mono muted small" style="margin-left: 4px">{{ row.name }}</span></td>
+              <td class="nowrap"><span class="src-tag" :class="{ agent: rowSource(row) === 'project' }"
+                :title="rowSource(row) === 'shadowed' ? t('agentSettings.shadowedHint') : ''">{{ sourceLabel(row) }}</span></td>
+              <td>{{ row.description || (row.errors || []).join('；') || '—' }}</td>
+              <td class="small">{{ modelCell(row) }}</td>
+              <td class="nowrap small">
+                <span v-if="row.computer" class="pc-chip" :class="{ offline: computerBad(row.computer), missing: !row.computer.exists }"
+                      :title="row.computer.name + '（' + row.computer.id + '）· ' + computerLabel(row.computer)">
+                  <UiIcon name="monitor" :size="12" /> {{ row.computer.name }}
+                </span>
+                <span v-else class="muted">—</span>
+              </td>
 
-            <td class="nowrap">
-              <span class="tag" :class="agentStatus(row)">{{ statusLabel(row) }}</span>
-              <span v-if="statusTitle(row)" class="small muted" :title="statusTitle(row)"> ⓘ</span>
-            </td>
-            <td class="small">
-              <span v-if="!usedParts(row.used).length" class="muted">{{ t('agentSettings.usedNone') }}</span>
-              <span v-for="part in usedParts(row.used)" :key="part.key" class="src-tag" style="margin-right: 4px">{{ usedLabel(part) }}</span>
-            </td>
-            <td class="nowrap"><div class="row-actions">
-              <button class="link" @click="openDetail(row)">{{ t('agentSettings.openDetail') }}</button>
-              <button v-if="!row.system && row.path" class="link" @click="copyProject(row)">{{ t('agentSettings.copy') }}</button>
-              <button v-else-if="row.system" class="danger" @click="doDelete(row)">{{ t('common.delete') }}</button>
-            </div></td>
+              <td class="nowrap">
+                <span class="tag" :class="agentStatus(row)">{{ statusLabel(row) }}</span>
+                <span v-if="statusTitle(row)" class="small muted" :title="statusTitle(row)"> ⓘ</span>
+              </td>
+              <td class="small">
+                <span v-if="!usedParts(row.used).length" class="muted">{{ t('agentSettings.usedNone') }}</span>
+                <span v-for="part in usedParts(row.used)" :key="part.key" class="src-tag" style="margin-right: 4px">{{ usedLabel(part) }}</span>
+              </td>
+              <td class="nowrap"><div class="row-actions">
+                <button class="link" @click="openDetail(row)">{{ t('agentSettings.openDetail') }}</button>
+                <button v-if="!row.system && row.path" class="link" @click="copyProject(row)">{{ t('agentSettings.copy') }}</button>
+                <button v-else-if="row.system" class="danger" @click="doDelete(row)">{{ t('common.delete') }}</button>
+              </div></td>
+            </template>
           </tr>
         </tbody>
       </table>
@@ -498,6 +549,10 @@ function copyProject(row) {
 
   <!-- 编辑弹窗（AgentEditor）：表单/YAML 两页签、分区行、Skills/MCP 多选。 -->
   <AgentEditor v-if="editing" :agent="detail" :cwd="cwd" @saved="onEditorSaved" @close="editing = false" />
+
+  <!-- 远程 A2A Agent 添加/编辑弹窗（票 15，spec 0149 §5）。 -->
+  <RemoteAgentEditor v-if="remoteEditing" :agent="remoteEditing.name ? remoteEditing : null"
+                     @saved="onRemoteSaved" @close="remoteEditing = null" />
 
   <div v-if="copyFrom" class="modal-mask fit">
     <div class="modal">

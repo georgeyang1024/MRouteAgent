@@ -153,6 +153,10 @@
 .ag-addr-row .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ag-addr-row a { color: var(--accent); }
 
+.ag-usage-fold { margin: 10px 0 2px; }
+.ag-usage-fold > summary { cursor: pointer; font-size: 13px; color: var(--muted); padding: 4px 0; user-select: none; }
+.ag-usage-fold > summary:hover { color: var(--text); }
+.ag-usage-hint { margin: 8px 0 0; }
 .ag-steps { font-size: 13px; padding-left: 20px; margin: 10px 0; }
 .ag-steps li { margin: 6px 0; }
 
@@ -257,3 +261,8 @@
     border-radius: 0;
   }
 }
+
+/* —— 远程 A2A 自定义 Agent（票 15，spec 0149 §5）：徽标与胶囊上的 A2A 标 —— */
+.src-tag.a2a { background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
+.a2a-tag { display: inline-block; padding: 0 5px; border-radius: 7px; font-size: 10px; line-height: 15px;
+  vertical-align: 1px; background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }

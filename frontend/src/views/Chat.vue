@@ -33,6 +33,7 @@ import { MAIN_AGENT_NAME, agentQuery, agentModelText, agentSwitchNeedsConfirm, a
   chipName, chipText, chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
+import { isRemoteAgent, isRemoteSession, remoteBadge } from '../remoteAgents'
 import { modelPathText, modelsLabel } from '../modelPath'
 import { emptyTeamStreamState, hasUsableAgent, isTeamChoice, isTeamSession, memberTimeline, mentionLookup, mergeSessions, mergeTeamMessages,
   teamCreateBody, teamMemberEntries, teamOptions, teamQueueView, teamRows, teamRunByMessage, teamRunningMembers,
@@ -852,6 +853,7 @@ const agentOptions = computed(() => [
     name: a.name, label: a.display_name || a.name, icon: a.icon || '🤖', description: a.description || '',
     model: a.model, source: a.source, status: a.ok ? 'ok' : 'error',
     error: (a.errors || []).join('; '), notes: a.notes || [],
+    remote: isRemoteAgent(a), remoteUrl: a.remote?.url || '', remoteProtocol: a.remote?.protocol || a.protocol,
   })),
 ])
 // 只有新建对话下拉多一项建群入口；胶囊、@ 补全和设置弹窗的 agent 列表不变。
@@ -930,6 +932,9 @@ const headerTitle = computed(() => {
 })
 // A broken agent (file gone or invalid) shows in red; the next turn fails on it.
 const agentBroken = computed(() => !!agentInfo.value && agentInfo.value.status !== 'ok')
+// 远程 A2A Agent 会话（票 15，spec 0149 §5）：只收文字——模型由远端决定、
+// 不显示上下文用量、不能 /compact、不收图片/共享文件。
+const sessionRemote = computed(() => isRemoteSession(agentInfo.value))
 const agentTitle = computed(() => chipTitle(agentInfo.value, t('chat.agentMain'),
   { missing: t('chat.agentMissing'), error: t('chat.agentInvalid') }))
 // 运行电脑（2026-12-30）：聊天界面不再单独显示电脑胶囊，改成 agent 名字胶囊里的一个电脑图标
@@ -2766,6 +2771,12 @@ async function send(text = draft.value.trim()) {
   try {
     const command = COMPACT.exec(text)
     let sent
+    if (command && sessionRemote.value) {
+      // 远程 A2A Agent 只收文字，/compact 在本地拦下（spec 0149 §4/§5）
+      draft.value = text
+      error.value = t('chat.remoteNoCompact')
+      return
+    }
     if (command) sent = await api.post(`/sessions/${props.id}/compact`, { instructions: (command[2] || '').trim() })
     else {
       const body = { text }
@@ -3220,6 +3231,7 @@ async function confirmPurge() {
                 <!-- 成员详情标题已是成员名，胶囊只在该 agent 不可用（或要显示运行电脑）时用来提示 -->
                 <span v-if="session.agent && (!isMember || agentBroken || (agentInfo && agentInfo.computer))" class="agent-chip" :class="{ err: agentBroken }" :title="agentTitle">
                   <span class="nm">{{ agentLabel }}</span>
+                  <span v-if="sessionRemote" class="a2a-tag">{{ t('chat.remoteBadge') }}</span>
                   <span v-if="agentInfo && agentInfo.computer" class="pc-ico" :class="{ bad: pcBad(agentInfo.computer) }" :title="pcTitle(agentInfo.computer)"><UiIcon name="monitor" :size="12" /></span>
                 </span>
                 <span v-if="streamDown" class="conn-down"><UiIcon name="alert" :size="14" /> {{ t('common.reconnecting') }}</span>
@@ -3503,9 +3515,10 @@ async function confirmPurge() {
                   <span class="plus-icon"><UiIcon name="image" :size="15" /></span>
                   <span class="plus-text"><strong>{{ t('chat.menuImage') }}</strong><span class="hint">{{ t('chat.menuImageHint', { n: MAX_IMAGES }) }}</span></span>
                 </button>
-                <button type="button" role="menuitem" class="plus-item" :disabled="!turns.length" @click="compactNow">
+                <button type="button" role="menuitem" class="plus-item" :disabled="!turns.length || sessionRemote"
+                        :title="sessionRemote ? t('chat.remoteNoCompact') : ''" @click="compactNow">
                   <span class="plus-icon"><UiIcon name="compress" :size="15" /></span>
-                  <span class="plus-text"><strong>{{ t('chat.menuCompact') }}</strong><span class="hint">{{ t('chat.compactHint') }}</span></span>
+                  <span class="plus-text"><strong>{{ t('chat.menuCompact') }}</strong><span class="hint">{{ sessionRemote ? t('chat.remoteNoCompact') : t('chat.compactHint') }}</span></span>
                 </button>
               </div>
               <div v-else-if="menu === 'skills'" class="plus-menu" role="menu">
@@ -3568,22 +3581,24 @@ async function confirmPurge() {
               <button type="button" class="agent-chip" :class="{ main: !sessionIsAgent, err: agentBroken }" :title="agentTitle"
                       aria-haspopup="menu" :aria-expanded="agentMenu" @click="openAgentMenu">
                 <span class="nm">{{ agentLabel }}</span>
+                <span v-if="sessionRemote" class="a2a-tag">{{ t('chat.remoteBadge') }}</span>
                 <span v-if="agentInfo && agentInfo.computer" class="pc-ico" :class="{ bad: pcBad(agentInfo.computer) }" :title="pcTitle(agentInfo.computer)"><UiIcon name="monitor" :size="12" /></span>
               </button>
               <div v-if="agentMenu" class="plus-menu agent-menu" :class="agentMenuPlacement" :style="agentMenuStyle" role="menu">
                 <button v-for="a in agentOptions" :key="a.name" type="button" role="menuitem" class="plus-item"
                         :title="a.status === 'error' ? a.error : a.description" @click="pickAgent(a.name)">
                   <span class="plus-icon">{{ a.icon }}</span>
-                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span class="small muted"> · {{ agentListModel(a) }}</span></span></span>
+                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span v-if="a.remote" class="a2a-tag" :title="a.remoteUrl">{{ remoteBadge(a.remoteProtocol) }}</span><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span class="small muted"> · {{ agentListModel(a) }}</span></span></span>
                   <span v-if="a.name === (session.agent || MAIN_AGENT_NAME)" class="small muted">{{ t('chat.agentCurrent') }}</span>
+                  <span v-else-if="a.remote" class="small muted">{{ t('chat.agentSrcRemote') }}</span>
                   <span v-else-if="a.source !== 'main'" class="small muted">{{ t(a.source === 'project' ? 'chat.agentSrcProject' : 'chat.agentSrcSystem') }}</span>
                 </button>
               </div>
             </div>
             <!-- 用 div 不用 label：label 会把点击转发到选框，点缓存命中率会误开下拉 -->
-            <div class="model-pick" :title="isTeam ? t('chat.teamModelHint') : t('chat.sessionModel')">
+            <div class="model-pick" :title="sessionRemote ? t('chat.remoteModelHint') : (isTeam ? t('chat.teamModelHint') : t('chat.sessionModel'))">
               <span class="small muted">{{ t('chat.modelLabel') }}</span>
-              <UiSelect
+              <UiSelect v-if="!sessionRemote"
                 class="session-model"
                 :model-value="sessionChoice(session)"
                 :options="[
@@ -3595,10 +3610,11 @@ async function confirmPurge() {
                 ]"
                 @change="setModel"
               />
+              <span v-else class="small muted">{{ t('chat.remoteModelHint') }}</span>
             </div>
             <!-- 顺序（2026-12-12 对换）：agent 胶囊、模型（自适应填满/收缩，上限 550px）、
                  上下文用量，缓存命中率垫后 -->
-            <div v-if="context" class="ctx" :title="t('detail.context')">
+            <div v-if="context && !sessionRemote" class="ctx" :title="t('detail.context')">
               <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
               <div class="meter"><div :class="{ hot: context.pct >= 85 }" :style="{ width: context.pct + '%' }"></div></div>
             </div>
