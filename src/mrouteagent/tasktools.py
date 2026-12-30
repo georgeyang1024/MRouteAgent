@@ -169,6 +169,19 @@ def _waiting_for(task: dict) -> str:
     return ", ".join(d["id"] for d in deps)
 
 
+def replace_shared_links(text: str, task: dict | None, *, base: str = "", share_id: str = "") -> str:
+    """MCP/A2A outputs always carry full shared links, never the share id
+    (ADR 0143; spec §4.6). Internal `wait`/`status` keep the plain text."""
+    if not text or not base or not share_id or not task:
+        return text
+    from . import shared
+    try:
+        refs = json.loads(task.get("shared_files") or "[]")
+    except (TypeError, ValueError):
+        refs = []
+    return shared.rewrite_links(text, refs, share_id, base)
+
+
 def render_task(task_id: str, task: dict | None) -> str:
     """What the caller sees of one task: status, then the result or the failure
     reason. Model, rounds, timing and token usage stay in the panel."""

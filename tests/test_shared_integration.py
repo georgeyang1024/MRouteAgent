@@ -68,4 +68,13 @@ def test_shared_prompt_snapshot_has_placeholder_and_upload_message(tmp_path):
     assert f"http://testserver/shared/{share_id}/report.html" in got["result"]
     no_token = c.get(f"/api/tasks/{t['id']}", params={"shared_links": "1"}).json()
     assert no_token["share_id"] == "" and f"/shared/{share_id}/" not in no_token["result"]
+    # MCP tool result always carries full links; internal wait/status stays plain.
+    from mrouteagent import tasktools
+    mcp_text = tasktools.replace_shared_links("报告：report.html", t,
+                                              base="http://example.com", share_id=share_id)
+    assert f"http://example.com/shared/{share_id}/report.html" in mcp_text
+    assert share_id not in tasktools.render_task(t["id"], t)
+    # reopening clears shared_files
+    s.db.update_task(t["id"], status="running", shared_files="[]")
+    assert json.loads(s.db.get_task(t["id"])["shared_files"]) == []
     s.db.close()

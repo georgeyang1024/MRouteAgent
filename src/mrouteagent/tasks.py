@@ -1508,6 +1508,7 @@ class TaskManager:
         receipt = task["id"]
         pending_old = receipt in self.running
         self.db.update_task(receipt, status="running", result=None, error=None, finished_at=None,
+                            shared_files="[]",
                             started_at=task.get("started_at") or time.time())
         self._cancelling.discard(receipt)
         self._set_owner(receipt, parent_id)
@@ -1567,6 +1568,13 @@ class TaskManager:
         out = self.db.get_task(receipt) or task
         out["dropped_messages"] = dropped
         return out
+
+    async def _detect_shared_files(self, receipt: str, session_id: str, result: str) -> None:
+        from . import shared as _shared
+        refs = await asyncio.to_thread(_shared.detect_refs, _shared.shared_dir(self.db, session_id), result)
+        if refs:
+            self.db.update_task(receipt, shared_files=json.dumps(refs, ensure_ascii=False))
+            self.emit(receipt, "shared_files", {"files": refs})
 
     @staticmethod
     def _clip(text: Any, limit: int) -> str:
@@ -2105,7 +2113,16 @@ class TaskManager:
         shared_files = None
         if status in FINAL_STATUSES and result and task.get("session_id"):
             from . import shared as _shared
-            shared_files = _shared.detect_refs(_shared.shared_dir(self.db, task["session_id"]), result)
+            # Recognition runs in a worker thread so a large shared directory
+            # never blocks the event loop (spec §4.5).
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(self._detect_shared_files(receipt, task["session_id"], result))
+            else:
+                shared_files = _shared.detect_refs(_shared.shared_dir(self.db, task["session_id"]), result)
         self.db.update_task(receipt, status=status, result=result, error=error, finished_at=time.time(),
                             **({"exchange": 1} if is_exchange(task, status) else {}),
                             **({"shared_files": json.dumps(shared_files, ensure_ascii=False)}
@@ -2118,6 +2135,8 @@ class TaskManager:
         data = {"status": status}
         if error:
             data["error"] = error
+        if shared_files is not None:
+            self.emit(receipt, "shared_files", {"files": shared_files})
         self.emit(receipt, "status", data)
         event = self._done.pop(receipt, None)
         if event:
