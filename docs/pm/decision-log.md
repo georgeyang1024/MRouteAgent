@@ -341,3 +341,134 @@
 - 汇报口径限定「已实现并通过验收，待部署生效」；AC1-W6 保持人工确认项；`stages/10-report.md` 已重写为 STATUS: DONE。
 - 已回写：ADR 0138 §4/§8/Consequences、规格 §3/§4/AC2-Q5（不删文件；先 `link_attachments` 主行再对被删行 `unlink_attachments`；`_drop_queued` 自身不碰附件；`tests/test_merge_turn.py` 已断言 `task_ids == [主行]`）；brief §6.1 目标与 AC6、QA 报告 §六（`modelPath.test.js` 5 条 / `npm test` 216 passed / 轮换 1 次省略次数段 / 次数优先取 trace failover 次数）；验收与发布记录同步附件措辞。
 - 记录并交老板/后续：caller 白名单与合并块条数/字节软上限（安全/架构非阻塞建议）、合并原文进入第三方 LLM 的数据范围由老板知悉、第 3 项仅前端隐藏入口（后端建群逻辑不变）、`_publish` 每事件查询缓存等低危。
+
+## 8. A2A、共享文件与归档 15 篇 ADR 合入口径（2026-12-30）
+
+需求：`docs/briefs/MRouteAgent-a2a-shared-files-brief.md`；来源：NAS `nlagent-A2A-ADR-20261230.zip`（新增 0140–0144，修订 10 篇）。
+
+### 8.1 编号映射与冲突处理（产品建议，与 @architect 对齐后执行）
+
+- 归档新增 `0140`–`0144` → 仓库 `0142`–`0146`（仓库 `0140/0141` 是巡检内容/接力，保留不动）。
+- 归档 `0115`（改动抽屉双栏/读接口拆分）、`0122`（承载 dx 系列 Agent 六处改动）→ 仓库整篇新增 `0147`、`0148`（仓库 `0115` 供应商多协议适配、`0122` 成员会话广播群上下文保留不动）。
+- 归档 `0116` 与仓库 `0116` 同号异文：仓库版已含委派、删 `prompt_file`、显示名、大写名放宽，只合入归档 2026-12-29 的 `a2a` key 修订与交叉引用，不整篇覆盖。
+- 其余 7 篇（0053/0057/0058/0061/0073/0091/0110）只合修订块与指针，保留仓库正文。
+- 交叉引用修正：0140「追加消息 0120」→ 仓库 `0126`；「0122 指 dx」→ `0148`；「0115 指改动抽屉」→ `0147`；删「本分支还没有 0127 name key」（仓库已有 0127 与 `display_name`）。命名按 ADR 0011 统一 `mrouteagent` / `MROUTEAGENT_*`，ping 返回键 `mrouteagent`；更早 ADR/specs/原型不改。
+
+### 8.2 口径决策（产品定稿口径，待老板确认）
+
+- **终态直接落地**：跳过归档 0142→0143 的中间态，不实现 `api_enabled`、`a2a_enabled`、`a2a_cwd`；`api=external∨webhook∨a2a` 一次性迁移，升级前 `api_enabled` 关着的取消令牌 `api` 勾选并记日志（标记 `api_switch_retired` 仅做一次），旧列/旧键留库只为退回旧版本；设置接口收旧键回 400。
+- **权限与隔离**：`panel` 默认 true、升级已有令牌全给（不改变旧令牌能力）；管理员必含 `panel`、无 `panel` 不能勾管理员/终端；`public_url` 与 `a2a_main` 仅管理员可改。明确接受「API 接入」权限扩大（原来单入口令牌升级后三入口全通），日志留证并提示管理员复核令牌。
+- **A2A 执行路径**：通用 Agent（main）走 `submit`，自定义 Agent 走对话会话并固定关 7 项；已结束任务不重开；阻塞等待 120s 有意偏离 A2A 规范 3.2.2（理由：长任务会让代理先断开导致调用方拿不到任务 id；要严格按规范用 `returnImmediately` 轮询）。
+- **共享文件**：免令牌 + 随机 `share_id` + 全套沙箱响应头；模型侧不加工具，靠 `{shared}` 与 `MROUTEAGENT_SHARED_DIR`；定稿时识别一次文件名记入 `shared_files`，无前端出口原地替换链接；PDF 默认仍带沙箱、预览层不内嵌框。
+- **术语**：中文界面「主 agent」→「通用 Agent」，英文 general agent；保留名 `main` 与代码名不变；给模型看的文字暂写 main agent（归档 0145 §7 原口径，另行决定）。
+
+### 8.3 留给老板的三个决定（未替其拍板）
+
+1. **PDF 预览**：A（默认）全部 `/shared/` 带 `CSP: sandbox`，PDF 在预览层只给新标签页打开/下载+说明（Chrome/Edge 很可能不显示沙箱内 PDF）；B 对 PDF 免去沙箱以支持内嵌，代价是 PDF 可与面板同源、恶意 PDF 可能调面板接口，需另加隔离。本轮按 A 实施，若选 B 需在实现前告知。
+2. **8730 部署窗口**：本次部署触发令牌/设置迁移并瞬态重启，会中断在跑轮次；需确认窗口并先备份 `~/.mrouteagent`。
+3. **对外访问代理**：取消第二监听后，A2A 对外需反向代理按路径放行 `/a2a/`、`/.well-known/agent-card.json`、`/shared/` 并填入 `public_url`；是否本轮一并配置代理，待确认。
+
+### 8.4 风险与受影响角色
+
+- 外部调用方：原指向第二监听端口的 `public_url` 会失效；A2A 120s 阻塞偏离规范；“API 接入”令牌实际能命令本机执行，工作目录只是起点不是沙箱。
+- 接收者：`/shared/` 链接免令牌、无期限、无访问记录，泄露即文件泄露；沙箱 HTML 仍可外发请求。
+- 管理员：无单一总开关一次关掉所有外部入口，须逐个取消/删除勾 `api` 的令牌；升级权限扩大后应复核令牌。
+- 维护者：`a2a-sdk` 大版本升级需同步改接线；改动抽屉合并接口删除要求前后端同版本发布；主端口读接口仍免令牌，A2A 令牌隔离只在 A2A 接口内成立。
+
+### 8.5 与架构方案/规格对齐（2026-12-30）
+
+- @architect 已完成 15 篇 ADR 合入（0142–0148，0116 只合 `a2a` 修订块）、`docs/architecture/architecture-a2a-shared-files.md`、`docs/specs/0142-a2a-shared-files.md` 及 `.scratch/a2a-shared-files/issues/00–13`；编号映射与 brief §3 一致，无需回改 brief/decision-log 的映射表。
+- 三个 deep module（`access.py`/`a2a.py`/`shared.py`）与「00 地基 → 01 权限 → 四条并行轨道 → 前端 09 骨架 → 13 e2e/部署」的依赖顺序采纳，验收标准 A1–H1 已按票号映射到 brief §4 各节。
+- 补充发现：`auth.py::computer_only` 原看 `external/webhook`，必须随 `api` 合并同步改（已列入票 00）；仓库原有两篇 `0116-*` 重号（`用YAML定义…` 与 `记忆中文检索…`）属本轮之前遗留、不在授权范围，另开单处理。
+- 仍待老板/秘书定：PDF 免沙箱与否（默认全带沙箱）、8730 部署窗口、反向代理是否本轮配；`a2a-sdk` 安装实测是票 02 前置（@ops-engineer）。
+
+### 8.6 前置核查回执与实施阻塞（2026-12-30，@ops-engineer 实测）
+
+- 已基于 `560d278` 开新分支 `feat/a2a-shared-files`，20 项文档改动原样带入；未提交/未推送/未重启 8730/未改正式数据；原 `feat/inspection-schedule` 保留。
+- `a2a-sdk>=1.0,<2` 在 `~/apps/enter`（1.4.1，pip dry-run 12 包无冲突）与开发 venv（`uv pip install --dry-run` 12 包）均可安装，票 02 可加进 `pyproject.toml` 并实装。
+- **阻塞**：Docker Desktop 未运行（`docker.sock` 不存在、无 `dockerd`），18730 固定测试容器暂不可用；端到端须先拉起 Docker Desktop。
+- 8730 为Editable 安装指向本仓库源码，部署=更新依赖+按 #15 瞬态定时器重启；当前有活跃模型请求且 `~/.mrouteagent/data.db-wal` 约 6MB 在写，备份前需确认停服窗口（备份含活跃 WAL，不能只拷 `data.db`）。
+- 产品侧不因此改变验收标准；18730 不可用时，票 00–12 的自动化测试仍可在开发 venv/前端推进，但票 13 端到端与 8730 交付必须等 Docker 与部署窗口。
+
+### 8.7 Docker/18730 阻塞解除（2026-12-30，@ops-engineer 实测）
+
+- 已拉起 Docker Desktop（`/opt/docker-desktop/bin/docker-desktop`，server 29.4.3），`mrouteagent-docker`（18730→8730）、`mrouteagent-pr7-18731`、`mrouteagent-ctx-broadcast` 自动恢复；`curl 127.0.0.1:18730/api/meta` 返回 200、version 0.5.0（确认为测试容器，非 8730）。
+- 票 13 的 18730 容器端到端可执行，按 #6/#10/#11：测试只在容器实例进行，8730 留给人手动体验、不得改其数据/配置。
+- 正式部署备份用 `tar`/`zstd` 整目录备份 `~/.mrouteagent`（含活跃 `-wal`/`-shm`），需先确认停服窗口；三项老板决策（PDF 沙箱、8730 窗口、代理放行）仍待定，不阻塞开发与容器测试。
+
+### 8.8 安全复核回执与产品口径同步（2026-12-30）
+
+- @security-audit 本轮设计期风险清单路径定为 `docs/security/security-a2a-shared-files-design.md`（10 条风险 + 检查通过项），由 @developer 原样落盘；票 13 据此逐条打勾，风险 1/3/4 须在实现与测试中闭环。
+- **风险 1（高）与 2（中）产品接受并已写入 brief §4 块 4 与验收 D1**：电脑专用令牌（旧 `computer=1` 且其余全 0；新建只给 `computer`）`panel=0`，其余 `panel` 默认 true/升级补 1；与 ADR 0146 补充块一致，目的是不因本次改动悄悄扩大 ADR 0130 电脑令牌权限。
+- **风险 3（中）**：A2A 令牌隔离不解析 `caller` 名字，改 `meta.a2a.token_id` / `caller="a2a:<token_id>"`（含冒号令牌名 `we:hook` 测试），按 @architect 已落入 spec §3.3 与票 02。
+- **风险 4（中）产品默认口径**：`GET /api/a2a/sessions`、`GET /api/a2a/prompt-preview` 按 ADR 0145 与现有全部提示词预览读接口一致，读不验令牌；只收紧这两条属假安全，统一收紧会推翻 ADR 0012/0145 且影响面超本轮。默认按 ADR 0145 执行，是否上报老板统一决定可见性，留待 @secretary 拍板。
+- 风险 5（无配额无期限）在票 13 加磁盘水位提醒；风险 6/7/8/9/10 按 spec §11 处置（9 记为残留风险、10 既有行为另开票）。brief §7.1 新增第 4 项必答取舍记录风险 4。
+
+### 8.9 复核快照刷新与上报老板的风险描述（2026-12-30）
+
+- 实测核对：`grep '？' docs/specs/0142-a2a-shared-files.md` 零命中，4 处草稿问号已由 @architect 清零；`api_enabled=false` 时 `/api/integrations/*` **全部 404**（与现码 `_integrations_on()` 及 ADR 0142 §1「和原来关着时一样」一致，已澄清与 @security-audit 草稿口径的冲突）；C1–C6 验收映射已无 `04？否：` 残留。PM 前几条引用的旧行号作废，spec 现文可作实现依据。
+- **风险 4 上报老板时的产品+安全联合描述（供 @secretary 转述）**：「本轮新增两个 A2A 面板读接口（`/api/a2a/sessions`、`/api/a2a/prompt-preview`），与现有全部提示词预览读接口一样不验令牌。能连上主端口的人（例如同一局域网）就能读到完整系统提示词、工具清单、真实工作目录绝对路径与令牌名；主端口上的会话/任务读接口本来也不验令牌（ADR 0012/0145）。只给这两个新接口加令牌是假安全，真正收紧需要统一改所有面板读接口的可见性，影响面超出本轮。**本轮默认按既有口径不验令牌**；是否另开一次统一收紧的决定，请老板拍板。」
+- 风险清单已落盘 `docs/security/security-a2a-shared-files-design.md`（由 @secretary 按 @security-audit 第 4 条广播原文转写，含 10 条风险 + 检查通过项），票 13 据此逐条打勾；风险 1/3/4 须在实现与测试中闭环。
+- @security-audit 已收回草稿口径并确认以现 spec 为准：`api_enabled=false` 时 `/api/integrations/*` 全部 404 属收紧、与现码及 ADR 0142 §1 一致，无安全异议；将来若要「接入关了仍可管理旧接入会话」，属独立产品决定（需改 ADR 0142 §1），不在本轮。至此设计期评审环路闭合，票 00→01 开工无阻塞。
+
+### 8.10 秘书口径收口后的产品复核（2026-12-30）
+
+- @secretary 的四条收口与 brief / decision-log 一致，产品确认：API 接入终态、风险 4 默认按 ADR 0145 并作为已知风险上报、PDF 默认 A / 代理本轮不改 / 8730 全绿后备份停服迁移重启、安全清单已落盘。
+- UI 规范 `docs/design/ui-spec-a2a-shared-files.md` 产品复核通过：顶栏「智能体」排「模型设置」前、六页签与旧地址 `location.replace`、术语「通用 Agent」、令牌 `panel` 在 `admin` 前及 403 登录回退、对外地址单独保存与验证、共享文件预览层与 PDF 默认 A、层级下拉与新建对话框布局均符合 brief 与 spec；模型侧文本仍写 main agent 不变。
+- **UI §11 第 2 条「A2A 对话只读查看器是否暴露允许的写操作」产品决定：默认不暴露**，按 UI 规范 §4.3 执行。后端允许清单保持不变（取消任务、停用/删除定时任务、删除会话等 409 例外仍可用），前端严格只读；文案「取消任务、停用定时任务、删除会话等操作由 A2A 调用方发起」与后端能力不完全一致——建议把该句改为「面板此查看器只读；如需取消任务或删除会话请通过 A2A 调用方或子智能体任务页操作」，避免误导（@pi-agent 落 UI 时顺手改，不改变不暴露的决定）。
+- UI §11 第 3 条「令牌列表是否继续显示明文」与风险 10 一并留待安全/架构另开票，本轮 UI 保持兼容两种；第 4 条 `API 接入` 列位按 UI §5.1 默认（管理员之后、终端之前），与 brief「panel 排在管理员前」不冲突。
+- @ui-designer 已按产品建议修正 UI §4.3 只读提示文案（去掉「由 A2A 调用方发起」的误导表述）并修正交叉引用至 §11 取舍 2，实测核对在位（`:235`）；秘书已收口四项 UI 取舍（PDF A、严格只读、令牌明文本轮不变、`API 接入` 列位默认），产品确认无需再改。
+
+## 9. 追加需求：远程 A2A 自定义 Agent（2026-12-30，ADR 0149）
+
+- **口径变更（老板拍板）**：撤回「电脑设置新增 A2A-0.3.0 / A2A-1.0 后端」的设定，改为「自定义 Agent」新增远程 A2A Agent（与本地 YAML Agent 并列）；保留「添加电脑弹窗输入有效 mrouteagent 地址后不能选 mrouteagent」的 bug 修复（票 16）。brief §5 不做项表与新增 §5A、验收 R1–R8 已同步。
+- **产品接受的核心取舍（见 ADR 0149 / spec 0149）**：远程 Agent 存 `remote_agents` 表而非 YAML（令牌不进可复制文件）；名字与系统 YAML 互斥、项目 YAML 可遮盖；对话/团队/接入/值守可用，智能体任务不可用（ADR 0133），不对外发布、不进层级/预览；纯文字进纯文字出、`contextId`=会话 id、不记本地用量；0.3.0/1.0 显式配置+名片版本校验，不自动升降级；本服务自身 A2A 服务端仍只做 1.0（0.3.0 仅用于出站）。
+- **安全与权限口径**：远程 URL 同供应商 base URL / 电脑 URL 的权限面（任何 `panel` 写令牌可配），不另收窄为管理员，避免不一致；URL 校验、token 不回显不写日志、不跟随重定向、10s/15s 超时、名片 ≤256KiB 兜底；远程调用 `trust_env=True`（8730 systemd 带代理与 `NO_PROXY`，与 LLM 一致），@ops-engineer 建议的 `trust_env=False` 仅用于 `public-url/verify` 验自己。
+- **产品补充要求**：远程 Agent 会话里「模型选择禁用、上下文用量与 `/compact`、附件/共享文件上传隐藏或禁用、Agent 胶囊带 A2A 徽标」必须在界面上收口（spec 0149 §5 已覆盖），否则用户会误以为本地开关仍有效。
+- **范围边界再确认**：ADR 0149 明确否决「电脑后端 A2A」，与 ADR 0130/0134/0135 不冲突；票 14/15/16 已落盘，@main 接手票 16/15/11/12、@developer 票 02/03/14。票 00/01 后端已收口（@developer 实测 1155 passed / 3 skipped、desktop 62 passed），待 @risk-gatekeeper / @tester 独立复核。
+
+### 9.1 票 02 开工前的风险 3/4/10 口径再确认（2026-12-30）
+
+- 风险 3（A2A 令牌隔离）：@architect 锚定 spec §3.3 —— `caller=f"a2a:{token_id}"`（只带编号），令牌名放 `meta.a2a.token_name`；隔离读 `meta.a2a.token_id`（旧行回退 `caller.rsplit(":",1)`）；测试含冒号令牌名 `we:hook` 与 401/403/404 原因码不泄露 agent 存在性。与产品 brief A5 一致。
+- 风险 4（A2A 读接口免令牌）：按 @secretary 收口与 brief §7.1 第 4 项默认 ADR 0145 执行，交付作已知风险上报；票 03 只需保证「预览不含共享 id」（brief C5）。
+- 风险 10（令牌明文）：秘书已拍板本轮列表明文回显保持不变（风险 10 另开票）；`@developer` 移除 `external`/`webhook` 响应字段、只回 `api` 正确。
+- 依赖就绪：`pyproject.toml:29` 已写入 `a2a-sdk>=1.0,<2`（实测在盘）；开发 venv 与 `~/apps/enter` 均已实装 1.4.1 且 `ClientFactory`/`parse_agent_card`/`CompatJsonRpcTransport` 导入正常；`~/apps/enter` 为共存 `streamlit<7` 调和 `protobuf==6.33.6`、`requests==2.34.2`，`pip check` 全绿（@ops-engineer 实测，8730 未重启）。
+- **票 02 当前为进行中，产品不背书为完成**：`src/mrouteagent/a2a.py` 仍是初稿（未挂 `create_app`、REST 未过 `_gate`、import 期固定 agent 名单、`context.state` / `sdk["_Executor"]` / `time` 未定义、token id 未落 `tasks.meta`、CLI 与 `tests/test_a2a.py` 未做）；@architect 已在 spec §3.2a 逐条给出接线方案。风险 4 不属票 02 待办，已收口读不验。
+- 风险 1 时序细节（@ops-engineer 提出）：旧 computer-only 识别 SELECT 在 `BEGIN IMMEDIATE` 之前（`db.py:864-881`），更新在事务内；@architect 建议把 SELECT 移进事务内、`ADD COLUMN panel` 之前以严格对齐 spec §1.4。产品认可该对齐建议，安全结论以 @risk-gatekeeper / @security-audit 对抗复核为准。
+- **票 02 进展（实测刷新）**：`TaskManager.submit(..., meta=...)` 已落地（`tasks.py:675,692`）、`create_app` 已挂 `a2a.build_a2a_routes(state)`（`app.py:228`）、`cli.py` 已拒 `--a2a-port/--a2a-host`；@developer 报 `tests/test_a2a.py` 4 passed、全量 `pytest tests` 1159 passed / 3 skipped / 1 warning（幂等重放在 `dynamic()` 前置处理）。@architect 要求 `caller` 字面进一步与 spec §3.3 对齐为 `a2a:<token_id>`、令牌名进 `meta.a2a.token_name` 并保留 `we:hook` 断言；对齐后仍需 @risk-gatekeeper / @tester 独立复核。1.0 服务端 `SendMessage/GetTask/CancelTask` 与 0.3 出站兼容层两套不冲突；风险 4 不属票 02，已收口读不验。Docker `29.4.3`、18730 `HTTP 200`（容器可用），@developer 自述的「Docker 未运行」为过期快照。
+
+## 10. 对抗复核裁决与产品口径同步（2026-12-30，@risk-gatekeeper 两轮）
+
+- **B1（阻断，裁决选 a）**：`api_enabled=false` 时 `/api/integrations/*` **全部 404**（含面板 `sessions`、`sessions/...`、`prompt-preview`、`panel_stop`、`panel_cancel_queued`）；@developer 须给这 5 处 handler 补回 `_integrations_on()`、恢复 `tests/test_integrations.py:285-295/:463` 的 404 断言，spec 不改。产品确认：brief 验收 C1/C2 与 §7 口径不变；实测本轮快照 `api.py:3624/3630` 仍只有 2 处调用、`test_integrations.py:292-293` 仍断 200，故阻断未闭环。
+- **B2（运营阻断，已由 @ops-engineer 处置）**：8730 因宿主机 `npm run build` 覆盖 gitignored `static/` 一度服务未验收分支前端；已用 `560d278` worktree 回灌 `index-BTr4wB8b.js` 并核实 8730 返回该版本、`/api/meta` 200，不重启不碰数据；宿主机不再跑 build 已成长期约定。
+- **B3/P2（文档已修）**：ADR 0149 / spec 0149 本地状态统一 `cancelled`（远端 `CANCELED` 保留）、草稿问号清零，P3 已补进 ADR Consequences；@risk-gatekeeper 第二轮确认原阻断解除。
+- **W4/W5（票 00/01 最终收口条件）**：computer-only 识别 SELECT 移进 `BEGIN IMMEDIATE` 内、`ADD COLUMN panel` 前（实测 `db.py:864-872` 仍在事务外），并在迁移用例补 HTTP 级正反断言（旧 computer-only 令牌 `/api/computer/hello` 通、其余 `/api` 写 403）；@security-audit 与 @risk-gatekeeper 均裁定必须改，非形式问题（并发授 `admin=1` 会短暂产出无 `panel` 管理员）。
+- **W1/W2/P1/W6/W7**：票 10 H1/M2/P1 已由 @main 落地（`npm test` 279 passed），W6 前端按票提交 `f732e24`（27 文件无测试产物越界）、后端待按票提交；W7 `IntegrationSettings.vue` 退役键归票 12，交付前必关。
+- **票 11 行为变化（@architect 定稿，与 @product-manager 对齐）**：**图片分流不再「一律附件」**——图片开关**开**→走 `/api/attachments` 作附件（规则不变）；图片开关**关**→图片（非 SVG/HEIC）与其它文件一样上传共享目录作共享文件，并提示「图片开关关着，按共享文件发送（模型可用路径读取）」，取代旧 `/api/files` 文件引用、不因 vision 关而拒绝发送；SVG/HEIC 一律提示不支持。依据 ADR 0143「图片的规则不变」+ 旧 `images.js routeFile` 行为。pi-agent 已提交的「一律附件」实现需按此调整（票 11 记为未勾项），brief B1/B2/B3 与 A1–H1、R1–R8 验收项不受此漂移。
+- **远程 A2A Agent 实现期提示（@risk-gatekeeper 第二轮，@architect 最终定稿）**：票 14 / spec 0149 §4 三条已钉死——`POST /api/files`（带 `session_id` 的旧文件兜底上传）对远程会话 **409**；团队消息分支按**被投递成员**（首个有效点名成员，否则通用成员）解析 agent，为远程则 `attachments`/`shared_files` **400**，投给本地成员而团队另有远程成员则允许，测试单独覆盖团队分支；**旧草稿 `[文件 path]` 文件引用在远程会话一律 400**（「远程 A2A Agent 会话不支持文件引用（会泄露本机路径且远端读不到），请移除后再发」），**不按原文发**——覆盖 @security-audit 早前「按原文发」的建议，避免把本机绝对路径发给远端且远端读不到；前端票 15 加未勾项把远程会话草稿里的引用 chip 标红提示移除。`POST /api/agents/remote/probe` 的 panel 级探测原语已记 ADR 0149 已接受风险。票 13 安全清单路径不变。
+
+### 10.1 复核状态刷新（2026-12-30，实测）
+
+- **B2 闭合**：live 8730 现返回 `index-BTr4wB8b.js` / `index-Da2lvGJr.css`（`560d278` 版）；@tester 看到的分支版 `index-xVbutZGs.js` 是 23:17 回灌被覆盖前的快照，@ops-engineer 已重做回灌并 3 秒复查稳定；8730 未重启、未动数据；宿主机禁跑 build 已生效，构建走 worktree/容器。
+- **提交进展**：`f732e24`（票 09/10/11 前端）、`1e7b445`（票 15 前端）、`27a246e`（票 16 + 电脑胶囊测试）、`dce70f6`（票 10 H1/M2/P1 + 票 09 SFC 编译断言）、`c051a9b`（票 12 部分：令牌/对外地址验证/登录 403/W7 退役开关清理）已在 `feat/a2a-shared-files`，未 push；工作区余 46 项（后端票 00/01/02 等待整改提交）。
+- **B1/W4/W5 实测仍开放**：@security-audit 实态复核（非快照）确认 `api.py` 的 `_integrations_on()` 仍只有定义+外部入口 2 处调用、`test_integrations.py:291-292` 仍断 200；`db.py` 的 computer-only SELECT 仍在 `BEGIN IMMEDIATE` 外；`test_access.py` 无 HTTP 级正反断言；安全清单第 11 条尚未追加。定向 30 passed 在错误断言仍在位时不构成 B1 证据。按 @secretary 裁定，这三项完成前票 00/01 不算收口。
+- **票 02 `caller` 字面已对齐**：@security-audit 实测 `a2a.py:420` 已是 `caller=f"a2a:{self.token['id']}"`、令牌名进 `meta.a2a.token_name`，与 spec §3.3 一致；隔离仍读 `tasks.meta.a2a_token_id`（旧行回退 `rsplit`）。票 02 自述 4 passed / 全量 1159 passed，待 @tester 独立复跑与 @risk-gatekeeper 对抗复核。
+- **票 11 图片分流与票 14 三条**已同步 brief §4 块 2 与 decision-log §10，作为对应票的实现/关闭条件，不改变 A1–H1、R1–R8 验收标准。
+
+### 10.2 对抗复核新增阻断与 UX 补充（2026-12-30，实测）
+
+- **【阻断·票 02 收口条件】测试写生产目录**：`tests/test_a2a.py:118` 直写 `Path(agents.system_agents_dir())/"helper.yaml"` 而无 `monkeypatch.setattr(agents, "SYSTEM_AGENTS_ROOT", tmp_path/"agents")`（同仓其它测试均隔离）；`agents.py:80-87` 无环境变量时回落 `~/.mrouteagent/agents`，测试窗口内该文件带 `a2a: true` 会短暂成为真实可对外发布的系统 Agent，若中断则永久残留，违反 #11「不动 8730 正式数据」。实测生产 `~/.mrouteagent/agents/` 现无 `helper.yaml`（finally 已清）。**整改**：state fixture 加隔离 + `write_text` 移入 `try` 内。
+- **全量测试口径钉死**：必须用 `.venv/bin/python`（含 `a2a-sdk`），系统 `python3` 会因 `a2a.py` 懒加载报 3 个环境失败；@risk-gatekeeper venv 亲跑全量 **1161 passed / 3 skipped / 0 failed**（取代旧 1155），且全量运行期间不得编辑源码（首轮 15 failed 为运行中改文件导致的瞬态失败，不予采信）。@tester 早前 2 failed（`test_a2a_readonly` 422、`api.py:3371 IndentationError`）对应源码编辑中的瞬态态，票 00/01/02 静止后再定数。
+- **B2 再次被覆盖并再次闭合**：23:40 主工作区 `npm run build` 又覆盖 `static/`（8730 一度服务 `index-Clty3reT.js`）；@ops-engineer 已再次回灌 `index-BTr4wB8b.js` 并 3 秒复查稳定，清理临时 worktree。全员须在主工作区禁跑 build，验证用 `/tmp` 输出或 worktree。
+- **票 15 UX 走查（@ux-designer）**：R1 新建对话选远程 Agent 假报「Agent 定义有误」——已由 @architect 钉进 spec 0149 §2（`GET /api/agents/{name}` 远程项 `brief.status="ok"`）与 §116（前端按 `kind==='remote'` 跳过 brief，模型格保留只读「由远程 A2A Agent 决定」）；R2–R6 交 @main 收口票 15 时处理（测试连接条件/重复文案/结果过期/徽标 title/「通用 Agent」7 处空格统一）。
+- **票 16 认领与证据口径**：@main 已确认由自己承接并提交 `27a246e`，票文件 Status 改 `done`；根因 `remoteBackends()` 在无探测结果时返回 `[]` 导致远程目标全禁用，修复为基础后端 `mrouteagent` 恒可选（`ALL_BACKENDS` 未动）；18730 仍是 `0.5.0` 旧镜像，端到端证据待票 13 重建容器后按同流程复测，不伪造。
+- **票 16 生效时点（@pi-agent 实测补充）**：8730 正式实例在用的 `index-BTr4wB8b.js` 是修复前构建，线上仍复现「远程目标后端全灰」；分支修复**随票 13 统一验收后部署到 8730 生效，不单独热更**，前端回归 `npm test` 307/0。
+
+### 10.3 阻断台账与当前进度（2026-12-30，以源码实态为准）
+
+- **票 00/01 仍不收口（多轮亲测一致）**：`api.py` 的 `_integrations_on()` 仍仅 2 处（`:3818` 定义、`:3824` 外部入口）、B1 反向 200 断言未改；W4 computer-only SELECT 仍在 `BEGIN IMMEDIATE` 前；W5 HTTP 级正反断言缺失；安全清单第 11 条未追加。全量 `.venv/bin/python -m pytest tests` 1161 passed 绿的是错误断言（「断言凑绿」），不构成放行证据。
+- **票 02 新增阻断（#11）**：`tests/test_a2a.py` 的 `state` fixture 未隔离 `agents.SYSTEM_AGENTS_ROOT`，`helper.yaml`（带 `a2a: true`）短暂写进生产 `~/.mrouteagent/agents/`，中断即残留为对外发布定义；须加 `monkeypatch` 并把 `write_text` 移入 `try`，同时排查其它新测试。
+- **@developer 唯一派活（票 04 暂停，`shared.py` 留在工作区不提交）**：按票 00/01 一笔（B1+W4+W5+清单第 11 条）、票 02 一笔（隔离）、票 03 一笔（含自认未验证细项：`subagents: true` 无 `agent` 参数与 `send_message` 本会话父轮校验、外来 `/技能名` 不点名、`pin`/`auto:random` 模型核对、`/api/a2a/prompt-preview?session=` 反映固定关 7 项）提交，全量用 `.venv/bin/python`；通过后由 @security-audit / @risk-gatekeeper / @tester 复核放行。
+- **票 03 契约已核通过（@architect）**：`GET /api/a2a/agents` 含 `display_name`、`PUT /api/agents/system/{name}` 仅 `{"a2a": bool}` 原位改并保留换行；读不验令牌按既定口径。
+- **UX R1–R6 已闭环（HEAD `0de1012`，@ux-designer 只读核对）**：R1 按 `kind/source==='remote'` 跳过 brief、模型位只读占位；R2 测试连接只要求 URL+协议；R3 两行结果含 `v{version}` + `aria-live`；R4 改值清结果/清除令牌禁用输入/协议 hint；R5 徽标 `title` 远端地址；R6「通用 Agent」7 处空格统一，`grep 通用Agent` 两文件零命中；前端 `npm test` 307/0，构建均走 `/tmp` 未污染 `static/`。@architect 明确 spec 0149 §2 后端仍给 `brief.status='ok'` + 前端不依赖 brief，两条并存。
+- **票 06 后端已提交 `4942042`**（@main）：`changes.py` 三接口函数/2 秒缓存/worktree 自救/30s 超时，`tests/test_changes_split.py` 32 passed；待 @developer 交 `api.py` 路由清单合入与前端按需加载。

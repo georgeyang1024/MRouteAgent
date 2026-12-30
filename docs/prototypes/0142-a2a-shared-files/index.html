@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ADR 0142–0148 原型 · A2A / 共享文件 / Agents / 令牌 / 层级</title>
+<style>
+/* 令牌与 frontend/src/style.css:1-139 一致；新增的只有 ag-/sf- 版面类（见 docs/design/ui-spec-a2a-shared-files.md §1） */
+:root {
+  --background: #fafafa; --foreground: #09090b; --card: #ffffff; --primary: #18181b; --primary-foreground: #fafafa;
+  --secondary: #f4f4f5; --muted: #71717a; --border: #e4e4e7; --accent: #2563eb; --accent-text: #ffffff;
+  --code-bg: #f4f4f5; --ring: #18181b; --ring-soft: rgba(24, 24, 27, 0.14); --radius: 8px;
+  --shadow-xs: 0 1px 2px 0 rgba(0, 0, 0, 0.04);
+  --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.06), 0 1px 2px -1px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 12px 32px -8px rgba(0, 0, 0, 0.14), 0 4px 12px -4px rgba(0, 0, 0, 0.06);
+  --ok: #15803d; --ok-bg: #ecfdf5; --err: #dc2626; --err-bg: #fef2f2; --warn: #b45309; --warn-bg: #fffbeb;
+  --info: #1d4ed8; --info-bg: #eff6ff; --idle: #52525b; --idle-bg: #f4f4f5;
+  --done: #15803d; --done-bg: #dcfce7; --follow: #7c3aed; --follow-bg: #f5f3ff; --progress: #a16207; --progress-bg: #fef9c3;
+  --chip-height: 24px; --chip-gap: 8px;
+  --ag-row-pad: 12px 4px; --ag-indent: 18px; --ag-tree-row-h: 32px; --ag-tree-max-h: 320px;
+  --ag-preview-h: calc(100vh - 64px); --sf-chip-h: 30px;
+  --check-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23fafafa' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --background: #141518; --foreground: #d4d7dd; --card: #1b1d21; --primary: #c5cbd6; --primary-foreground: #14161a;
+    --secondary: #23262c; --muted: #8e95a2; --border: #2e323a; --accent: #7aa2e3; --accent-text: #14161a;
+    --code-bg: #23262c; --ring: #8f98a8; --ring-soft: rgba(143, 152, 168, 0.22);
+    --shadow-xs: 0 1px 2px 0 rgba(0, 0, 0, 0.26); --shadow-sm: 0 2px 6px 0 rgba(0, 0, 0, 0.34);
+    --shadow-md: 0 14px 36px -8px rgba(0, 0, 0, 0.48);
+    --ok: #6ec494; --ok-bg: rgba(110, 196, 148, 0.13); --err: #df8080; --err-bg: rgba(223, 128, 128, 0.14);
+    --warn: #d9ad62; --warn-bg: rgba(217, 173, 98, 0.14); --info: #7aa2e3; --info-bg: rgba(122, 162, 227, 0.15);
+    --idle: #8e95a2; --idle-bg: #282c34; --done: #6ec494; --done-bg: rgba(110, 196, 148, 0.15);
+    --follow: #b29ee0; --follow-bg: rgba(178, 158, 224, 0.16); --progress: #d6bd68; --progress-bg: rgba(214, 189, 104, 0.16);
+    --check-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2314161a' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--background); color: var(--foreground); font-size: 14px; line-height: 1.55;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; }
+pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin: 6px 0; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+h2 { font-size: 16px; font-weight: 600; letter-spacing: -0.015em; margin: 0 0 12px; }
+h3 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+.muted { color: var(--muted); } .small { font-size: 12.5px; } .hint { color: var(--muted); font-size: 12.5px; margin: 4px 0 0; line-height: 1.5; }
+.error-text { color: var(--err); } .ok-text { color: var(--ok); } .warn-text { color: var(--warn); }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; } .spacer { flex: 1; } .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.topbar { display: flex; align-items: center; gap: 20px; padding: 0 20px; height: 50px; background: color-mix(in srgb, var(--card) 88%, transparent);
+  border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; backdrop-filter: blur(8px); }
+.brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 650; font-size: 14.5px; letter-spacing: -0.02em; white-space: nowrap; }
+.brand-logo { width: 22px; height: 22px; border-radius: 5px; background: linear-gradient(135deg, #2563eb, #7c3aed); display: inline-block; }
+.topbar nav { display: flex; align-items: center; gap: 2px; flex: 1; overflow-x: auto; }
+.topbar nav a { padding: 6px 11px; border-radius: 6px; color: var(--muted); font-size: 13.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.topbar nav a:hover { text-decoration: none; color: var(--foreground); background: var(--secondary); }
+.topbar nav a.active { background: var(--secondary); color: var(--foreground); font-weight: 600; }
+main { max-width: 1200px; margin: 0 auto; padding: 22px 24px 60px; }
+.screen { display: none; } .screen.active { display: block; }
+
+.subnav { display: inline-flex; gap: 2px; padding: 3px; overflow-x: auto; margin-bottom: 16px; background: var(--secondary); border: 1px solid var(--border); border-radius: var(--radius); max-width: 100%; }
+.subnav a { padding: 5px 12px; border-radius: 6px; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.subnav a:hover { text-decoration: none; color: var(--foreground); }
+.subnav a.active { background: var(--card); color: var(--foreground); font-weight: 600; box-shadow: var(--shadow-xs); }
+
+.card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; margin-bottom: 16px; box-shadow: var(--shadow-xs); }
+button, .btn { font: inherit; font-size: 13.5px; font-weight: 500; line-height: 1.25; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border: 1px solid var(--primary); background: var(--primary); color: var(--primary-foreground); padding: 6px 12px; border-radius: 6px; cursor: pointer; white-space: nowrap; box-shadow: var(--shadow-xs); text-decoration: none; }
+button:hover, .btn:hover { opacity: 0.9; text-decoration: none; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.ghost, .btn.ghost { background: var(--card); color: var(--foreground); border-color: var(--border); box-shadow: var(--shadow-xs); }
+button.ghost:hover, .btn.ghost:hover { opacity: 1; background: var(--secondary); }
+button.small, .btn.small { font-size: 12.5px; padding: 4px 9px; }
+input, select, textarea { font: inherit; font-size: 13.5px; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; width: 100%; box-shadow: var(--shadow-xs); }
+input:focus { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--ring-soft); }
+input[type="checkbox"]:not(.toggle) { appearance: none; -webkit-appearance: none; flex: none; cursor: pointer; width: 16px; height: 16px; margin: 0; padding: 0; border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--border) 60%, var(--muted)); background: var(--card); box-shadow: var(--shadow-xs); vertical-align: middle; }
+input[type="checkbox"]:not(.toggle):checked { background: var(--primary) var(--check-mark) center / 11px 11px no-repeat; border-color: var(--primary); }
+input[type="checkbox"]:not(.toggle):disabled { opacity: 0.45; cursor: not-allowed; }
+input[type="checkbox"].toggle { appearance: none; -webkit-appearance: none; flex: none; position: relative; cursor: pointer; width: 36px; height: 20px; margin: 0; padding: 0; border: none; border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 35%, var(--border)); box-shadow: none; transition: background 0.15s; }
+input[type="checkbox"].toggle::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--card); box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform 0.15s; }
+input[type="checkbox"].toggle:checked { background: var(--primary); }
+input[type="checkbox"].toggle:checked::after { transform: translateX(16px); background: var(--primary-foreground); }
+input[type="checkbox"].toggle:disabled { opacity: 0.45; cursor: not-allowed; }
+.field { display: block; margin-bottom: 10px; } .field > span { display: block; font-size: 13px; font-weight: 500; margin-bottom: 5px; }
+.badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; line-height: 1.35; white-space: nowrap;
+  border: 1px solid transparent; background: var(--secondary); color: var(--foreground); }
+.badge.available, .badge.succeeded { color: var(--ok); background: var(--ok-bg); border-color: color-mix(in srgb, var(--ok) 22%, transparent); }
+.badge.failed, .badge.error { color: var(--err); background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 22%, transparent); }
+.badge.running, .badge.completed { color: var(--info); background: var(--info-bg); border-color: color-mix(in srgb, var(--info) 22%, transparent); }
+.badge.queued { color: var(--warn); background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 22%, transparent); }
+.badge.disabled { color: var(--idle); background: var(--idle-bg); border-color: var(--border); }
+.badge.done { color: var(--done); background: var(--done-bg); border-color: color-mix(in srgb, var(--done) 22%, transparent); }
+.src-tag { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11px; line-height: 18px; white-space: nowrap; background: var(--idle-bg); color: var(--idle); }
+.callout { background: var(--warn-bg); border: 1px solid var(--warn); border-left-width: 4px; border-radius: 6px; padding: 10px 12px; margin: 12px 0 4px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+thead th { background: var(--secondary); color: var(--muted); font-weight: 500; font-size: 12.5px; white-space: nowrap; }
+tr:last-child td { border-bottom: none; }
+tbody tr:hover td { background: color-mix(in srgb, var(--secondary) 55%, transparent); }
+tr.clickable { cursor: pointer; } tr.clickable:hover td { background: var(--secondary); }
+td.nowrap { white-space: nowrap; } td.shrink { width: 1%; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+
+/* -- agents.css（本轮新增，全部变量与 ag-/sf- 前缀） ---------------------- */
+.ag-notice { display: flex; gap: 8px; align-items: flex-start; padding: 10px 14px; margin-bottom: 16px; border-radius: 6px;
+  background: var(--info-bg); border: 1px solid color-mix(in srgb, var(--info) 30%, transparent); border-left: 4px solid var(--info); font-size: 13px; }
+.ag-notice.compact { padding: 6px 10px; font-size: 12.5px; margin: 0 0 10px; }
+.ag-base { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.ag-base .mono { color: var(--foreground); }
+.ag-addr-row { display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 5px 0; font-size: 12.5px; }
+.ag-addr-row .lbl { color: var(--muted); }
+.ag-addr-row .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ag-steps { margin: 10px 0 6px; padding-left: 20px; font-size: 13px; line-height: 1.6; } .ag-steps li { margin: 2px 0; }
+.ag-code { position: relative; } .ag-code pre { margin: 0; max-height: 260px; font-size: 12px; padding-right: 64px; }
+.ag-code .copy { position: absolute; top: 8px; right: 8px; }
+.ag-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 12px; padding: var(--ag-row-pad); border-bottom: 1px solid var(--border); align-items: start; }
+.ag-row:last-child { border-bottom: none; }
+.ag-row.bad { border-left: 3px solid var(--err); padding-left: 10px; }
+.ag-ico { width: 28px; height: 28px; border-radius: 6px; background: var(--idle-bg); display: inline-flex; align-items: center; justify-content: center; font-size: 16px; }
+.ag-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
+.ag-desc { font-size: 12.5px; color: var(--muted); margin-top: 2px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ag-problem { font-size: 12.5px; color: var(--err); margin-top: 3px; }
+.ag-addr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 6px; font-size: 12.5px; }
+.ag-addr .lbl { color: var(--muted); } .ag-addr .mono { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ag-actions { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; }
+.ag-chip { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--info-bg); color: var(--info); font-size: 12px; white-space: nowrap; }
+.ag-preview-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ag-preview-bar .btns { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; }
+.ag-crumb { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ag-newchat { max-width: 600px; width: calc(100vw - 32px); max-height: calc(100vh - 48px); background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px 22px; box-shadow: var(--shadow-md); display: flex; flex-direction: column; overflow: hidden; }
+.ag-newchat h2 { font-size: 18px; margin: 0 0 12px; }
+.ag-newchat .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; }
+.limits-row { display: flex; gap: 12px; align-items: flex-end; margin-bottom: 6px; }
+.limits-row .field { margin: 0; flex: 1; min-width: 0; }
+.limits-row .field.wide { flex: 2; }
+.new-switch-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; }
+.switch-row { display: flex; align-items: center; gap: 6px; padding: 5px 0; font-size: 13px; white-space: nowrap; min-width: 0; }
+.switch-row span { overflow: hidden; text-overflow: ellipsis; }
+.switch-row.wide { grid-column: 1 / -1; }
+.agent-fold { margin: 8px 0 0; background: var(--panel, var(--card)); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.ag-tree-pop { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-md); overflow: hidden; width: 320px; max-width: 100%; }
+.ag-tree-search { border: none; border-bottom: 1px solid var(--border); border-radius: 0; box-shadow: none; padding: 9px 10px; font-size: 13px; }
+.ag-tree-search:focus { box-shadow: none; border-color: var(--border); }
+.ag-tree-list { max-height: var(--ag-tree-max-h); overflow-y: auto; padding: 4px; }
+.ag-tree-row { display: flex; align-items: center; gap: 6px; height: var(--ag-tree-row-h); padding: 0 8px; border-radius: 5px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.ag-tree-row:hover, .ag-tree-row.cur { background: var(--secondary); }
+.ag-tree-row.selected { font-weight: 500; }
+.ag-tree-row .caret { width: 16px; flex: none; text-align: center; color: var(--muted); font-size: 10px; }
+.ag-tree-row .nm { overflow: hidden; text-overflow: ellipsis; }
+.ag-tree-row .ds { color: var(--muted); font-size: 12px; margin-left: 4px; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.ag-hit { background: var(--info-bg); color: var(--info); border-radius: 3px; }
+.sf-strip { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; }
+.sf-chip { display: inline-flex; align-items: center; gap: 6px; height: var(--sf-chip-h); max-width: 280px; padding: 0 4px 0 10px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--idle-bg); font-size: 12.5px; position: relative; overflow: hidden; }
+.sf-chip .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-chip .size { color: var(--muted); font-size: 11.5px; flex: none; }
+.sf-chip .x { width: 20px; height: 20px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--muted); box-shadow: none; flex: none; }
+.sf-chip .x:hover { color: var(--err); background: transparent; }
+.sf-chip.uploading { opacity: .8; }
+.sf-chip.error { background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 45%, var(--border)); }
+.sf-chip .bar { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); }
+.composer { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 16px; }
+.composer textarea { font-family: inherit; font-size: 14px; resize: none; width: 100%; background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; color: var(--foreground); }
+.composer-row { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; margin-top: 8px; }
+.composer-row .plus-btn { width: 32px; height: 32px; padding: 0; border-radius: 50%; flex: none; font-size: 16px; }
+.agent-chip { display: inline-flex; align-items: center; gap: 4px; height: var(--chip-height); padding: 0 10px; border-radius: 12px; background: var(--info-bg); color: var(--info); font-size: 12.5px; border: 1px solid transparent; max-width: 160px; min-width: 0; flex: 0 1 auto; }
+.agent-chip.main { background: var(--idle-bg); color: var(--idle); }
+.model-pick { display: flex; align-items: center; gap: 6px; flex: 1 1 72px; min-width: 72px; }
+.model-pick .small { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-pick .ui-select-trigger { flex: 1 1 auto; min-width: 60px; display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 32px; padding: 4px 8px; font-size: 12.5px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); overflow: hidden; box-shadow: var(--shadow-xs); }
+.model-pick .ui-select-trigger span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx { flex: 0 1 150px; min-width: 0; } .ctx .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meter { height: 4px; border-radius: 2px; background: var(--idle-bg); margin-top: 3px; overflow: hidden; } .meter > div { height: 100%; width: 42%; background: var(--accent); }
+.cache-hit { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12.5px; }
+.bubble { border-radius: 10px; padding: 10px 14px; margin: 8px 0; border: 1px solid var(--border); }
+.bubble.user { background: var(--secondary); margin-left: 15%; }
+.bubble.assistant { background: var(--card); box-shadow: var(--shadow-xs); }
+.sf-link { color: var(--accent); cursor: pointer; }
+.sf-link:hover { text-decoration: underline; }
+.sf-inline-link { background: var(--code-bg); border-radius: 4px; padding: 1px 5px; color: var(--accent); cursor: pointer; }
+
+/* 弹窗 */
+.modal-mask { position: fixed; inset: 0; background: rgba(9, 9, 11, 0.52); backdrop-filter: blur(3px); display: flex; align-items: flex-start; justify-content: center; padding: 60px 16px; z-index: 20; overflow: auto; }
+.modal-mask.fit { align-items: center; padding: 24px 16px; overflow: hidden; }
+.modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 22px 24px; width: 100%; max-width: 560px; box-shadow: var(--shadow-md); }
+.info-modal { max-width: 820px; max-height: calc(100vh - 48px); display: flex; flex-direction: column; min-height: 0; }
+.preview-modal { max-width: 980px; padding: 18px 20px; }
+.preview-body { flex: 1 1 auto; min-height: 80px; overflow: auto; }
+.preview-fold { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: var(--code-bg); color: inherit; border: 0; border-radius: 6px; padding: 7px 10px; font-size: 14px; font-weight: 600; margin-top: 6px; box-shadow: none; justify-content: flex-start; }
+.preview-body pre { margin: 0; font-size: 12px; max-height: 220px; }
+.prompt-var { color: var(--err); font-weight: 600; background: color-mix(in srgb, var(--err) 14%, transparent); border-radius: 3px; padding: 0 2px; }
+.integration-viewer { max-width: 1000px; width: calc(100vw - 32px); height: calc(100vh - 48px); display: flex; flex-direction: column; gap: 8px; overflow: hidden; padding: 16px 18px; }
+.viewer-body { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+/* 预览层 */
+.sf-preview-modal { max-width: 1100px; width: calc(100vw - 40px); height: var(--ag-preview-h); max-height: calc(100vh - 48px); padding: 0; display: flex; flex-direction: column; overflow: hidden; border-radius: 12px; }
+.sf-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--card); }
+.sf-head .fname { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-head .fpath { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-head .acts { margin-left: auto; display: flex; gap: 6px; flex: none; }
+.sf-body { flex: 1 1 auto; min-height: 0; background: var(--code-bg); overflow: auto; display: flex; }
+.sf-frame { flex: 1; width: 100%; border: 0; background: #fff; }
+.sf-empty { margin: auto; text-align: center; max-width: 420px; padding: 24px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.sf-empty .big { font-size: 26px; color: var(--muted); }
+.sf-img { margin: auto; max-width: 100%; max-height: 100%; object-fit: contain; background: #fff; }
+.demo-hint { max-width: 1200px; margin: 0 auto 12px; padding: 0 24px; }
+.verify-row { display: flex; gap: 6px; align-items: flex-start; font-size: 13px; margin-top: 4px; }
+.verify-ok { color: var(--ok); } .verify-bad { color: var(--err); } .verify-warn { color: var(--warn); }
+@media (max-width: 640px) {
+  main { padding: 16px 14px 48px; }
+  .ag-addr-row { grid-template-columns: 76px minmax(0, 1fr); }
+  .ag-addr-row > :last-child { grid-column: 2; justify-self: start; }
+  .ag-row { grid-template-columns: 28px minmax(0, 1fr); }
+  .ag-actions { grid-column: 2; justify-content: flex-start; }
+  .sf-preview-modal { width: 100vw; height: 100vh; max-height: none; border-radius: 0; }
+  .modal-mask.fit { padding: 0; }
+  .ag-newchat .grid-2 { grid-template-columns: 1fr; }
+  .new-switch-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cache-hit { display: none; }
+  .sf-head { flex-wrap: wrap; } .sf-head .acts { margin-left: 0; width: 100%; overflow-x: auto; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-logo"></span><span>MRouteAgent</span></div>
+  <nav>
+    <a data-goto="chat" class="topnav">对话</a>
+    <a data-goto="agents" class="topnav active">智能体</a>
+    <a data-goto="agents" class="topnav">接入</a>
+    <a data-goto="agents" class="topnav">值守</a>
+    <a data-goto="agents" class="topnav">记忆</a>
+    <a data-goto="agents" class="topnav">统计</a>
+    <a data-goto="agents" class="topnav">模型设置</a>
+    <a data-goto="system" class="topnav">系统设置</a>
+  </nav>
+  <button class="ghost small">English</button>
+</header>
+<p class="demo-hint small muted" style="padding-top:12px">静态原型（ADR 0142–0149，对应 <code>docs/design/ui-spec-a2a-shared-files.md</code>）：点顶栏 / 页签切屏；点「提示词预览」「预览文件」看弹层；第六屏为自定义 Agent 混排与远程 A2A 弹窗。浅/深色跟随系统。</p>
+
+<main>
+  <!-- ============== 屏 1：Agents → A2A 设置 ============== -->
+  <section class="screen active" id="s-a2a">
+    <nav class="subnav">
+      <a onclick="goto('custom')">自定义 Agent</a><a>子智能体设置</a><a>子智能体任务</a><a>MCP 服务</a><a class="active">A2A 设置</a><a onclick="goto('sessions')">A2A 对话</a>
+    </nav>
+
+    <div class="ag-notice" role="status">
+      <span>ⓘ</span>
+      <span>还没有任何令牌勾选「API 接入」，外部调用方现在进不来。开关可以先拨好，再去 <a href="#s-system" onclick="goto('system')">系统设置 → 访问令牌</a> 给要用的令牌勾上「API 接入」。</span>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap; align-items: flex-start">
+        <h2 style="margin: 0">接口地址与用法</h2>
+        <span class="spacer"></span>
+        <span class="ag-base"><span>地址前缀</span><span class="mono">https://agent.example.com</span><span>· 使用对外地址（系统配置里修改）</span></span>
+      </div>
+
+      <div class="ag-addr-row"><span class="lbl">目录地址</span><span class="mono"><a href="#">https://agent.example.com/a2a/agents</a></span><button class="ghost small">复制</button></div>
+      <div class="ag-addr-row"><span class="lbl">名片地址</span><span class="mono"><a href="#">https://agent.example.com/.well-known/agent-card.json</a></span><button class="ghost small">复制</button></div>
+      <div class="ag-addr-row"><span class="lbl">接口地址</span><span class="mono">https://agent.example.com/a2a/agents/main</span><button class="ghost small">复制</button></div>
+
+      <ol class="ag-steps">
+        <li>在 <b>系统设置 → 访问令牌</b> 给调用方的令牌勾上「API 接入」；只有管理员令牌能改。</li>
+        <li>在下面打开要对外提供服务的 Agent 的「经 A2A 对外」开关。</li>
+        <li>把该 Agent 的名片地址填进调用方；支持读目录的调用方填目录地址即可。</li>
+        <li>调任务接口时带上 <code>Authorization: Bearer &lt;令牌&gt;</code> 与 <code>A2A-Version: 1.0</code>。</li>
+      </ol>
+
+      <h3>调用示例 · JSON-RPC</h3>
+      <div class="ag-code">
+        <pre>POST https://agent.example.com/a2a/agents/main
+Authorization: Bearer &lt;令牌&gt;
+A2A-Version: 1.0
+Content-Type: application/json
+
+{
+  "jsonrpc": "2.0", "id": 1, "method": "message/send",
+  "params": {
+    "message": {
+      "messageId": "0b6f1c1a-4b6f-4a1e-9d0e-2c9d5e7f8a11",
+      "role": "user",
+      "parts": [{ "kind": "text", "text": "帮我把本周报表做成 HTML" }]
+    }
+  }
+}</pre>
+        <button class="ghost small copy">复制</button>
+      </div>
+
+      <h3 style="margin-top: 12px">调用示例 · HTTP+JSON</h3>
+      <div class="ag-code">
+        <pre>POST https://agent.example.com/a2a/agents/main/message:send
+Authorization: Bearer &lt;令牌&gt;
+A2A-Version: 1.0
+Content-Type: application/json
+
+{
+  "message": {
+    "messageId": "0b6f1c1a-4b6f-4a1e-9d0e-2c9d5e7f8a12",
+    "role": "user",
+    "parts": [{ "kind": "text", "text": "帮我把本周报表做成 HTML" }],
+    "contextId": "ctx-demo-1"
+  }
+}</pre>
+        <button class="ghost small copy">复制</button>
+      </div>
+      <p class="hint">示例里的方法与路径以实际挂载为准（票 02 钉住）；调用方可先读目录地址取每个 Agent 的 <code>card_url</code>。</p>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom: 4px">
+        <h2 style="margin: 0">对外 Agent</h2>
+        <span class="badge available">2 个对外</span>
+        <span class="spacer"></span>
+        <button class="ghost small">⟳ 刷新</button>
+      </div>
+      <p class="hint" style="margin-bottom: 8px">自定义 Agent 的开关写进它的 YAML <code>a2a</code> 键（与 Agent 编辑器里的「经 A2A 发布」是同一项）；通用 Agent 的开关是系统设置 <code>a2a_main</code>。项目 Agent 不能经 A2A 发布，不在此列表。</p>
+
+      <div class="ag-row">
+        <span class="ag-ico">🤖</span>
+        <div>
+          <div class="ag-name">通用 Agent <span class="mono small muted">main</span> <span class="src-tag">通用 Agent</span></div>
+          <div class="ag-desc">不选自定义 Agent 时干活的那个；A2A 消息作为智能体任务执行，按「子智能体设置」组合。</div>
+          <div class="ag-addr"><span class="lbl">名片</span><span class="mono"><a href="#">https://agent.example.com/.well-known/agent-card.json</a></span><button class="ghost small">复制</button><span class="lbl">接口</span><span class="mono">…/a2a/agents/main</span><button class="ghost small">复制</button></div>
+        </div>
+        <div class="ag-actions">
+          <button class="ghost small" onclick="openPreview('main')">提示词预览</button>
+          <input type="checkbox" class="toggle" checked title="经 A2A 对外">
+        </div>
+      </div>
+
+      <div class="ag-row">
+        <span class="ag-ico">📊</span>
+        <div>
+          <div class="ag-name">报表助手 <span class="mono small muted">report-bot</span></div>
+          <div class="ag-desc">把数据做成 HTML 报表与图表，交付物放共享目录。固定关掉项目 MCP / Skills / 图片；记忆默认关。</div>
+          <div class="ag-addr"><span class="lbl">名片</span><span class="mono"><a href="#">https://agent.example.com/a2a/agents/report-bot/.well-known/agent-card.json</a></span><button class="ghost small">复制</button><span class="lbl">接口</span><span class="mono">…/a2a/agents/report-bot</span><button class="ghost small">复制</button></div>
+        </div>
+        <div class="ag-actions">
+          <button class="ghost small" onclick="openPreview('report-bot')">提示词预览</button>
+          <input type="checkbox" class="toggle" checked title="经 A2A 对外">
+        </div>
+      </div>
+
+      <div class="ag-row bad">
+        <span class="ag-ico">📝</span>
+        <div>
+          <div class="ag-name">周报整理 <span class="mono small muted">weekly</span> <span class="badge failed">定义有误</span></div>
+          <div class="ag-desc">按周汇总进展。</div>
+          <div class="ag-problem">⚠ 第 12 行：model.pin 写的供应商不存在（provider/模型）</div>
+        </div>
+        <div class="ag-actions">
+          <input type="checkbox" class="toggle" disabled title="定义有误，修好后才能对外">
+        </div>
+      </div>
+
+      <div class="ag-row">
+        <span class="ag-ico">🔍</span>
+        <div>
+          <div class="ag-name">只读审阅 <span class="mono small muted">reviewer</span> <span class="src-tag">辅助</span></div>
+          <div class="ag-desc">只读审阅代码（定义里 parent: report-bot），当前未对外。</div>
+        </div>
+        <div class="ag-actions">
+          <button class="ghost small" onclick="openPreview('reviewer')">提示词预览</button>
+          <input type="checkbox" class="toggle" title="经 A2A 对外">
+        </div>
+      </div>
+      <p class="hint" style="margin-top: 8px">开关改的是 Agent 的 YAML 文件；文件里其它内容、注释与顺序不变。</p>
+    </div>
+  </section>
+
+  <!-- ============== 屏 2：Agents → A2A 对话 ============== -->
+  <section class="screen" id="s-a2a-sessions">
+    <nav class="subnav">
+      <a onclick="goto('custom')">自定义 Agent</a><a>子智能体设置</a><a>子智能体任务</a><a>MCP 服务</a><a onclick="goto('agents')">A2A 设置</a><a class="active">A2A 对话</a>
+    </nav>
+
+    <div class="card" style="padding: 12px 16px">
+      <div class="ag-preview-bar">
+        <strong style="font-size: 13.5px">提示词预览</strong>
+        <span class="hint" style="margin: 0">按 Agent 看它在 A2A 里会拿到的提示词与工具。</span>
+        <span class="btns">
+          <button class="ghost small" onclick="openPreview('main')">🤖 通用 Agent <span class="badge disabled" style="font-size: 10.5px; padding: 0 5px">未对外</span></button>
+          <button class="ghost small" onclick="openPreview('report-bot')">📊 报表助手</button>
+        </span>
+      </div>
+      <p class="hint" style="margin-top: 6px">通用 Agent 的 A2A 消息是智能体任务，不在下面的列表里 → <a href="#s-agents" onclick="goto('agents')">子智能体任务</a></p>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom: 4px">
+        <h2 style="margin: 0">A2A 对话</h2>
+        <span class="badge disabled">2 条</span>
+        <span class="spacer"></span>
+        <button class="ghost small">⟳ 刷新</button>
+      </div>
+      <p class="hint" style="margin-bottom: 10px">自定义 Agent 的 A2A 对话，按最近活动倒序。点开只读查看；面板里不能在这里发消息。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Agent</th><th>对话</th><th>令牌</th><th style="text-align:right">轮数</th><th>最近活动</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr class="clickable" onclick="openViewer()">
+              <td><span class="ag-chip">📊 报表助手</span></td>
+              <td><div class="ellipsis" style="font-weight: 600">七月销售周报</div><div class="mono small muted" title="ctx-b4a7c9e12f3d">ctx-b4a7c9e1…</div></td>
+              <td class="mono small">report-token</td>
+              <td class="nowrap" style="text-align:right">4</td>
+              <td class="nowrap small">2 分钟前</td>
+              <td><span class="badge done">已完成</span></td>
+            </tr>
+            <tr class="clickable" onclick="openViewer()">
+              <td><span class="ag-chip">📊 报表助手</span></td>
+              <td><div class="ellipsis" style="font-weight: 600">库存核对</div><div class="mono small muted">ctx-9f02d1e7aa</div></td>
+              <td class="mono small">report-token</td>
+              <td class="nowrap" style="text-align:right">1</td>
+              <td class="nowrap small">14 分钟前</td>
+              <td><span class="badge running">运行中</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============== 屏 3：系统配置（令牌 / 对外地址 / 存储） ============== -->
+  <section class="screen" id="s-system">
+    <nav class="subnav">
+      <a>电脑设置</a><a>提示词设置</a><a>对话设置</a><a>接入设置</a><a>值守设置</a><a>生成</a><a>AGENTS.md 设置</a><a>MCP 设置</a><a>SKILL 设置</a><a>终端</a><a class="active">系统配置</a>
+    </nav>
+
+    <div class="card">
+      <h2>访问令牌</h2>
+      <p class="hint">写接口与 MCP 需要令牌：「Authorization: Bearer &lt;令牌&gt;」。只有管理员令牌能看到这张卡片；至少要留一个管理员令牌。</p>
+      <div class="table-wrap" style="margin-top: 10px">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th><th>令牌</th><th>最近使用</th>
+              <th title="能不能登录面板、操作面板和用网页终端">界面操作</th>
+              <th title="管理令牌与管理员专属设置">管理员</th>
+              <th title="接入 / 值守 webhook / A2A 三个对外入口">API 接入</th>
+              <th>终端</th><th>电脑</th><th class="shrink">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>admin</strong></td><td class="mono small muted">mra_1a2b…</td><td class="small muted">3 分钟前</td>
+              <td><input type="checkbox" checked disabled title="管理员令牌一定有界面操作，要先取消管理员"></td>
+              <td><input type="checkbox" checked></td>
+              <td><input type="checkbox"></td>
+              <td><input type="checkbox" checked disabled></td>
+              <td><input type="checkbox"></td>
+              <td class="nowrap shrink"><div class="row" style="flex-wrap:nowrap"><button class="ghost small">复制</button><button class="ghost small" style="color:var(--err)">删除</button></div></td>
+            </tr>
+            <tr>
+              <td><strong>report-token</strong></td><td class="mono small muted">mra_9c8d…</td><td class="small muted">今天 10:02</td>
+              <td><input type="checkbox" checked></td>
+              <td><input type="checkbox"></td>
+              <td><input type="checkbox" checked></td>
+              <td><input type="checkbox"></td>
+              <td><input type="checkbox"></td>
+              <td class="nowrap shrink"><div class="row" style="flex-wrap:nowrap"><button class="ghost small">复制</button><button class="ghost small" style="color:var(--err)">删除</button></div></td>
+            </tr>
+            <tr>
+              <td><strong>a2a-only</strong></td><td class="mono small muted">mra_77ee…</td><td class="small muted">昨天</td>
+              <td><input type="checkbox"></td>
+              <td><input type="checkbox" disabled title="要先勾上「界面操作」"></td>
+              <td><input type="checkbox" checked></td>
+              <td><input type="checkbox" disabled title="要先勾上「界面操作」"></td>
+              <td><input type="checkbox"></td>
+              <td class="nowrap shrink"><div class="row" style="flex-wrap:nowrap"><button class="ghost small">复制</button><button class="ghost small" style="color:var(--err)">删除</button></div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout small" style="margin-top: 10px"><b style="color:var(--warn)">电脑专用令牌：</b>只勾「电脑」且其它都不勾的令牌只能调 <code>/api/computer/*</code>（不能登录/写面板、/mcp、终端、API 接入）。管理员令牌不会自动拥有电脑权限。</div>
+      <div class="row" style="margin-top: 10px">
+        <input placeholder="令牌名称" style="max-width: 220px">
+        <label class="row small"><input type="checkbox" id="np" checked> 界面操作</label>
+        <label class="row small"><input type="checkbox" id="na"> 管理员</label>
+        <label class="row small"><input type="checkbox" id="nai"> API 接入</label>
+        <label class="row small"><input type="checkbox" id="nt"> 终端</label>
+        <label class="row small"><input type="checkbox"> 电脑</label>
+        <button>新建令牌</button>
+      </div>
+      <p class="hint" id="np-hint" style="display:none">不勾「界面操作」= 只用于接口：不能登录面板；仍可用 API 接入、A2A 与 MCP。</p>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom: 2px">
+        <h2 style="margin: 0">对外地址</h2>
+        <span class="badge available">已设置</span>
+      </div>
+      <p class="hint">外部调用方访问本服务用的地址，决定 A2A 名片与目录里的网址、共享文件的完整链接和接入回复里的链接。没填时按访问本服务的地址。只收 http:// 或 https:// 加主机名，可带端口和路径前缀；不能带账号密码、查询串或 #。</p>
+      <div class="row" style="margin-top: 10px; flex-wrap: nowrap; align-items: center">
+        <input class="mono" id="puburl" value="https://agent.example.com" style="flex: 1 1 360px; max-width: 560px; width: auto" spellcheck="false">
+        <button type="button">保存</button>
+        <button type="button" class="ghost" id="verifyBtn" onclick="verify('ok')">✓ 验证</button>
+      </div>
+      <div id="verifyResult" style="margin-top: 8px" aria-live="polite">
+        <div class="verify-row verify-ok"><span>✓</span><span>验证有效：能连到本服务，/shared/ 已放行。</span></div>
+        <div class="verify-row verify-bad"><span>⚠</span><span>名片未通过：名片里的接口地址与对外地址不一致。</span></div>
+      </div>
+      <div class="row" style="margin-top: 8px; gap: 6px">
+        <button class="ghost small" onclick="verify('ok')">演示：通过</button>
+        <button class="ghost small" onclick="verify('fail')">演示：未通过</button>
+        <button class="ghost small" onclick="verify('unsaved')">演示：未保存</button>
+      </div>
+      <p class="hint" style="margin-top: 8px">验证从服务所在的机器发出：通过说明地址与转发配置正确；其它机器能否访问还取决于网络与防火墙。结果不保存，每次点「验证」都重新检查。</p>
+    </div>
+
+    <div class="card">
+      <h2>存储</h2>
+      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0 16px">
+        <label class="field"><span>数据保留天数</span><input type="number" value="30"></label>
+        <label class="field"><span>留痕归档保存天数</span><input type="number" value="30"></label>
+        <label class="field" style="grid-column: 1 / -1; max-width: 360px"><span>共享文件单文件上限（MB）</span><input type="number" value="50" min="1" max="10240">
+          <p class="hint">对话里上传的非图片文件存进会话共享目录；单个文件超过这个大小会被拒绝。最大 10240 MB。共享目录不设总配额，随会话硬删除一起清理。</p></label>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============== 屏 4：对话 + 共享文件 ============== -->
+  <section class="screen" id="s-chat">
+    <div class="card" style="max-width: 900px; margin: 0 auto 0">
+      <div class="row" style="margin-bottom: 6px">
+        <strong>七月销售周报</strong><span class="agent-chip">📊 报表助手</span><span class="spacer"></span>
+        <button class="ghost small" onclick="openPreview('report-bot')">提示词预览</button>
+      </div>
+      <div class="bubble user">
+        <div class="sf-strip" style="padding-top: 0; margin-bottom: 6px">
+          <span class="sf-chip" style="cursor:pointer" onclick="openFile('sales.pdf')"><span>📄</span><span class="name">Q3-原始数据.pdf</span><span class="size">1.2 MB</span></span>
+        </div>
+        <div>把附件做成一份 HTML 报表，放进共享目录。</div>
+      </div>
+      <div class="bubble assistant">
+        <div>报表已生成，交付物是 <span class="sf-link" onclick="openFile('report.html')" title="预览 report.html">report.html</span>，图表在 <span class="sf-link" onclick="openFile('assets/chart.png')" title="预览 assets/chart.png">assets/chart.png</span>；原始说明见 <span class="sf-inline-link" onclick="openFile('notes.md')" title="预览 notes.md">notes.md</span>，完整数据在 <span class="sf-link" onclick="openFile('data.csv')" title="预览 data.csv">data.csv</span>。也可以直接下载 <span class="sf-link" onclick="openFile('sales.pdf')" title="预览 sales.pdf">sales.pdf</span>。</div>
+        <p class="hint" style="margin-top: 8px">面板里链接按 <code>share_id</code> 拼 <code>/shared/&lt;共享 id&gt;/&lt;路径&gt;</code>；点链接弹预览层，不进模型上下文。</p>
+      </div>
+
+      <form class="composer" onsubmit="return false">
+        <div class="sf-strip">
+          <span class="sf-chip"><span>📄</span><span class="name" title="weekly-template.docx">weekly-template.docx</span><span class="size">84 KB</span><button class="x" title="从这条消息移除（文件仍留在共享目录）">×</button></span>
+          <span class="sf-chip uploading"><span>📄</span><span class="name">metrics.json</span><span class="size">42%</span><button class="x">×</button><span class="bar" style="width: 42%"></span></span>
+          <span class="sf-chip error" title="文件超过共享文件上限（50 MB）"><span style="color:var(--err)">!</span><span class="name">raw-dump.sql</span><span class="size">412 MB</span><button class="x">×</button></span>
+        </div>
+        <textarea rows="3" placeholder="消息（Enter 发送，Shift+Enter 换行）">顺便按模板整理一下</textarea>
+        <div class="composer-row">
+          <button type="button" class="ghost plus-btn" title="更多">＋</button>
+          <span class="agent-chip">📊 报表助手</span>
+          <div class="model-pick"><span class="small muted">模型</span><span class="ui-select-trigger"><span>deepseek/deepseek-chat</span><span>▾</span></span></div>
+          <div class="ctx"><div class="small muted">上下文 21.0k / 64k</div><div class="meter"><div></div></div></div>
+          <span class="cache-hit">缓存命中率 62.4%</span>
+          <button type="button" class="ghost">停止</button>
+          <button type="submit">发送</button>
+        </div>
+      </form>
+      <p class="hint" style="margin-top: 8px">输入区按钮行不换行：停止、发送不缩；说明文字先省略，再缩上下文、Agent、模型（ADR 0148）。</p>
+    </div>
+  </section>
+
+  <!-- ============== 屏 6：Agents → 自定义 Agent（远程 A2A Agent，ADR 0149） ============== -->
+  <section class="screen" id="s-custom">
+    <nav class="subnav">
+      <a class="active">自定义 Agent</a><a>子智能体设置</a><a>子智能体任务</a><a>MCP 服务</a><a onclick="goto('agents')">A2A 设置</a><a onclick="goto('sessions')">A2A 对话</a>
+    </nav>
+
+    <div class="card agent-page">
+      <div class="row">
+        <div class="agent-tabs" style="margin: 0">
+          <button class="on">系统（4）</button><button>项目（2）</button>
+        </div>
+        <span class="spacer"></span>
+        <button>＋ 新建</button>
+        <button class="ghost">＋ 添加远程 Agent</button>
+        <button class="ghost">导入</button>
+      </div>
+      <p class="hint">系统级 Agent：本地 YAML 配置文件与远程 A2A Agent 混排；同名时项目 YAML &gt; 系统 YAML &gt; 远程。</p>
+      <div class="table-wrap" style="margin-top: 8px">
+        <table>
+          <thead><tr><th>名称</th><th>来源</th><th>说明</th><th>模型</th><th>电脑</th><th>状态</th><th>使用处</th><th></th></tr></thead>
+          <tbody>
+            <tr>
+              <td class="nowrap">🤖 <button class="link" style="background:none;border:none;padding:0;color:inherit;font:inherit"><span class="mono">report-bot</span></button></td>
+              <td class="nowrap"><span class="src-tag">系统</span></td>
+              <td>把数据做成 HTML 报表与图表。<div class="mono muted small">~/.mrouteagent/agents/report-bot.yaml</div></td>
+              <td class="small">deepseek/deepseek-chat</td>
+              <td class="nowrap small muted">—</td>
+              <td class="nowrap"><span class="src-tag">正常</span></td>
+              <td class="small"><span class="src-tag">对话</span></td>
+              <td class="nowrap"><div class="row" style="flex-wrap:nowrap;gap:12px"><button class="ghost small">编辑</button><button class="ghost small" style="color:var(--err)">删除</button></div></td>
+            </tr>
+            <tr>
+              <td class="nowrap">📊 <button class="link" style="background:none;border:none;padding:0;color:inherit;font:inherit"><strong>报表审校远端</strong></button> <span class="mono muted small">remote-review</span></td>
+              <td class="nowrap"><span class="src-tag a2a" title="https://review.example.com">A2A 1.0</span></td>
+              <td>远端 A2A 审校助手。<div class="mono muted small" title="https://review.example.com/a2a/agents/reviewer">https://review.example.com/a2a/agents/reviewer</div></td>
+              <td class="small muted">由远程 Agent 决定</td>
+              <td class="nowrap small muted">—</td>
+              <td class="nowrap"><span class="src-tag">正常</span></td>
+              <td class="small"><span class="src-tag">对话</span><span class="src-tag">值守</span></td>
+              <td class="nowrap"><div class="row" style="flex-wrap:nowrap;gap:12px"><button class="ghost small">编辑</button><button class="ghost small" style="color:var(--err)">删除</button></div></td>
+            </tr>
+            <tr class="dim">
+              <td class="nowrap">🔎 <strong>旧版审校</strong></td>
+              <td class="nowrap"><span class="src-tag a2a" title="https://old.example.com">A2A 0.3.0</span> <span class="src-tag">被遮蔽</span></td>
+              <td>同名的项目 Agent 在当前目录生效，这里用不到这个远程 Agent。<div class="mono muted small">https://old.example.com</div></td>
+              <td class="small muted">由远程 Agent 决定</td>
+              <td class="nowrap small muted">—</td>
+              <td class="nowrap"><span class="src-tag">被遮蔽</span></td>
+              <td class="small muted">—</td>
+              <td class="nowrap"><div class="row" style="flex-wrap:nowrap;gap:12px"><button class="ghost small">编辑</button><button class="ghost small" style="color:var(--err)">删除</button></div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 添加/编辑远程 Agent 弹窗（静态展示） -->
+    <div style="display:flex; justify-content:center; margin-top: 16px">
+      <div class="modal agent-dialog" style="max-width:520px">
+        <div class="row" style="margin-bottom:10px; flex-wrap:nowrap">
+          <h3 style="margin:0">添加远程 Agent <span class="src-tag a2a">A2A 1.0</span></h3>
+          <span class="spacer"></span>
+          <button class="ghost small">关闭</button>
+        </div>
+        <div class="row" style="flex-wrap:nowrap; align-items:flex-start; gap:12px">
+          <label class="field" style="flex:1 1 60%; margin:0"><span class="small muted">Agent 名</span><input class="mono" placeholder="字母、数字、- 和 _；保存后不可改"></label>
+          <label class="field" style="flex:0 0 72px; margin:0"><span class="small muted">图标</span><input value="📊" style="text-align:center"></label>
+        </div>
+        <label class="field" style="margin-top:10px"><span class="small muted">显示名</span><input placeholder="留空用名字"></label>
+        <label class="field"><span class="small muted">说明</span><textarea rows="2" placeholder="最多 200 字"></textarea></label>
+        <label class="field"><span class="small muted">服务地址</span><input class="mono" placeholder="http(s)://主机[:端口][/路径前缀]" value="https://agent.example.com/a2a/agents/report-bot"></label>
+        <div class="field"><span class="small muted">A2A 协议</span>
+          <div class="row" style="gap:14px"><label class="row" style="gap:4px"><input type="radio" name="proto" checked> A2A 1.0</label><label class="row" style="gap:4px"><input type="radio" name="proto"> A2A 0.3.0</label></div>
+          <p class="hint">按所选版本严格校验远端名片，不自动升降级；本服务对外只讲 1.0，连本服务要用 1.0。</p>
+        </div>
+        <label class="field"><span class="small muted">令牌（可选）</span><input type="password" placeholder="每次请求都带 Bearer 头"></label>
+        <div class="row" style="align-items:center">
+          <button type="button" class="ghost">测试连接</button>
+          <span class="small ok-text">已连上。名片：</span>
+        </div>
+        <p class="hint small" style="margin:2px 0 0">报表助手 · 远端 A2A 报表服务（v1.0.0）</p>
+        <div class="modal-foot"><span class="spacer"></span><button class="ghost">取消</button><button>保存</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============== 屏 5：新建对话框 + 层级下拉 ============== -->
+  <section class="screen" id="s-newchat">
+    <div style="display:flex; justify-content:center">
+      <div class="ag-newchat">
+        <h2>＋ 新建对话</h2>
+        <label class="field"><span>工作目录</span>
+          <div class="row" style="flex-wrap: nowrap"><input class="mono" value="/home/georgeyang/projects/reports"><button type="button" class="ghost">浏览</button></div>
+        </label>
+        <label class="field"><span>标题</span><input placeholder="未命名"></label>
+        <div class="grid-2" style="margin-bottom: 10px">
+          <div class="field" style="margin:0">
+            <span>Agent</span>
+            <div class="ui-select-trigger" style="display:flex; justify-content:space-between; align-items:center; height:32px; border:1px solid var(--ring); border-radius:6px; padding:4px 10px; box-shadow:0 0 0 3px var(--ring-soft)"><span>📊 报表助手</span><span>▴</span></div>
+          </div>
+          <div class="field" style="margin:0">
+            <span>模型</span>
+            <div class="ui-select-trigger" style="display:flex; justify-content:space-between; align-items:center; height:32px; border:1px solid var(--border); border-radius:6px; padding:4px 10px; opacity:.6; background:var(--card)"><span>deepseek/deepseek-chat（Agent 定义）</span><span>▾</span></div>
+            <p class="hint" style="margin-top: 3px">模型由 Agent 定义</p>
+          </div>
+        </div>
+
+        <div class="agent-fold">▸ 查看 Agent 配置（9 项）</div>
+        <div class="new-switch-grid" style="margin-top: 8px">
+          <label class="switch-row"><input type="checkbox"> 修改执行</label>
+          <label class="switch-row"><input type="checkbox"> 后台命令</label>
+          <label class="switch-row"><input type="checkbox"> 记忆</label>
+          <label class="switch-row"><input type="checkbox"> 定时任务</label>
+          <label class="switch-row"><input type="checkbox"> 子智能体</label>
+          <label class="switch-row"><input type="checkbox"> 系统指令</label>
+          <label class="switch-row wide"><input type="checkbox"> 系统 MCP 与技能</label>
+        </div>
+
+        <div class="modal-foot">
+          <span class="error-text small">⚠ report-bot 定义有误：model.pin 的供应商不存在</span>
+          <span class="spacer"></span>
+          <button class="ghost">取消</button>
+          <button>创建</button>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex; gap:16px; justify-content:center; flex-wrap:wrap; margin-top:18px; align-items:flex-start">
+      <div>
+        <p class="hint" style="margin: 0 0 6px">Agent 层级下拉（默认收起，展开状态页面内共用；当前选中上级自动展开）</p>
+        <div class="ag-tree-pop">
+          <input class="ag-tree-search" placeholder="搜索 Agent（名字或描述）" value="审">
+          <div class="ag-tree-list">
+            <div class="ag-tree-row" style="padding-left: 8px"><span class="caret">▾</span><span class="nm">📊 报表助手</span><span class="ds">report-bot</span></div>
+            <div class="ag-tree-row" style="padding-left: 26px"><span class="caret"></span><span class="nm">🔍 只读<span class="ag-hit">审</span>阅</span><span class="src-tag">辅助</span><span class="ds">只读审阅代码</span></div>
+            <div class="ag-tree-row" style="padding-left: 26px"><span class="caret"></span><span class="nm">🧾 报告<span class="ag-hit">审</span>校</span><span class="ds">校对报告</span></div>
+            <div class="ag-tree-row" style="padding-left: 8px"><span class="caret">▸</span><span class="nm">🤖 通用 Agent</span><span class="ds">main</span></div>
+          </div>
+        </div>
+      </div>
+      <div style="max-width: 340px">
+        <p class="hint" style="margin: 0 0 6px">输入框内搜索命中下级时，上级作为上下文一起显示；<code>@</code> 补全平铺显示「父 ›」：</p>
+        <div style="border:1px solid var(--border); border-radius:10px; background:var(--card); width:320px; padding:6px">
+          <div style="padding:8px 10px; border-radius:6px; background:var(--code-bg)">
+            <div><strong>dz › report-bot</strong> <span class="hint" style="display:inline">报表助手 · deepseek</span></div>
+            <div style="margin-top:4px"><strong>🔍 只读审阅</strong> <span class="src-tag">辅助</span> <span class="hint" style="display:inline">只读审阅代码 · 继承父级</span></div>
+          </div>
+          <p class="hint" style="padding: 6px 6px 2px">终端里不收起，只缩进；Agent 设置页照常管理「辅助」。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ============== 弹层：提示词预览 ============== -->
+<div class="modal-mask fit" id="m-preview" style="display:none" onclick="if(event.target===this)return">
+  <div class="modal info-modal preview-modal">
+    <div class="row" style="margin-bottom: 8px; flex-wrap: nowrap">
+      <h2 style="margin: 0" id="pv-title">提示词预览 · 📊 报表助手</h2>
+      <span class="muted small">约 1,840 tokens</span>
+      <span class="spacer"></span>
+      <button class="ghost">复制</button>
+      <button class="ghost" onclick="closeModal('m-preview')">关闭</button>
+    </div>
+    <p class="hint" id="pv-hint" style="margin: 0 0 10px">新开一个 A2A 对话时实际会用的系统提示词与工具。A2A 会话固定关闭项目 MCP、项目 Skills、项目说明文件与图片，定时任务、记忆与子智能体默认关闭（Agent YAML 可开）。红色的是变量。</p>
+    <div class="preview-body">
+      <section>
+        <button class="preview-fold"><span>▾</span><span>系统提示词</span><span class="muted small">6,420 字</span></button>
+        <pre>你是报表助手，把数据整理成 HTML 报表并放入共享目录。
+
+共享目录位于 <span class="prompt-var">{cwd}</span> 的 shared 子目录之下；交付物写进共享目录后在回复里写相对文件名，例如 report.html。不要写共享 id 与完整地址。
+会话 id：<span class="prompt-var">{session_id}</span>；日期：<span class="prompt-var">{date}</span>。</pre>
+      </section>
+      <section>
+        <button class="preview-fold"><span>▾</span><span>工具定义</span><span class="muted small">12 个 · 内置 10 · 系统 MCP 1（开）· 系统技能 1（开）</span></button>
+        <pre>read / edit / write / shell / submit_tasks / …（实时取本轮工具定义）</pre>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- ============== 弹层：A2A 只读查看器 ============== -->
+<div class="modal-mask fit" id="m-viewer" style="display:none">
+  <div class="modal integration-viewer">
+    <div class="row" style="flex-wrap: nowrap">
+      <div style="min-width: 0">
+        <div class="row" style="gap: 6px; flex-wrap: nowrap"><span class="ag-chip">📊 报表助手</span><strong class="ellipsis">七月销售周报</strong></div>
+        <div class="mono small muted ellipsis">contextId: ctx-b4a7c9e12f3d · 令牌 report-token</div>
+      </div>
+      <span class="spacer"></span>
+      <span class="badge disabled">只读</span>
+      <button class="ghost small" onclick="closeModal('m-viewer'); openPreview('report-bot')">提示词预览</button>
+      <button class="ghost small" onclick="closeModal('m-viewer')">关闭</button>
+    </div>
+    <div class="ag-notice compact" style="margin:0">ⓘ 面板此查看器只读；如需取消任务或删除会话请通过 A2A 调用方或子智能体任务页操作。</div>
+    <div class="viewer-body">
+      <div class="bubble user">把本周数据做成 HTML 报表。</div>
+      <div class="bubble assistant">报表已生成：<span class="sf-link" onclick="closeModal('m-viewer'); openFile('report.html')">report.html</span>，图表在 <span class="sf-link" onclick="closeModal('m-viewer'); openFile('assets/chart.png')">assets/chart.png</span>。</div>
+      <p class="hint">轮次沿用 SessionViewer（只读、可展开工具与进展、实时流）。</p>
+    </div>
+  </div>
+</div>
+
+<!-- ============== 弹层：共享文件预览层 ============== -->
+<div class="modal-mask fit" id="m-file" style="display:none">
+  <div class="modal sf-preview-modal">
+    <div class="sf-head">
+      <span id="sf-ico">📄</span>
+      <div style="min-width:0">
+        <div class="fname" id="sf-name">report.html</div>
+        <div class="fpath mono" id="sf-path">共享目录 · 12.4 KB</div>
+      </div>
+      <div class="acts">
+        <a class="btn ghost small" id="sf-open" target="_blank" rel="noopener">新标签页打开</a>
+        <a class="btn ghost small" id="sf-dl" href="#">下载</a>
+        <button class="ghost small" id="sf-copy" onclick="copyLink()">复制链接</button>
+        <button class="ghost small" onclick="closeModal('m-file')">关闭</button>
+      </div>
+    </div>
+    <div class="sf-body" id="sf-body"></div>
+  </div>
+</div>
+
+<script>
+// 极简切屏：原型用于设计走查，不含业务逻辑
+function goto(key) {
+  const map = { agents: 's-a2a', sessions: 's-a2a-sessions', custom: 's-custom', system: 's-system', chat: 's-chat', newchat: 's-newchat' };
+  const id = map[key] || key;
+  document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === id));
+  document.querySelectorAll('.topnav').forEach((a) => a.classList.toggle('active', (a.dataset.goto === key) || ((key === 'agents' || key === 'custom') && a.dataset.goto === 'agents' && a.textContent === '智能体') || (key === 'system' && a.textContent === '系统设置') || (key === 'chat' && a.textContent === '对话')));
+}
+document.querySelectorAll('.topnav').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); goto(a.dataset.goto); }));
+document.querySelectorAll('a[href^="#s-"]').forEach((a) => a.addEventListener('click', (e) => e.preventDefault()));
+
+function openModal(id) { document.getElementById(id).style.display = 'flex'; }
+function closeModal(id) { document.getElementById(id).style.display = 'none'; }
+
+function openPreview(agent) {
+  const names = { main: '🤖 通用 Agent', 'report-bot': '📊 报表助手', reviewer: '🔍 只读审阅' };
+  document.getElementById('pv-title').textContent = '提示词预览 · ' + (names[agent] || agent);
+  const hint = document.getElementById('pv-hint');
+  hint.textContent = agent === 'main'
+    ? '通用 Agent 收到一条 A2A 消息时，作为智能体任务会用的系统提示词与工具（按「子智能体设置」组合），不看它是否对外。'
+    : '新开一个 A2A 对话时实际会用的系统提示词与工具。A2A 会话固定关闭项目 MCP、项目 Skills、项目说明文件与图片，定时任务、记忆与子智能体默认关闭（Agent YAML 可开）。红色的是变量。';
+  openModal('m-preview');
+}
+
+function openViewer() { openModal('m-viewer'); }
+
+// 预览层：按文件类型分支（HTML iframe sandbox / Markdown 包装页 / PDF 不放框 / 404）
+const FILES = {
+  'report.html': { kind: 'html', size: '12.4 KB' },
+  'assets/chart.png': { kind: 'image', size: '48 KB' },
+  'notes.md': { kind: 'md', size: '3.1 KB' },
+  'data.csv': { kind: 'text', size: '8.2 KB' },
+  'sales.pdf': { kind: 'pdf', size: '1.2 MB' },
+  'missing.txt': { kind: '404', size: '' },
+};
+const HTML_DOC = `<!doctype html><meta charset="utf-8"><style>body{font:14px system-ui;padding:18px;color:#111;background:#fff}h1{font-size:16px}table{border-collapse:collapse}td,th{border:1px solid #ddd;padding:4px 8px}</style><h1>七月销售周报</h1><table><tr><th>区域</th><th>销售额（万）</th></tr><tr><td>华东</td><td>128</td></tr><tr><td>华南</td><td>96</td></tr></table><p>脚本运行在 sandbox 来源里，读不到面板。</p>`;
+const MD_DOC = `<article style="font:14px/1.6 system-ui;padding:20px;max-width:720px;margin:auto;color:#111;background:#fff"><h1>报表说明</h1><p>已生成 <code>report.html</code> 与 <code>assets/chart.png</code>。</p><ul><li>数据来源：Q3-原始数据.pdf</li><li>模板：weekly-template.docx</li></ul></article>`;
+const TXT_DOC = `<pre style="margin:0;padding:18px;font:12.5px ui-monospace,monospace;color:#111;background:#fafafa">region,revenue\n华东,1280000\n华南,960000</pre>`;
+
+function openFile(path) {
+  const f = FILES[path] || { kind: 'other', size: '' };
+  const base = (document.getElementById('puburl').value || location.origin).replace(/\/$/, '');
+  const link = base + '/shared/8f3a1c2e9b7d4a6f0e1c3a5b7d9f2e4a/' + path.split('/').map(encodeURIComponent).join('/');
+  document.getElementById('sf-name').textContent = path.split('/').pop();
+  document.getElementById('sf-path').textContent = (f.kind === '404' ? '共享目录' : '共享目录 · ' + f.size) + ' · 复制用 public_url';
+  document.getElementById('sf-open').href = '#';
+  document.getElementById('sf-dl').href = '#';
+  const body = document.getElementById('sf-body');
+  if (f.kind === '404') {
+    body.innerHTML = '<div class="sf-empty"><span class="big">⚠</span><strong>文件不存在</strong><p class="hint">可能已被删除、改名，或会话在回收站。</p></div>';
+    document.getElementById('sf-open').setAttribute('aria-disabled', 'true');
+    document.getElementById('sf-dl').setAttribute('aria-disabled', 'true');
+  } else if (f.kind === 'html') {
+    body.innerHTML = '<iframe class="sf-frame" sandbox="allow-scripts allow-forms allow-popups allow-downloads" title="report.html" srcdoc="' + HTML_DOC.replace(/"/g, '&quot;') + '"></iframe>';
+  } else if (f.kind === 'md') {
+    body.innerHTML = '<iframe class="sf-frame" sandbox="allow-scripts allow-forms allow-popups allow-downloads" title="notes.md" srcdoc="' + MD_DOC.replace(/"/g, '&quot;') + '"></iframe>';
+  } else if (f.kind === 'text') {
+    body.innerHTML = '<iframe class="sf-frame" sandbox="allow-scripts allow-forms allow-popups allow-downloads" title="data.csv" srcdoc="' + TXT_DOC.replace(/"/g, '&quot;') + '"></iframe>';
+  } else if (f.kind === 'image') {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320"><rect width="640" height="320" fill="#fff"/><rect x="40" y="210" width="90" height="70" fill="#2563eb"/><rect x="160" y="140" width="90" height="140" fill="#7aa2e3"/><text x="40" y="60" font-family="sans-serif" font-size="18" fill="#111">2026-07 销售额（万）</text></svg>';
+    body.innerHTML = '<img class="sf-img" alt="assets/chart.png" src="data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) + '">';
+  } else if (f.kind === 'pdf') {
+    body.innerHTML = '<div class="sf-empty"><span class="big">📄</span><strong>PDF 不内嵌预览</strong><p class="hint">请用「新标签页打开」或「下载」查看；如果新标签页为空白，请下载后用本机阅读器打开。</p><div class="row" style="justify-content:center"><a class="btn" href="#" onclick="return false">新标签页打开</a><a class="btn ghost" href="#" onclick="return false">下载</a></div><p class="hint">响应带 CSP: sandbox，Chrome / Edge 可能不显示沙箱里的 PDF；要不要对 PDF 免沙箱留待决定（默认全带沙箱）。</p></div>';
+  } else {
+    body.innerHTML = '<div class="sf-empty"><span class="big">📄</span><strong>这个类型不能在线预览</strong><p class="hint">请下载后查看。</p><div class="row" style="justify-content:center"><a class="btn" href="#" onclick="return false">下载</a></div></div>';
+  }
+  openModal('m-file');
+}
+function copyLink() {
+  const btn = document.getElementById('sf-copy');
+  const old = btn.textContent; btn.textContent = '已复制';
+  setTimeout(() => { btn.textContent = old; }, 1500);
+}
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal('m-file'); closeModal('m-preview'); closeModal('m-viewer'); } });
+
+// 验证结果演示
+function verify(mode) {
+  const box = document.getElementById('verifyResult');
+  const okRow = '<div class="verify-row verify-ok"><span>✓</span><span>验证有效：能连到本服务，/shared/ 已放行。</span></div>';
+  if (mode === 'ok') {
+    box.innerHTML = okRow + '<div class="verify-row verify-ok"><span>✓</span><span>名片有效：/.well-known/agent-card.json 可读取，接口地址与对外地址一致。</span></div>';
+  } else if (mode === 'fail') {
+    box.innerHTML = '<div class="verify-row verify-bad"><span>⚠</span><span>验证未通过：服务返回了 HTTP 404（常见于反向代理没放行 /shared/ 或路径前缀不对）</span></div><div class="verify-row verify-bad"><span>⚠</span><span>名片未通过：返回的内容不是本服务的标识（地址可能指向别的程序）</span></div>';
+  } else {
+    box.innerHTML = okRow + '<div class="verify-row verify-warn"><span>⚠</span><span>名片按已保存的地址生成：先保存，再验证地址是否一致。</span></div>';
+  }
+}
+
+// 令牌勾选联动演示（新建行）
+const np = document.getElementById('np'), na = document.getElementById('na'), nt = document.getElementById('nt'), nai = document.getElementById('nai');
+np.addEventListener('change', () => {
+  document.getElementById('np-hint').style.display = np.checked ? 'none' : 'block';
+  if (!np.checked) { na.checked = false; nt.checked = false; }
+  na.disabled = !np.checked; nt.disabled = !np.checked;
+});
+na.addEventListener('change', () => { if (na.checked) { np.checked = true; nt.checked = true; na.disabled = false; nt.disabled = false; document.getElementById('np-hint').style.display = 'none'; } });
+</script>
+</body>
+</html>

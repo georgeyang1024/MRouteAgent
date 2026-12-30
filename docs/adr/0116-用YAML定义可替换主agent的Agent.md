@@ -1,5 +1,7 @@
 # 用 YAML 定义可替换主 agent 的 Agent
 
+> **修订（2026-12-29，ADR 0142）**：新增布尔 key `a2a`，决定系统 Agent 是否经 A2A 对外发布，默认不发布；它不影响任何位置的装配。经 A2A 发来的对话走对话位置，但只从系统目录读定义，并固定关掉几项开关（[ADR 0142](0142-A2A服务端-通用Agent与自定义Agent对外.md) 第 6 节）；`model` 每轮开始前核对，`pin` 的模型找不到或已停用时照第 7 节走系统配置。见 [ADR 0142](0142-A2A服务端-通用Agent与自定义Agent对外.md)。
+
 > **修订（2026-12-21，ADR 0130）**：砍掉任务子 agent 使用 agent 角色——智能体任务一律用通用 agent；agent 位置收窄为对话、接入、值守，`submit_tasks` 的 `agent` 参数、面板新建任务的 agent 下拉、任务列表 agent 过滤、任务详情 agent 项与 `POST/GET /api/tasks` 的 agent 传参一并砍掉；`scenario_limits` 去掉 `task` 场景与 `subagents` 钳制。正文中关于「智能体任务位置选 agent」「委派每项可用 `agent` 点名」「任务列表/详情/新建弹窗 agent 界面」的约定作废，以 ADR 0130 为准；对话、接入、值守的 agent 规则不变。
 
 日期：2026-12-08（2026-12-09 评审通过；2026-12-11 修订：多 agent 委派与界面细节、设置页弹窗化与胶囊弹层定位；2026-12-11 二次修订：列表重做、详情页内整页、文件不存在的 agent 可删除、编辑弹窗按钮位置；2026-12-12 三次修订：设置页不再区分四个场景、场景钳制与警告、砍掉 prompt_file、提示词预览改弹窗、新建与导入弹窗重做）· 状态：已定
@@ -124,6 +126,7 @@ timeout_s: 900                             # 对话、任务、接入、值守�
 | `model` | `{auto: 排序模式}` 或 `{pin: 供应商名/模型ID}` | 这个模型选择 | 各位置的模型选择 |
 | `modify_exec`、`bash_bg`、`schedules`、`subagents`、`vision`、`image_gen`、`video_gen` | true / false | 开或关这一组工具 | 各位置的同名开关；`subagents` 决定能否委派 |
 | `memory` | true / false | 记忆工具与操作指引 | 记忆开关 |
+| `a2a` | true / false | 该 Agent 经 A2A 对外发布（仅系统目录，项目 Agent 不发布） | 不发布 |
 | `project_instructions`、`system_instructions` | true / false | 放不放 AGENTS.md / CLAUDE.md | 说明文件开关 |
 | `skills` | Skill 名字列表，可为空 | 只用这几个，全文放进提示词，没有 `load_skill` | 各位置的 Skill 开关，按需 `load_skill` |
 | `mcp` | MCP 服务器名字列表，可为空 | 只连这几个 | 各位置的项目 MCP、系统 MCP 开关 |
