@@ -14,10 +14,13 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -469,27 +472,128 @@ def _command_targets(command: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 IS_WINDOWS = sys.platform == "win32"
+GIT_TIMEOUT_S = 30  # ADR 0147: git status 等子进程时限放宽到 30 秒
+GIT_CACHE_TTL_S = 2.0
+_GIT_CACHE: dict[str, tuple[float, dict]] = {}
+_GIT_CACHE_LOCK = threading.Lock()
+_GIT_LOCKS: dict[str, threading.Lock] = {}
 
 
-def _git(root: str, *args: str, timeout: int = 10, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def _git(root: str, *args: str, timeout: int = GIT_TIMEOUT_S, stdin: bytes | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=timeout, input=stdin,
                           **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {}))
 
 
-def repo_root(cwd: str) -> str | None:
+def _git_in(probe: dict, *args: str, timeout: int = GIT_TIMEOUT_S,
+            stdin: bytes | None = None) -> subprocess.CompletedProcess:
+    """Run git through the probed repo (normal `-C root` or rescued `--git-dir`/`--work-tree`)."""
+    if probe.get("git_dir"):
+        cmd = ["git", "--git-dir", probe["git_dir"], "--work-tree", probe["root"], *args]
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, input=stdin, cwd=probe["root"],
+                              **({"creationflags": hidden_creationflags()} if IS_WINDOWS else {}))
+    return _git(probe["root"], *args, timeout=timeout, stdin=stdin)
+
+
+def _proc_error(proc: subprocess.CompletedProcess) -> str:
+    raw = proc.stderr or proc.stdout or b""
+    return raw.decode("utf-8", "replace").strip() or f"git exited with {proc.returncode}"
+
+
+def _find_dotgit(cwd: str) -> Path | None:
+    p = Path(cwd).resolve()
+    for d in (p, *p.parents):
+        cand = d / ".git"
+        if cand.exists():
+            return cand
+    return None
+
+
+def _rescue_worktree(dotgit: Path) -> tuple[str, str] | None:
+    """`.git` 是文件且 gitdir 不存在（另一环境建的 worktree）：沿工作目录往上找
+    `.git/worktrees/<名字>`，核对它记录的 worktree 路径一致后返回 (gitdir, work_tree)。"""
     try:
-        proc = _git(cwd, "rev-parse", "--show-toplevel")
-    except (OSError, subprocess.TimeoutExpired):
+        text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
         return None
-    return proc.stdout.decode("utf-8", "replace").strip() or None if proc.returncode == 0 else None
+    m = re.match(r"gitdir:\s*(.+)", text)
+    if not m:
+        return None
+    raw = m.group(1).strip().strip('"')
+    name = Path(raw.replace("\\", "/").rstrip("/")).name
+    if not name:
+        return None
+    wt_root = str(dotgit.parent)
+    for anc in (dotgit.parent, *dotgit.parent.parents):
+        cand = anc / ".git" / "worktrees" / name
+        if not cand.is_dir():
+            continue
+        rec = cand / "gitdir"
+        try:
+            recorded = rec.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        rp = Path(recorded.strip().strip('"'))
+        # 核对记录的就是这个 worktree：绝对路径可以直接相等；路径整体迁移/换环境时按目录名与 .git 文件名核对。
+        if os.path.normpath(str(rp)) == os.path.normpath(str(dotgit)) or (
+                rp.name == dotgit.name and rp.parent.name == dotgit.parent.name):
+            return str(cand), wt_root
+    return None
 
 
-def _content_changed_paths(root: str) -> set[str] | None:
+def git_probe(cwd: str) -> dict:
+    """Resolve cwd → git repo context {is_git, root, git_dir, git_error}.
+
+    No `.git` anywhere above → is_git False. `.git` exists but git cannot read it →
+    is_git True + git_error (Git 报错原话). Abnormal worktrees are rescued via
+    `.git/worktrees/<name>` with `--git-dir`/`--work-tree` (ADR 0147 修订)."""
+    try:
+        cwd = str(Path(cwd).resolve())
+    except OSError:
+        pass
+    dotgit = _find_dotgit(cwd)
+    if dotgit is None:
+        return {"is_git": False, "root": None, "git_dir": None, "git_error": ""}
+    try:
+        proc = _git(cwd, "rev-parse", "--show-toplevel", timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"is_git": True, "root": str(dotgit.parent), "git_dir": None,
+                "git_error": f"git rev-parse timed out after {GIT_TIMEOUT_S}s"}
+    except OSError as e:
+        return {"is_git": True, "root": str(dotgit.parent), "git_dir": None, "git_error": str(e)}
+    if proc.returncode == 0:
+        root = proc.stdout.decode("utf-8", "replace").strip() or str(dotgit.parent)
+        return {"is_git": True, "root": root, "git_dir": None, "git_error": ""}
+    err = _proc_error(proc)
+    if dotgit.is_file():
+        rescued = _rescue_worktree(dotgit)
+        if rescued:
+            git_dir, wt_root = rescued
+            probe = {"is_git": True, "root": wt_root, "git_dir": git_dir, "git_error": ""}
+            try:
+                check = _git_in(probe, "rev-parse", "--show-toplevel", timeout=GIT_TIMEOUT_S)
+                if check.returncode == 0:
+                    probe["root"] = check.stdout.decode("utf-8", "replace").strip() or wt_root
+                    return probe
+                err = _proc_error(check) or err
+            except subprocess.TimeoutExpired:
+                err = f"git rev-parse timed out after {GIT_TIMEOUT_S}s"
+            except OSError as e:
+                err = str(e)
+    return {"is_git": True, "root": str(dotgit.parent), "git_dir": None, "git_error": err}
+
+
+def repo_root(cwd: str) -> str | None:
+    probe = git_probe(cwd)
+    return probe["root"] if probe["is_git"] and not probe["git_error"] else None
+
+
+def _content_changed_paths(root: str, probe: dict | None = None) -> set[str] | None:
     """相对 HEAD 有内容改动的路径（忽略 CR 行尾差异）；一次 git 调用取齐。
     跨 WSL/Windows checkout 的文件会整篇变成 CRLF，git 认作改动但内容没变，
     这类文件不该出现在仓库改动抽屉里。查询失败返回 None（不过滤，保持原样）。"""
     try:
-        proc = _git(root, "diff", "HEAD", "--ignore-cr-at-eol", "--name-only", "-z")
+        proc = _git_in(probe, "diff", "HEAD", "--ignore-cr-at-eol", "--name-only", "-z") if probe else _git(
+            root, "diff", "HEAD", "--ignore-cr-at-eol", "--name-only", "-z")
     except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:
@@ -535,7 +639,174 @@ def git_changes(db, session_id: str) -> dict:
     return {"repo": True, "root": root, "files": files}
 
 
-def _git_file_view(root: str, path: str, staged: bool, untracked: bool) -> dict:
+def _cache_lock(root_key: str) -> threading.Lock:
+    with _GIT_CACHE_LOCK:
+        return _GIT_LOCKS.setdefault(root_key, threading.Lock())
+
+
+def _git_file_view_summary(probe: dict, path: str, xy: str, status: str, blocks: int,
+                           binary: bool, oversized: bool, actions: list[dict]) -> dict:
+    full = str(Path(probe["root"]) / path)
+    return {
+        "path": full,
+        "rel": path,
+        "status": status,
+        "staged": xy != "??" and xy[0] not in " ?!" and xy[0] != " ",
+        "unstaged": xy != "??" and xy[1] not in " ?!",
+        "untracked": xy == "??",
+        "binary": binary,
+        "oversized": oversized,
+        "blocks": blocks,
+        "conflicts": xy in ("DD", "AU", "UD", "UA", "DU", "AA", "UU"),
+        "actions": actions,
+    }
+
+
+def _parse_repo_status(probe: dict) -> list[tuple[str, str]]:
+    proc = _git_in(probe, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if proc.returncode != 0:
+        raise RuntimeError(_proc_error(proc))
+    tokens = proc.stdout.decode("utf-8", "replace").split("\0")
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        xy, path = token[:2], token[3:]
+        if xy[0] in "RC":
+            i += 2
+        else:
+            i += 1
+        out.append((xy, path))
+    return out
+
+
+def _diff_hunk_count(text: str) -> int:
+    return sum(1 for line in text.splitlines() if line.startswith("@@"))
+
+
+def _split_diff_sections(diff: str) -> dict[str, str]:
+    sections: dict[str, list[str]] = {}
+    current = None
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            m = re.match(r"diff --git a/(.*) b/(.*)\n?$", line)
+            current = m.group(2).strip() if m else None
+            if current is not None:
+                sections[current] = [line]
+        elif current is not None:
+            sections[current].append(line)
+    return {k: "".join(v) for k, v in sections.items()}
+
+
+def _compute_git_summary(db, session_id: str, probe: dict) -> dict:
+    root = probe["root"]
+    actions = get_actions(db, session_id)
+    entries = _parse_repo_status(probe)
+    changed = _content_changed_paths(root, probe)
+    try:
+        full_diff = _git_in(probe, "diff", "HEAD").stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        full_diff = ""
+    sections = _split_diff_sections(full_diff)
+    files: list[dict] = []
+    for xy, rel in entries:
+        untracked = xy == "??"
+        if not untracked and changed is not None and rel not in changed:
+            continue
+        full = Path(root) / rel
+        binary = oversized = False
+        blocks = 0
+        if untracked:
+            try:
+                raw = full.read_bytes() if full.is_file() else b""
+            except OSError:
+                raw = b""
+            binary = b"\x00" in raw[:8192]
+            oversized = len(raw) > OVERSIZED_BYTES or not full.is_file()
+            if not binary and not oversized:
+                blocks = 1 if raw.strip() else 0
+        else:
+            sec = sections.get(rel, "")
+            binary = "Binary files " in sec or "GIT binary patch" in sec
+            oversized = len(sec.encode("utf-8")) > OVERSIZED_BYTES
+            blocks = 0 if binary or oversized else _diff_hunk_count(sec)
+        file_actions = [a for a in actions
+                        if any(x.get("path") == str(full) for x in (a.get("reverts") or []) + (a.get("applies") or [])
+                               if isinstance(x, dict))]
+        status = "??" if untracked else xy.strip()
+        files.append(_git_file_view_summary(probe, rel, xy, status, blocks, binary, oversized, file_actions))
+    return {"is_git": True, "root": root, "git_error": "", "files": files}
+
+
+def git_changes_summary(db, session_id: str, refresh: bool = False) -> dict:
+    """仓库改动清单（无 diff）：一次 git status + 一次全仓 git diff HEAD；同根 2 秒缓存。"""
+    session = db.get_session(session_id)
+    if not session:
+        return {"is_git": False, "root": None, "git_error": "", "files": []}
+    probe = git_probe(session["cwd"])
+    if not probe["is_git"]:
+        return {"is_git": False, "root": None, "git_error": "", "files": []}
+    if probe["git_error"]:
+        return {"is_git": True, "root": probe["root"], "git_error": probe["git_error"], "files": []}
+    key = os.path.realpath(probe["root"])
+    now = time.monotonic()
+    if not refresh:
+        with _GIT_CACHE_LOCK:
+            hit = _GIT_CACHE.get(key)
+            if hit and now - hit[0] < GIT_CACHE_TTL_S:
+                return copy.deepcopy(hit[1])
+    lock = _cache_lock(key)
+    with lock:
+        if not refresh:
+            with _GIT_CACHE_LOCK:
+                hit = _GIT_CACHE.get(key)
+                if hit and time.monotonic() - hit[0] < GIT_CACHE_TTL_S:
+                    return copy.deepcopy(hit[1])
+        try:
+            result = _compute_git_summary(db, session_id, probe)
+        except (OSError, subprocess.TimeoutExpired, RuntimeError) as e:
+            result = {"is_git": True, "root": probe["root"], "git_error": str(e), "files": []}
+        with _GIT_CACHE_LOCK:
+            _GIT_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
+        return result
+
+
+def clear_git_cache() -> None:
+    with _GIT_CACHE_LOCK:
+        _GIT_CACHE.clear()
+
+
+def git_file_diff(db, session_id: str, path: str) -> dict:
+    """单个仓库文件的 diff 与磁盘现状（选中时才取，ADR 0147）。"""
+    session = db.get_session(session_id)
+    if not session:
+        return {"error": "session not found"}
+    probe = git_probe(session["cwd"])
+    if not probe["is_git"] or probe["git_error"]:
+        return {"error": probe["git_error"] or "不是 git 仓库"}
+    rel = _repo_rel(probe["root"], path)
+    if rel is None:
+        return {"error": "路径不在仓库里"}
+    full = Path(probe["root"]) / rel
+    try:
+        status = _git_in(probe, "status", "--porcelain=v1", "-z", "--", str(rel))
+    except (OSError, subprocess.TimeoutExpired):
+        return {"error": "git 查询失败"}
+    token = status.stdout.decode("utf-8", "replace").split("\0")[0]
+    if not token:
+        return {"path": str(full), "staged": False, "untracked": False, "binary": False,
+                "oversized": False, "diff": "", "current": None}
+    untracked = token[:2] == "??"
+    staged = token[:2] != "??" and token[0] not in " ?!"
+    view = _git_file_view(probe["root"], rel.as_posix(), staged=staged, untracked=untracked, probe=probe)
+    view["path"] = str(full)
+    return view
+
+
+def _git_file_view(root: str, path: str, staged: bool, untracked: bool, probe: dict | None = None) -> dict:
     full = Path(root) / path
     view = {"path": str(full), "staged": staged, "untracked": untracked,
             "binary": False, "oversized": False, "diff": ""}
@@ -553,12 +824,13 @@ def _git_file_view(root: str, path: str, staged: bool, untracked: bool) -> dict:
         view["diff"] = "".join(f"+{line}\n" for line in text.split("\n") if line != "")
         return view
     try:
-        proc = _git(root, "diff", "HEAD", "--numstat", "--", path)
+        run_git = (lambda *args: _git_in(probe, *args)) if probe else (lambda *args: _git(root, *args))
+        proc = run_git("diff", "HEAD", "--numstat", "--", path)
         line = proc.stdout.decode("utf-8", "replace").strip().split("\t")
         if proc.returncode == 0 and line and line[0] == "-":  # numstat 的 - 表示二进制
             view["binary"] = True
             return view
-        proc = _git(root, "diff", "HEAD", "--", path)
+        proc = run_git("diff", "HEAD", "--", path)
     except (OSError, subprocess.TimeoutExpired):
         return view
     diff = proc.stdout.decode("utf-8", "replace")
@@ -586,15 +858,16 @@ def git_discard(db, session_id: str, path: str) -> tuple[bool, str, int]:
     session = db.get_session(session_id)
     if not session:
         return False, "session not found", 404
-    root = repo_root(session["cwd"])
-    if not root:
-        return False, "不是 git 仓库", 400
+    probe = git_probe(session["cwd"])
+    if not probe["is_git"] or probe["git_error"]:
+        return False, probe["git_error"] or "不是 git 仓库", 400
+    root = probe["root"]
     rel = _repo_rel(root, path)
     if rel is None:
         return False, "路径不在仓库里", 400
     full = Path(path)
     try:
-        proc = _git(root, "status", "--porcelain=v1", "-z", "--", str(rel))
+        proc = _git_in(probe, "status", "--porcelain=v1", "-z", "--", str(rel))
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False, "git 查询失败", 409
     token = proc.stdout.decode("utf-8", "replace").split("\0")[0]
@@ -607,7 +880,7 @@ def git_discard(db, session_id: str, path: str) -> tuple[bool, str, int]:
             return False, f"删除失败：{e}", 409
         return True, "", 200
     try:
-        proc = _git(root, "restore", "--source=HEAD", "--staged", "--worktree", "--", str(rel))
+        proc = _git_in(probe, "restore", "--source=HEAD", "--staged", "--worktree", "--", str(rel))
     except (OSError, subprocess.TimeoutExpired):
         return False, "git restore 失败", 409
     if proc.returncode != 0:
@@ -649,14 +922,15 @@ def git_discard_hunk(db, session_id: str, path: str, index: int, header: str | N
     session = db.get_session(session_id)
     if not session:
         return False, "session not found", 404
-    root = repo_root(session["cwd"])
-    if not root:
-        return False, "不是 git 仓库", 400
+    probe = git_probe(session["cwd"])
+    if not probe["is_git"] or probe["git_error"]:
+        return False, probe["git_error"] or "不是 git 仓库", 400
+    root = probe["root"]
     rel = _repo_rel(root, path)
     if rel is None:
         return False, "路径不在仓库里", 400
     try:
-        proc = _git(root, "diff", "HEAD", "--", str(rel))
+        proc = _git_in(probe, "diff", "HEAD", "--", str(rel))
     except (OSError, subprocess.TimeoutExpired):
         return False, "git 查询失败", 409
     if proc.returncode != 0:
@@ -673,7 +947,7 @@ def git_discard_hunk(db, session_id: str, path: str, index: int, header: str | N
         return False, "这个文件是新增、删除、改名或改了权限，没有可单独丢弃的改动块；请整文件丢弃", 409
     patch = ("\n".join(head + hunks[index]) + "\n").encode("utf-8")
     try:
-        proc = _git(root, "apply", "--reverse", "-", stdin=patch)
+        proc = _git_in(probe, "apply", "--reverse", "-", stdin=patch)
     except (OSError, subprocess.TimeoutExpired):
         return False, "git apply 失败", 409
     if proc.returncode != 0:
@@ -687,15 +961,16 @@ def git_apply(db, session_id: str, path: str, content: str) -> tuple[bool, str, 
     session = db.get_session(session_id)
     if not session:
         return False, "session not found", 404
-    root = repo_root(session["cwd"])
-    if not root:
-        return False, "不是 git 仓库", 400
+    probe = git_probe(session["cwd"])
+    if not probe["is_git"] or probe["git_error"]:
+        return False, probe["git_error"] or "不是 git 仓库", 400
+    root = probe["root"]
     rel = _repo_rel(root, path)
     if rel is None:
         return False, "路径不在仓库里", 400
     full = Path(path)
     try:
-        proc = _git(root, "status", "--porcelain=v1", "-z", "--", str(rel))
+        proc = _git_in(probe, "status", "--porcelain=v1", "-z", "--", str(rel))
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False, "git 查询失败", 409
     if not proc.stdout.decode("utf-8", "replace").split("\0")[0]:
