@@ -65,3 +65,27 @@ test('i18n: Agents nav tab and the six subnav labels exist in both languages', (
   assert.match(text, /agentMain: '通用 Agent'/)
   assert.match(text, /agentMain: 'General agent'/)
 })
+
+test('Agents.vue and App.vue compile as single-file components (script + template)', async () => {
+  // 票 09 勾选项含「页签渲染」：至少保证两个承载页的 SFC 在真实编译器下无解析/编译错误，
+  // 防止只在纯函数层通过、模板写坏却在构建时才暴露。
+  const { parse, compileScript, compileTemplate } = await import('@vue/compiler-sfc')
+  for (const file of ['../src/views/Agents.vue', '../src/App.vue']) {
+    const filename = fileURLToPath(new URL(file, import.meta.url))
+    const source = readFileSync(filename, 'utf8')
+    const { descriptor, errors } = parse(source, { filename })
+    assert.deepEqual(errors, [], `${file}: SFC parses`)
+    compileScript(descriptor, { id: 'agents-test' })
+    const compiled = compileTemplate({ source: descriptor.template.content, filename, id: 'agents-test' })
+    assert.deepEqual(compiled.errors, [], `${file}: template compiles`)
+  }
+  // App 壳子真的把 #/agents/<tab> 交给 Agents，并把旧地址先归一
+  const app = readFileSync(fileURLToPath(new URL('../src/App.vue', import.meta.url)), 'utf8')
+  assert.match(app, /from '\.\/agentRoutes'/)
+  assert.match(app, /normalizeHash\(location\.hash\)/)
+  assert.match(app, /<Agents v-else-if="route\.tab === 'agents'" :tab="route\.agentsTab"/)
+  const agents = readFileSync(fileURLToPath(new URL('../src/views/Agents.vue', import.meta.url)), 'utf8')
+  for (const view of ['AgentSettings', 'TaskSettings', 'TaskList', 'TaskDetail', 'Mcp', 'A2aSettings', 'A2aSessions']) {
+    assert.match(agents, new RegExp(`import ${view} from '\\./${view}\\.vue'`))
+  }
+})

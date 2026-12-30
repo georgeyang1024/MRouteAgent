@@ -7,7 +7,7 @@ import { computed, onMounted, ref } from 'vue'
 import { api, permissions } from '../api'
 import { t } from '../i18n'
 import { copyText } from '../clipboard'
-import { a2aBase, addressRows, cardUrl, endpointFromCard, exampleAgent, rpcExample, httpExample, toggleBlocked, toggleWrite } from '../a2a'
+import { a2aBase, addressRows, cardUrl, endpointFromCard, EXAMPLE_AGENT_PLACEHOLDER, exampleAgent, rpcExample, httpExample, toggleBlocked, toggleWrite } from '../a2a'
 import UiIcon from '../components/UiIcon.vue'
 import A2aPromptPreview from '../components/A2aPromptPreview.vue'
 
@@ -111,8 +111,11 @@ const shownName = (row) => row.display_name || row.name
 <template>
   <div v-if="loaded && !apiOn" class="ag-notice">
     {{ t('a2a.notice') }}
-    <a href="#/settings/system" style="white-space: nowrap">{{ t('a2a.noticeLink') }}</a>
-    <span class="muted small">{{ t('a2a.noticeTail') }}</span>
+    <template v-if="permissions.admin">
+      <a href="#/settings/system" style="white-space: nowrap">{{ t('a2a.noticeLink') }}</a>
+      <span class="muted small">{{ t('a2a.noticeTail') }}</span>
+    </template>
+    <span v-else>{{ t('a2a.noticeAdminOnly') }}</span>
   </div>
 
   <div class="card">
@@ -136,23 +139,28 @@ const shownName = (row) => row.display_name || row.name
     </template>
     <p v-else class="hint" style="margin: 8px 0">{{ t('a2a.addrNone') }}</p>
 
-    <ol class="ag-steps">
-      <li>{{ t('a2a.step1') }}</li>
-      <li>{{ t('a2a.step2') }}</li>
-      <li>{{ t('a2a.step3') }}</li>
-      <li>{{ t('a2a.step4') }}</li>
-    </ol>
-
-    <h3 class="ag-code-title">{{ t('a2a.exampleRpcTitle') }}</h3>
-    <div class="ag-code">
-      <button class="ghost small" @click="copy('rpc', rpcText)">{{ copyLabel('rpc') }}</button>
-      <pre>{{ rpcText }}</pre>
-    </div>
-    <h3 class="ag-code-title">{{ t('a2a.exampleHttpTitle') }}</h3>
-    <div class="ag-code">
-      <button class="ghost small" @click="copy('http', httpText)">{{ copyLabel('http') }}</button>
-      <pre>{{ httpText }}</pre>
-    </div>
+    <details class="ag-usage-fold">
+      <summary>{{ t('a2a.usageFold') }}</summary>
+      <ol class="ag-steps">
+        <li>{{ t('a2a.step1') }}</li>
+        <li>{{ t('a2a.step2') }}</li>
+        <li>{{ t('a2a.step3') }}</li>
+        <li>{{ t('a2a.step4') }}</li>
+      </ol>
+      <p v-if="!published.length" class="hint ag-usage-hint">
+        {{ t('a2a.examplePlaceholderHint', { agent: EXAMPLE_AGENT_PLACEHOLDER }) }}
+      </p>
+      <h3 class="ag-code-title">{{ t('a2a.exampleRpcTitle') }}</h3>
+      <div class="ag-code">
+        <button class="ghost small" @click="copy('rpc', rpcText)">{{ copyLabel('rpc') }}</button>
+        <pre>{{ rpcText }}</pre>
+      </div>
+      <h3 class="ag-code-title">{{ t('a2a.exampleHttpTitle') }}</h3>
+      <div class="ag-code">
+        <button class="ghost small" @click="copy('http', httpText)">{{ copyLabel('http') }}</button>
+        <pre>{{ httpText }}</pre>
+      </div>
+    </details>
   </div>
 
   <div class="card">
@@ -181,6 +189,7 @@ const shownName = (row) => row.display_name || row.name
             <span v-if="row.status === 'error'" class="badge failed">{{ t('status.failed') }}</span>
           </div>
           <div class="ag-desc" :title="row.description || ''">{{ row.description || '—' }}</div>
+          <p v-if="row.main && !permissions.admin" class="hint small" style="margin: 4px 0 0">{{ t('a2a.adminOnlyToggle') }}</p>
           <div v-for="(p, i) in row.problems || []" :key="i" class="ag-problem"><UiIcon name="alert" :size="13" /> {{ p }}</div>
           <div v-if="row.a2a && !(row.problems || []).length && row.status !== 'error'" class="ag-addr">
             <span class="label">{{ t('a2a.cardLabel') }}</span>

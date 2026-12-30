@@ -83,10 +83,13 @@ export function previewQuery(target) {
     : `agent=${encodeURIComponent(target.main ? 'main' : target.agent)}`
 }
 
-/** 调用示例的目标：第一个对外 Agent，没有对外时示意用通用 Agent。 */
+/** 无对外 Agent 时调用示例的目标占位（不再生成指向未对外 main 的具体地址）。 */
+export const EXAMPLE_AGENT_PLACEHOLDER = '<agent>'
+
+/** 调用示例的目标：第一个对外 Agent；一个都没有时用 `<agent>` 占位（ui-spec §3.2）。 */
 export function exampleAgent(rows) {
   const first = publishedAgents(rows)[0]
-  return first ? first.name : 'main'
+  return first ? first.name : EXAMPLE_AGENT_PLACEHOLDER
 }
 
 // 方法名与绑定路径以票 02 落地后 SDK 的实际挂载为准；集中在此一处，改这里即可。

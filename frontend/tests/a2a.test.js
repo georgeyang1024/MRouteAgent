@@ -78,10 +78,14 @@ test('preview query: sessions by id, the general agent is pinned to ?agent=main'
   assert.equal(previewQuery({ kind: 'agent', agent: 'we:hook' }), 'agent=we%3Ahook')
 })
 
-test('call examples target the first published agent, defaulting to the general agent', () => {
+test('call examples target the first published agent, else an <agent> placeholder', () => {
   assert.equal(exampleAgent([off, pub]), 'translator')
-  assert.equal(exampleAgent([off]), 'main')
-  assert.equal(exampleAgent([]), 'main')
+  assert.equal(exampleAgent([off]), '<agent>')
+  assert.equal(exampleAgent([]), '<agent>')
+  // 无对外时示例不再生成指向未对外 main 的具体地址（ui-spec §3.2）
+  const args = { base: 'https://x.example', agent: exampleAgent([off]), token: '<token>', text: 'T', contextNote: 'C' }
+  assert.match(rpcExample(args), /^POST https:\/\/x\.example\/a2a\/agents\/<agent>/)
+  assert.doesNotMatch(rpcExample(args), /\/a2a\/agents\/main/)
 })
 
 test('both call examples carry the endpoint, token header, version header and fixed demo ids', () => {
@@ -127,4 +131,28 @@ test('the settings page wires each switch to its own endpoint via the shared hel
   assert.match(src, /api\.put\(path, body\)/)
   assert.match(src, /toggleBlocked\(row, permissions\.admin\)/) // 通用 Agent 行需管理员
   assert.match(src, /a2a\.toggleOnTitle/) // 开关的 aria/title 不缺
+})
+
+test('H1: the no-token notice branches on admin, and the general-agent row shows the admin-only hint inline', () => {
+  const src = readFileSync(new URL('../src/views/A2aSettings.vue', import.meta.url), 'utf8')
+  // 管理员：保留系统配置链接 + 说明；非管理员：纯文字（没有指向仅管理员可见的令牌卡的死链）
+  const notice = src.slice(src.indexOf('class="ag-notice"'), src.indexOf('class="card"'))
+  assert.match(notice, /v-if="permissions\.admin"[\s\S]*href="#\/settings\/system"[\s\S]*noticeTail/)
+  assert.match(notice, /v-else[\s\S]*noticeAdminOnly/)
+  assert.doesNotMatch(notice.replace(/v-if="permissions\.admin"[\s\S]*?<\/template>/, ''), /href="#\/settings\/system"/)
+  // 通用 Agent 行对非管理员要有可见的行内提示，不只 title
+  assert.match(src, /row\.main && !permissions\.admin[^>]*>\{\{ t\('a2a\.adminOnlyToggle'\) \}\}/)
+})
+
+test('M2: the four steps and both examples sit in a collapsed <details>, with <agent> placeholder when nothing is published', () => {
+  const src = readFileSync(new URL('../src/views/A2aSettings.vue', import.meta.url), 'utf8')
+  const fold = src.indexOf('<details class="ag-usage-fold">')
+  const rpc = src.indexOf("t('a2a.exampleRpcTitle')")
+  const close = src.indexOf('</details>', fold)
+  assert.ok(fold > 0 && rpc > fold && rpc < close, 'steps and examples live inside the fold')
+  assert.match(src, /<summary>\{\{ t\('a2a\.usageFold'\) \}\}<\/summary>/)
+  assert.match(src, /v-if="!published\.length"[^>]*>[\s\S]*?a2a\.examplePlaceholderHint/)
+  assert.match(src, /EXAMPLE_AGENT_PLACEHOLDER/)
+  const css = readFileSync(new URL('../src/agents.css', import.meta.url), 'utf8')
+  assert.match(css, /\.ag-usage-fold > summary/)
 })
