@@ -109,6 +109,59 @@ async def glob(args: dict, ctx: ToolContext) -> str:
     return await asyncio.to_thread(_glob, _root(ctx, args.get("path")), args["pattern"], limit)
 
 
+async def grep(args: dict, ctx: ToolContext) -> str:
+    """Literal content search over files under a directory (dx ADR 0148)."""
+    pattern = str(args.get("pattern") or "")
+    if not pattern:
+        return "pattern is empty"
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        return f"invalid regex: {e}"
+    root = _root(ctx, args.get("path"))
+    if not root.is_dir():
+        return f"directory does not exist: {root}"
+    limit = max(1, min(int(args.get("limit") or 200), 1000))
+    out: list[str] = []
+    start = time.monotonic()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.is_symlink() or p.stat().st_size > MAX_BYTES:
+                continue
+            try:
+                data = p.read_bytes()
+                text = data.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    out.append(f"{p.relative_to(root).as_posix()}:{i}:{line}")
+                    if len(out) >= limit or time.monotonic() - start > TIME_BUDGET_S:
+                        return "\n".join(out)
+    return "\n".join(out) if out else "no matches"
+
+
+GREP_TOOL = Tool(
+    name="grep",
+    description=(
+        "Search file contents with a regular expression. Returns `path:line:content` "
+        "for matches under the search directory (default: working directory), skipping "
+        "binary files and dependency directories, up to 1000 lines."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "Regular expression to search for"},
+            "path": {"type": "string", "description": "Directory to search in (default: the working directory)"},
+            "limit": {"type": "number", "description": "Maximum number of matching lines (default 200)"},
+        },
+        "required": ["pattern"],
+    },
+    handler=grep,
+)
+
 TOOLS = [
     Tool(
         name="glob",

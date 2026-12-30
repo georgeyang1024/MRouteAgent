@@ -517,9 +517,19 @@ def with_agent_skills(content: str, assembled: dict | None) -> str:
     return content.rstrip() + "\n\n" + section.strip() + "\n" if section.strip() else content
 
 
+def _apply_grep_prompt(template: str) -> str:
+    """Render-time grep wording (dx ADR 0148); never stored in a snapshot."""
+    old = "There is no content-search tool: search file contents with grep in the shell."
+    new = "Use the grep tool to search file contents."
+    if old in template:
+        return template.replace(old, new)
+    return template.rstrip() + "\n- " + new
+
+
 def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
                           guidance: list[dict] | None = None, fill_mode: bool = True,
-                          template: str | None = None, cwd: str | None = None) -> str:
+                          template: str | None = None, cwd: str | None = None,
+                          instruction: str = "") -> str:
     """The shared prompt with its sections filled in, kept the way a stored
     version keeps it (ADR 0110): everything the configuration decides is in —
     the mode section, the general tool discipline, the delegation, background,
@@ -670,8 +680,20 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
     else:
         for chunk in ("\n\n{vision}", "\n{vision}", "{vision}"):
             template = template.replace(chunk, "")
+    if "grep" in tool_names:
+        template = _apply_grep_prompt(template)
+    # dx ADR 0148: an agent's role prompt or a task's instruction can override
+    # the two-section task mode format; the saved mode_prompt_task is untouched.
+    if "grep" in tool_names:
+        template = _apply_grep_prompt(template)
+    mode_text = section
+    if mode == "task":
+        # dx ADR 0148: an agent's role prompt or the task instruction can
+        # override the two-section task mode format.
+        if "## Conclusion" in instruction or "## Evidence" in instruction:
+            mode_text = ""
     if fill_mode:
-        template = template.replace("{mode}", section)
+        template = template.replace("{mode}", mode_text)
     return template
 
 
@@ -977,11 +999,21 @@ class Agent:
         modify_exec = (bool(assembled["switches"].get("modify_exec")) if assembled is not None
                        else session_options(session).get("modify_exec", True) if session and session["source"] == "chat"
                        else bool(settings.get("task_modify_exec", True)))
-        tools = builtin_tools(settings)
+        # `grep` is offered only when the selected agent's tools_allow literally
+        # names it (wildcards do not qualify, dx ADR 0148); not for the General agent.
+        keys = (assembled or {}).get("keys") or {}
+        allow = (assembled or {}).get("tools_allow") or (keys.get("tools_allow") or {}).get("value") or []
+        deny = (assembled or {}).get("tools_deny") or (keys.get("tools_deny") or {}).get("value") or []
+        if "grep" in allow and "grep" not in deny:
+            from .tools.search import GREP_TOOL
+            tools = builtin_tools(settings) + [GREP_TOOL]
+        else:
+            tools = builtin_tools(settings)
         if not modify_exec:
             tools = [t for t in tools if t.name not in MODIFY_EXEC_TOOLS]
         for tool in tools:
-            handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
+            handlers[tool.name] = (tool.handler if tool.name == "grep"
+                                   else lambda args, t=tool: self._run_builtin(t, args, ctx))
             schemas.append(tool.schema())
         # The switches of this turn: a conversation's own, or the task settings
         # (ADR 0035: a task gets nothing of the project, and the system's MCP
@@ -1083,7 +1115,10 @@ class Agent:
             for name, schema, conn, original in self.project_mcp.tools_for(ctx.cwd):
                 if name in handlers or name in reserved or name in seen_mcp:
                     continue
-                if allowed_servers is not None and conn.name not in allowed_servers:
+                # dx ADR 0148: the agent's `mcp` list filters system servers,
+                # never the service's own mcp__mrouteagent__* task tools.
+                if (allowed_servers is not None and conn.name not in allowed_servers
+                        and not name.startswith("mcp__mrouteagent__")):
                     continue
                 seen_mcp.add(name)
                 handlers[name] = lambda args, c=conn, o=original: self.project_mcp.call(c, o, args)
@@ -1092,7 +1127,8 @@ class Agent:
             for name, schema, conn, original in self.downstream.tools():
                 if name in handlers or name in reserved or name in seen_mcp:
                     continue
-                if allowed_servers is not None and conn.name not in allowed_servers:
+                if (allowed_servers is not None and conn.name not in allowed_servers
+                        and not name.startswith("mcp__mrouteagent__")):
                     continue
                 seen_mcp.add(name)
                 handlers[name] = lambda args, c=conn, o=original: self.downstream.call(c, o, args)
@@ -1104,14 +1140,17 @@ class Agent:
                 handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
                 schemas.append(tool.schema())
         if assembled is not None:  # the agent's tools_allow / tools_deny (ADR 0116)
-            keep = set(agents.filter_tools(list(handlers), assembled["tools_allow"], assembled["tools_deny"]))
+            keys = assembled.get("keys") or {}
+            allow = assembled.get("tools_allow") if assembled.get("tools_allow") else (keys.get("tools_allow") or {}).get("value")
+            deny = assembled.get("tools_deny") if assembled.get("tools_deny") else (keys.get("tools_deny") or {}).get("value")
+            keep = set(agents.filter_tools(list(handlers), allow, deny))
             handlers = {n: h for n, h in handlers.items() if n in keep}
             schemas = [s for s in schemas if s["function"]["name"] in keep]
         return handlers, schemas
 
     def _snapshot_content(self, session: dict | None, mode: str, tool_names: list[str],
                           refresh: bool = False, fill_mode: bool = True,
-                          assembled: dict | None = None) -> str:
+                          assembled: dict | None = None, instruction: str = "") -> str:
         """The version text this turn's system prompt is rendered from, the
         session's stored snapshot of the composed prompt (ADR 0110). It is
         recomposed from the configuration of right now — and stored — when
@@ -1154,7 +1193,7 @@ class Agent:
         content = compose_system_prompt(self.db, mode, tool_names, guidance=entries,
                                         fill_mode=fill_mode,
                                         template=assembled["prompt"] if assembled else None,
-                                        cwd=task_cwd)
+                                        cwd=task_cwd, instruction=instruction)
         content = with_agent_skills(content, assembled)
         self.db.save_prompt_snapshot(session["id"],
                                      self.db.save_system_prompt(content, prompt_hash(content)),
@@ -1174,7 +1213,8 @@ class Agent:
         extra = extra_section(self.db, session, task) if session is not None else ""
         content = self._snapshot_content(session, mode, tool_names, refresh=refresh,
                                          fill_mode=not extra.lstrip().startswith("<mode>"),
-                                         assembled=assembled)
+                                         assembled=assembled,
+                                         instruction=(task or {}).get("instruction") or "")
         prompt = render_system_prompt(content, cwd, tool_names,
                                       session_id=(task or {}).get("session_id") or (session or {}).get("id") or "")
         if extra.lstrip().startswith("<mode>"):

@@ -108,6 +108,66 @@ def announce_new_token(data_dir: Path, value: str, lead: str, show_value: bool) 
         print(f"{lead}: written to {path}", flush=True)
 
 
+def _session_says(data_dir: str | None = None) -> None:
+    """Read-only dump of human messages, one `source<TAB>time<TAB>text` line each
+    (ADR 0148). Excludes scheduled tasks, callbacks, sentinel/webhook/inspection
+    turns, compactions and AgentTask prompts/appended messages."""
+    import json
+    import sqlite3
+    import datetime
+
+    from .db import default_data_dir
+
+    base = Path(data_dir) if data_dir else (os.environ.get("MROUTEAGENT_DATA_DIR") and Path(os.environ["MROUTEAGENT_DATA_DIR"])) or default_data_dir()
+    path = base / "data.db"
+    if not path.is_file():
+        print(f"no database at {path}", file=sys.stderr)
+        return
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT id, source, caller, options, created_at FROM sessions").fetchall()
+        by_id = {r["id"]: r for r in rows}
+        tasks = conn.execute("SELECT id, session_id, instruction, caller, mode, status, meta, created_at "
+                             "FROM tasks ORDER BY created_at, rowid").fetchall()
+    finally:
+        conn.close()
+    for t in tasks:
+        mode = t["mode"] or "task"
+        if mode != "chat":
+            continue
+        session = by_id.get(t["session_id"])
+        if session is None:
+            continue
+        try:
+            meta = json.loads(t["meta"] or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        src = session["source"]
+        caller = t["caller"] or ""
+        if src == "team" or session["options"].find('"team_id":') != -1:
+            origin = "panel" if meta.get("via") == "panel" else "api"
+        elif src == "computer":
+            continue
+        elif src != "chat":
+            origin = f"integration:{src}"
+        elif caller == "assistant" or meta.get("source") in ("sentinel_page", "inspection", "callback", "schedule"):
+            continue
+        elif caller.startswith("integration:"):
+            origin = f"integration:{caller.split(':', 1)[1]}"
+        elif meta.get("via") == "panel":
+            origin = "panel"
+        elif caller == "tui":
+            origin = "tui"
+        elif caller == "panel":
+            origin = "api"
+        else:
+            origin = "api"
+        when = datetime.datetime.fromtimestamp(t["created_at"] or 0).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"{origin}\t{when}\t{t['instruction']}")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog=SERVER_NAME, description="A local agent that runs natural-language tasks asynchronously, over MCP or chat.")
     parser.add_argument("--version", action="version", version=__version__)
@@ -121,6 +181,8 @@ def main(argv: list[str] | None = None) -> None:
     # A2A 与主服务同端口（ADR 0144 §5）：留参数只为明确报错，不再开第二监听。
     serve.add_argument("--a2a-port", type=int, default=None, help=argparse.SUPPRESS)
     serve.add_argument("--a2a-host", default=None, help=argparse.SUPPRESS)
+    says = sub.add_parser("session-says", help="print what people said in conversations (read-only; ADR 0148)")
+    says.add_argument("--data-dir", help="where the database lives (default MROUTEAGENT_DATA_DIR or ~/.mrouteagent)")
     token = sub.add_parser("token", help="access tokens for MCP and the write methods of the panel API")
     token.add_argument("--data-dir", help="where the database lives (default ~/.mrouteagent)")
     token.add_argument("--reset", action="store_true",
@@ -194,6 +256,9 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"{t['id']}\t{t['name']}\t{t['prefix']}…\t{flags}\tlast used {used}")
             print("token values are only shown when they are created; use --reset to start over")
         db.close()
+        return
+    if args.command == "session-says":
+        _session_says(args.data_dir)
         return
     if args.command != "serve":
         parser.print_help()

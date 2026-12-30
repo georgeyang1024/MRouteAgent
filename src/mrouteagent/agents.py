@@ -50,7 +50,7 @@ COMPUTER_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}\Z")
 COMPUTER_RESERVED = {"local"}
 AGENT_SUBDIR = (".agents", "agents")
 SUFFIXES = (".yaml", ".yml")
-MAX_AGENTS = 50  # 一个位置最多列出多少个 agent，与 Skill 上限一致
+MAX_AGENTS = 100  # 列表上限（dx ADR 0148）
 MAX_NAME_CHARS = 64
 RESERVED_NAMES = {"main"}  # main 留给主 agent
 MAX_DESCRIPTION_CHARS = 200
@@ -61,10 +61,10 @@ ASSISTANT_MAX_STEPS = 90  # 值守常驻会话的步数（assistant.ensure_sessi
 
 # agent 可写的布尔开关（ADR 0116 第 4 节）；委派能力由 subagents 一项决定。
 BOOL_KEYS = ("modify_exec", "bash_bg", "schedules", "subagents", "vision", "image_gen", "video_gen",
-             "memory", "project_instructions", "system_instructions", "a2a")
+             "memory", "project_instructions", "system_instructions", "a2a", "internal")
 LIST_KEYS = ("skills", "mcp", "tools_allow", "tools_deny")
 ALL_KEYS = ("name", "description", "icon", "prompt", "model", "computer", *BOOL_KEYS, *LIST_KEYS,
-            "compaction_threshold", "max_steps", "timeout_s")
+            "compaction_threshold", "max_steps", "timeout_s", "parent")
 
 NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,63})\Z")
 
@@ -166,6 +166,12 @@ def parse(text: str, name: str, path: str = "") -> dict:
         if not isinstance(value, str) or not value.strip():
             raise AgentError(f"agent <{name}> 的 model 值必须是非空字符串{where}")
         keys["model"] = model
+    if "parent" in data:
+        parent = data["parent"]
+        if (not isinstance(parent, str) or not parent.strip() or "\n" in parent or "\r" in parent
+                or not NAME_RE.match(parent.strip())):
+            raise AgentError(f"agent <{name}> 的 parent 必须是合规的 agent 名{where}")
+        keys["parent"] = parent.strip()
     for key in BOOL_KEYS:
         if key in data:
             if not isinstance(data[key], bool):
@@ -249,6 +255,7 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
                     "system": source == "system",
                     "ok": False, "errors": [], "notes": [], "description": "", "icon": "🤖",
                     "model": None, "computer": "", "subagents": None, "a2a": False,
+                    "internal": False, "parent": "",
                     "shadowed": any(f["name"] == name for f in found)}
             problem = name_problem(name)
             if problem:
@@ -262,7 +269,10 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
                                 model=definition["keys"].get("model"),
                                 computer=definition["keys"].get("computer") or "",
                                 subagents=definition["keys"].get("subagents"),
-                                a2a=bool(definition["keys"].get("a2a")), notes=definition["notes"])
+                                a2a=bool(definition["keys"].get("a2a")),
+                                internal=bool(definition["keys"].get("internal")),
+                                parent=definition["keys"].get("parent") or "",
+                                notes=definition["notes"])
                 except AgentError as e:
                     item["errors"].append(str(e))
             found.append(item)

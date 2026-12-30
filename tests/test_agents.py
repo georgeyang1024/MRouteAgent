@@ -200,10 +200,10 @@ def test_home_level_never_counts_as_project_level(layout, settings, monkeypatch)
 
 
 def test_max_agents_cap(layout):
-    for i in range(55):
-        make_agent(layout, f"agent-{i:02d}", f"description: 第 {i} 个\n", system=True)
+    for i in range(105):
+        make_agent(layout, f"agent-{i:03d}", f"description: 第 {i} 个\n", system=True)
     listed = agents.list_agents(str(layout["proj"]))
-    assert len(listed) == agents.MAX_AGENTS and "agent-00" in names(listed)
+    assert len(listed) == agents.MAX_AGENTS == 100 and "agent-000" in names(listed)
 
 
 def test_available_lists_ok_agents_only(layout):

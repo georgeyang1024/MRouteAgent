@@ -1666,12 +1666,28 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         }
 
     # -- 改动抽屉（spec 0113）：会话改动的重放与撤回、仓库改动。读打开，写靠中间件的令牌 --
-    @api.get("/sessions/{session_id}/changes")
+    @api.get("/sessions/{session_id}/changes/session")
     def session_changes_view(session_id: str):
         session = db.get_session(session_id)
         if not session:
             raise HTTPException(404, "session not found")
         return changes.session_changes(db, session_id)
+
+    @api.get("/sessions/{session_id}/changes/repository")
+    def session_changes_repository(session_id: str, refresh: bool = False):
+        session = db.get_session(session_id)
+        if not session:
+            raise HTTPException(404, "session not found")
+        return changes.git_changes_summary(db, session_id, refresh=refresh)
+
+    @api.get("/sessions/{session_id}/changes/repository/diff")
+    def session_changes_repository_diff(session_id: str, path: str = ""):
+        session = db.get_session(session_id)
+        if not session:
+            raise HTTPException(404, "session not found")
+        if not path:
+            raise HTTPException(400, "path is required")
+        return changes.git_file_diff(db, session_id, path)
 
     @api.post("/sessions/{session_id}/changes/revert-record")
     def session_revert_record(session_id: str, body: ChangesRevertIn):
@@ -1713,13 +1729,6 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                             "reverts": [r.model_dump() for r in body.reverts],
                                             "applies": [a.model_dump() for a in body.applies]})
         return {"ok": True}
-
-    @api.get("/sessions/{session_id}/git-changes")
-    def session_git_changes(session_id: str):
-        session = db.get_session(session_id)
-        if not session:
-            raise HTTPException(404, "session not found")
-        return changes.git_changes(db, session_id)
 
     @api.post("/sessions/{session_id}/git-changes/discard")
     def session_git_discard(session_id: str, body: ChangesPathIn):
@@ -1946,7 +1955,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                                      "the integration API and follows the integration settings")
 
     @api.post("/sessions/{session_id}/messages")
-    async def send_message(session_id: str, body: MessageIn):
+    async def send_message(session_id: str, request: Request, body: MessageIn):
         _session_writable(session_id)
         _not_integration(db.get_session(session_id))
         shared_files = getattr(body, "shared_files", None) or []
@@ -1965,6 +1974,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                     raise HTTPException(400, f"共享文件不存在：{rel}")
                 uploads.append({"path": str(rel), "size": f.stat().st_size})
         text = shared.attach_uploaded(body.text.strip(), uploads, base) if uploads else body.text.strip()
+        via_panel = body.caller.strip() == "panel" and bool(request.headers.get("origin"))
         if session and session["source"] == TEAM_SOURCE:
             # agent 团队（ADR 0121）：路由、接力与时间线落库都在 TaskManager.send
             # 里做（定时任务与回送同一条路）；这里只做图片的会话级校验。
@@ -1972,13 +1982,13 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             ids = _check_images(general["id"], body.attachments) if body.attachments else []
             task_id = state.tasks.send(session_id, text, caller=body.caller.strip() or "panel",
                                        interrupt=body.interrupt, attachments=ids,
-                                       meta={"uploads": uploads} if uploads else None)
+                                       meta={**({"uploads": uploads} if uploads else {}), **({"via": "panel"} if via_panel else {})} or None)
             return {"task_id": task_id, "is_team": True, "waiting": state.tasks.is_waiting(task_id)}
         ids = _check_images(session_id, body.attachments) if body.attachments else []
         try:
             task_id = state.tasks.send(session_id, text, caller=body.caller.strip() or "panel",
                                        interrupt=body.interrupt, attachments=ids,
-                                       meta={"uploads": uploads} if uploads else None)
+                                       meta={**({"uploads": uploads} if uploads else {}), **({"via": "panel"} if via_panel else {})} or None)
         except LookupError as e:
             raise HTTPException(404, str(e)) from e
         # A person's message clears any mark, follow-up and in progress too; a
