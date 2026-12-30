@@ -1,6 +1,7 @@
 // 多电脑（ADR 0130 / 规格 0130 票 08）表单与展示的纯函数；node --test 直接测。
 
 export const ALL_BACKENDS = ['mrouteagent', 'dsh', 'pi', 'opencode', 'claude', 'codex']
+export const REMOTE_BASE_BACKEND = 'mrouteagent'
 export const COMPUTER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
 export const TARGETS = ['self', 'remote']
 
@@ -12,6 +13,34 @@ export function formTarget(form) {
 /** Self-target records only work with terminal CLI backends (ADR 0135). */
 export function selfBackendAllowed(backend) {
   return backend !== 'mrouteagent'
+}
+
+function uniqueBackends(list) {
+  const out = []
+  for (const raw of Array.isArray(list) ? list : []) {
+    const b = String(raw || '').trim()
+    if (b && !out.includes(b)) out.push(b)
+  }
+  return out
+}
+
+/**
+ * Backends selectable for a remote computer (ADR 0136 / 2026-12-30 修订):
+ * once the remote declared its list (probe → test result → saved record) only
+ * what it declared; before that the base protocol backend ``mrouteagent`` is
+ * already selectable — every MRouteAgent node declares it (ADR 0134).
+ */
+export function remoteBackends(probe, testBackends, savedBackends) {
+  for (const candidate of [probe, testBackends, savedBackends]) {
+    const list = uniqueBackends(candidate)
+    if (list.length) return list
+  }
+  return [REMOTE_BASE_BACKEND]
+}
+
+/** New remote records start on the base protocol backend (ADR 0136 修订). */
+export function defaultRemoteBackend() {
+  return REMOTE_BASE_BACKEND
 }
 
 /** 令牌输入为空或带掩码（• / …）表示不改已保存的令牌（规格 AC2）。 */

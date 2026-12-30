@@ -7,7 +7,8 @@ import { fmtTime } from '../util'
 import { askConfirm } from '../confirm'
 import UiIcon from '../components/UiIcon.vue'
 import {
-  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, modelsPayload, probePayload, selfBackendAllowed,
+  ALL_BACKENDS, REMOTE_BASE_BACKEND, backendLabel, backendUnavailableReason, createPayload, defaultRemoteBackend,
+  modelsPayload, probePayload, remoteBackends, selfBackendAllowed,
   statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
 } from '../computerForm'
 
@@ -113,7 +114,7 @@ async function runProbe() {
       probeBackends.value = res.backends
       // 新建时当前选中的后端远端没有：换成远端声明的第一个（mrouteagent 优先）
       if (!f.editing && !res.backends.includes(f.backend) && res.backends.length) {
-        f.backend = res.backends.includes('mrouteagent') ? 'mrouteagent' : res.backends[0]
+        f.backend = res.backends.includes(REMOTE_BASE_BACKEND) ? REMOTE_BASE_BACKEND : res.backends[0]
       }
     } else {
       probeBackends.value = null
@@ -155,6 +156,8 @@ function setTarget(target) {
   if (!f || f.target === target) return
   f.target = target
   if (target === 'self' && !selfBackendAllowed(f.backend)) f.backend = defaultSelfBackend()
+  // 远程目标：基础协议后端 mrouteagent 始终可用，新建时默认选它（ADR 0136 修订）
+  if (target === 'remote' && !f.editing) f.backend = defaultRemoteBackend()
   resetModels()
 }
 function closeForm() {
@@ -197,18 +200,22 @@ const probeHintText = computed(() => {
   if (probeBackends.value) return t('computers.probeOk', { list: probeBackends.value.join(t('computers.probeJoin')) })
   return t('computers.probeHint')
 })
+const remoteSavedBackends = computed(() => {
+  const f = editing.value
+  if (!f || !f.editing) return null
+  const saved = items.value.find((c) => c.id === f.originalId)
+  return saved && Array.isArray(saved.remote_backends) ? saved.remote_backends : null
+})
+const remoteTestBackends = computed(() => (formResult.value && Array.isArray(formResult.value.backends)
+  ? formResult.value.backends : null))
+const remoteResolved = computed(() => !isSelf.value && [probeBackends.value, remoteTestBackends.value, remoteSavedBackends.value]
+  .some((list) => Array.isArray(list) && list.length > 0))
 const availableBackends = computed(() => {
   const f = editing.value
   if (!f) return ALL_BACKENDS
   if (isSelf.value) return localBackends.value
-  // 远程电脑只认远端声明的后端：探测结果优先，其次是测试连接回包、已存记录
-  if (probeBackends.value) return probeBackends.value
-  if (formResult.value && Array.isArray(formResult.value.backends)) return formResult.value.backends
-  if (f.editing) {
-    const saved = items.value.find((c) => c.id === f.originalId)
-    if (saved && Array.isArray(saved.remote_backends) && saved.remote_backends.length) return saved.remote_backends
-  }
-  return []
+  // 远程电脑：探测/测试/已存记录声明了什么就是什么；尚未探测时基础协议后端 mrouteagent 始终可选
+  return remoteBackends(probeBackends.value, remoteTestBackends.value, remoteSavedBackends.value)
 })
 const unavailableLabel = (b) => t(backendUnavailableReason(b, availableBackends.value) === 'notInstalled'
   ? 'computers.notInstalled' : 'computers.notDetected')
@@ -217,7 +224,7 @@ const backendNote = (b) => {
   if (isSelf.value && !selfBackendAllowed(b)) return `（${t('computers.selfBackendUnsupported')}）`
   if (availableBackends.value.includes(b)) return ''
   // 远端还没探测出后端：整排都未知，注释交给下方的探测提示行，不逐项标注
-  if (!isSelf.value && !availableBackends.value.length) return ''
+  if (!isSelf.value && !remoteResolved.value) return ''
   return `（${unavailableLabel(b)}）`
 }
 

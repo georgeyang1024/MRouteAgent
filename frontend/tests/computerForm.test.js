@@ -2,9 +2,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
+import { readFileSync } from 'node:fs'
+
 import {
-  ALL_BACKENDS, backendLabel, backendUnavailableReason, createPayload, isUnchangedToken, modelsPayload,
-  outputUrl, probePayload, selfBackendAllowed, statusClass, testPayload, testResultClass, updatePayload, validateComputerForm,
+  ALL_BACKENDS, REMOTE_BASE_BACKEND, backendLabel, backendUnavailableReason, createPayload, defaultRemoteBackend,
+  isUnchangedToken, modelsPayload, outputUrl, probePayload, remoteBackends, selfBackendAllowed, statusClass,
+  testPayload, testResultClass, updatePayload, validateComputerForm,
 } from '../src/computerForm.js'
 
 const base = { id: 'office-pc', name: '办公室', backend: 'mrouteagent', target: 'remote', url: 'http://192.168.1.2:8765', token: 'nat_x', workdir: '/data/work', model: '', enabled: true }
@@ -105,4 +108,21 @@ test('probePayload is hello-only: url + token (+ saved id), never workdir or bac
 
 test('outputUrl encodes the task id and each path segment', () => {
   assert.equal(outputUrl('rcpt_1', 'sub/a b.txt'), '/api/tasks/rcpt_1/computer-outputs/sub/a%20b.txt')
+})
+
+test('remote backend options keep mrouteagent selectable before the probe (ticket 16)', () => {
+  // Before any probe/test/saved result: only the base protocol backend is offered.
+  assert.deepEqual(remoteBackends(null, null, null), ['mrouteagent'])
+  assert.deepEqual(remoteBackends([], [], []), ['mrouteagent'])
+  assert.equal(REMOTE_BASE_BACKEND, 'mrouteagent')
+  assert.equal(defaultRemoteBackend(), 'mrouteagent')
+  // Once known, the remote's own declaration wins (probe → test → saved record).
+  assert.deepEqual(remoteBackends(['mrouteagent', 'dsh'], ['mrouteagent', 'pi'], ['mrouteagent']), ['mrouteagent', 'dsh'])
+  assert.deepEqual(remoteBackends(null, ['mrouteagent', 'pi'], ['mrouteagent']), ['mrouteagent', 'pi'])
+  assert.deepEqual(remoteBackends(null, null, ['mrouteagent', 'opencode']), ['mrouteagent', 'opencode'])
+  assert.deepEqual(remoteBackends([' mrouteagent ', 'mrouteagent', ''], null, null), ['mrouteagent'])
+  // The dialog actually uses the helpers (source guard against regressing to the old [] fallback).
+  const src = readFileSync(new URL('../src/views/ComputersSettings.vue', import.meta.url), 'utf8')
+  assert.match(src, /remoteBackends\(probeBackends\.value, remoteTestBackends\.value, remoteSavedBackends\.value\)/)
+  assert.match(src, /f\.backend = defaultRemoteBackend\(\)/)
 })
