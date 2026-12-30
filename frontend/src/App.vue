@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { lang, setLang, t } from './i18n'
-import { api, auth, assistantOn, login, logout, restoreLogin } from './api'
+import { api, auth, assistantOn, login, loginBlocked, logout, restoreLogin } from './api'
 import { normalizeHash } from './agentRoutes'
 import { THEME_MODES, setTheme, theme } from './theme'
 import brandIcon from './assets/mrouteagent.png'
@@ -48,7 +48,7 @@ async function submitLogin() {
   loginError.value = ''
   try {
     if (await login(token)) tokenInput.value = ''
-    else loginError.value = t('login.invalid')
+    else loginError.value = loginBlocked.value ? t('login.panelOnly') : t('login.invalid')
   } catch (e) {
     loginError.value = t('login.unreachable', { error: e.message })
   } finally {
@@ -94,7 +94,7 @@ const route = computed(() => {
       </div>
       <p class="hint">{{ t('login.prompt') }}</p>
       <input v-model="tokenInput" type="password" class="mono" placeholder="nat_…" autocomplete="current-password" autofocus />
-      <p v-if="loginError" class="login-error">{{ loginError }}</p>
+      <p v-if="loginError || loginBlocked" class="login-error">{{ loginError || t('login.panelOnly') }}</p>
       <div class="login-actions">
         <span class="row">
           <button type="button" class="ghost" @click="setLang(lang === 'zh' ? 'en' : 'zh')">{{ lang === 'zh' ? 'English' : '中文' }}</button>
@@ -126,7 +126,7 @@ const route = computed(() => {
           </button>
         </span>
         <button class="ghost lang" @click="setLang(lang === 'zh' ? 'en' : 'zh')">{{ lang === 'zh' ? 'English' : '中文' }}</button>
-        <button class="ghost logout" @click="logout">{{ t('login.logout') }}</button>
+        <button class="ghost logout" @click="logout(); loginBlocked = false">{{ t('login.logout') }}</button>
       </span>
     </header>
     <main :class="{ wide: route.tab === 'chat' || route.tab === 'assistants' }">

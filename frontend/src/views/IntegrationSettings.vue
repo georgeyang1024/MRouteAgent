@@ -7,8 +7,8 @@
 // ones (always off); the model choice has no "last used", which is picked once
 // when a chat is created. Its "random" is an order: every turn draws afresh
 // (ADR 0033), unlike a chat's, which draws once and pins.
-import { computed, onMounted, ref, watch } from 'vue'
-import { api, integrationsOn } from '../api'
+import { computed, onMounted, ref } from 'vue'
+import { api } from '../api'
 import { t } from '../i18n'
 import { coveredName, isCovered, modelChoice, slotAgentOptions } from '../slotAgent'
 import UiSelect from '../components/UiSelect.vue'
@@ -94,7 +94,6 @@ async function load() {
     const pinned = Number(s.integration_model_id) || 0
     const switches = s.integration_switches || {}
     form.value = {
-      integration_enabled: !!s.integration_enabled,
       model: pinned > 0 && ms.some((m) => m.id === pinned && m.provider_enabled) ? 'model:' + pinned : 'auto:' + (s.integration_model_sort || 'high'),
       integration_max_steps: s.integration_max_steps,
       integration_timeout_s: s.integration_timeout_s,
@@ -111,17 +110,10 @@ async function load() {
 }
 onMounted(load)
 
-// The master switch shows or hides the Integrations nav tab the moment it is
-// flipped (and on every load/save, which reads the value back from the server).
-watch(() => form.value?.integration_enabled, (on) => {
-  if (on !== undefined) integrationsOn.value = !!on
-})
-
 async function save() {
   try {
     const f = form.value
     const body = {
-      integration_enabled: f.integration_enabled,
       integration_agent: f.agent || '',
       // agent 定义了的项不回写系统设置：那一页的系统值仍是别处的主 agent 在用
       integration_switches: Object.fromEntries(SWITCHES.filter(([key]) => !covered(key))
@@ -151,8 +143,10 @@ async function save() {
   <form v-if="form" class="card" @submit.prevent="save">
     <h2>{{ t('integrations.settings') }}</h2>
     <p class="hint">{{ t('integrations.settingsHint') }}</p>
-    <label class="row"><input v-model="form.integration_enabled" type="checkbox" /> <strong>{{ t('integrations.enabled') }}</strong></label>
-    <p class="hint">{{ t('integrations.enabledHint') }}</p>
+    <div class="ag-notice">
+      {{ t('integrations.apiNotice') }}
+      <a href="#/settings/system" style="white-space: nowrap">{{ t('integrations.apiNoticeLink') }}</a>
+    </div>
     <p class="hint">{{ t('integrations.rootHint') }}</p>
     <label class="field" style="max-width: 480px">
       <span>{{ t('integrations.agent') }}</span>

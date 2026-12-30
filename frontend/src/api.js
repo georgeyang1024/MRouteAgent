@@ -32,6 +32,9 @@ export const permissions = ref({ admin: false, terminal: false })
  * instead of waiting for a page reload. */
 export const integrationsOn = ref(false)
 
+/** 令牌没有「界面操作」权限、登录被 403 挡住时置真（ADR 0146）。 */
+export const loginBlocked = ref(false)
+
 /** Whether the Assistant nav tab is shown (ADR 0073); shared with the
  * assistant settings the same way. */
 export const assistantOn = ref(false)
@@ -39,21 +42,24 @@ export const assistantOn = ref(false)
 /** Ask the server whether a token is valid. Throws when it cannot be reached. */
 async function checkToken(token) {
   const res = await fetch('/api/auth/check', { method: 'POST', headers: { Authorization: 'Bearer ' + token } })
-  if (res.status === 401) return false
+  if (res.status === 401) return 'invalid'
+  if (res.status === 403) return 'panel-only' // 这个令牌只用于 API 接入，没有界面操作（ADR 0146）
   if (!res.ok) throw new Error(res.statusText || String(res.status))
   let body = {}
   try {
     body = await res.json()
   } catch {}
-  permissions.value = { admin: !!body.admin, terminal: !!body.terminal, computer: !!body.computer }
-  return true
+  permissions.value = { admin: !!body.admin, terminal: !!body.terminal, computer: !!body.computer,
+    panel: body.panel === undefined ? true : !!body.panel }
+  return 'ok'
 }
 
 /** Verify the token kept from an earlier visit. Called once, on page load. */
 export async function restoreLogin() {
   const token = getToken()
+  loginBlocked.value = false
   try {
-    if (token && (await checkToken(token))) return (auth.value = 'in')
+    if (token && (await checkToken(token)) === 'ok') return (auth.value = 'in')
     if (token) storeToken('')
   } catch {
     // server unreachable: the login form reports it on the next try
@@ -66,13 +72,23 @@ export async function refreshPermissions() {
   const token = getToken()
   if (!token) return
   try {
-    if (!(await checkToken(token))) logout()
+    const result = await checkToken(token)
+    if (result !== 'ok') {
+      logout()
+      if (result === 'panel-only') loginBlocked.value = true
+    }
   } catch {}
 }
 
 /** Sign in with a typed token. Returns false when the server rejects it. */
 export async function login(token) {
-  if (!token || !(await checkToken(token))) return false
+  loginBlocked.value = false
+  if (!token) return false
+  const result = await checkToken(token)
+  if (result !== 'ok') {
+    if (result === 'panel-only') loginBlocked.value = true
+    return false
+  }
   storeToken(token)
   auth.value = 'in'
   return true
@@ -80,7 +96,7 @@ export async function login(token) {
 
 export function logout() {
   storeToken('')
-  permissions.value = { admin: false, terminal: false, computer: false }
+  permissions.value = { admin: false, terminal: false, computer: false, panel: false }
   auth.value = 'out'
 }
 

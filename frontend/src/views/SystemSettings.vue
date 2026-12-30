@@ -18,16 +18,75 @@ const mcpUrl = window.location.origin + '/mcp'
 
 const tokens = ref([])
 const newTokenName = ref('')
-const newTokenExternal = ref(false) // may call the integration API (ADR 0057)
+const newTokenPanel = ref(true) // may sign in and use the panel (ADR 0146; default ticked)
 const newTokenAdmin = ref(false) // may manage the tokens (ADR 0061)
+const newTokenApi = ref(false) // API access: integrations, webhook and A2A (ADR 0144/0145)
 const newTokenTerminal = ref(false) // may use the web terminal (ADR 0062)
-const newTokenWebhook = ref(false) // may wake the assistant (ADR 0073)
 const newTokenComputer = ref(false) // may call the computer transport endpoints (ADR 0130)
 const createdToken = ref(null)
-// Ticking administrator ticks the terminal too; it can be unticked again (ADR 0061).
-watch(newTokenAdmin, (value) => { if (value) newTokenTerminal.value = true })
+// 勾上管理员会同时勾上界面操作与终端；取消界面操作会一并取消管理员与终端（ADR 0146）
+watch(newTokenPanel, (value) => { if (!value) { newTokenAdmin.value = false; newTokenTerminal.value = false } })
+watch(newTokenAdmin, (value) => {
+  if (value) { newTokenPanel.value = true; newTokenTerminal.value = true }
+})
 const adminCount = computed(() => tokens.value.filter((tok) => tok.admin).length)
+const lastAdmin = (tok) => !!(tok && tok.admin && adminCount.value <= 1)
 const copiedId = ref(null)
+
+const savedPublicUrl = ref('')
+const savedSharedMax = ref(50)
+const publicUrlBusy = ref(false)
+const publicUrlSaved = ref(false)
+const verifying = ref(false)
+const verifyResult = ref(null) // { url, ping, card }
+const verifyError = ref('')
+const verifyReason = (part) => {
+  const code = part?.reason || part?.code || 'other'
+  const key = 'settings.verifyReason_' + code
+  const text = t(key, { status: part?.status ?? '—', detail: part?.detail || code })
+  return text === key ? t('settings.verifyReason_other', { detail: code }) : text
+}
+const publicUrlChanged = computed(() => !!form.value &&
+  String(form.value.public_url || '').trim() !== savedPublicUrl.value)
+
+async function savePublicUrl() {
+  if (!permissions.value.admin || publicUrlBusy.value || !form.value) return
+  publicUrlBusy.value = true
+  verifyError.value = ''
+  try {
+    const value = String(form.value.public_url || '').trim()
+    await api.put('/settings', { public_url: value })
+    savedPublicUrl.value = value.replace(/\/+$/, '')
+    form.value.public_url = savedPublicUrl.value
+    verifyResult.value = null
+    publicUrlSaved.value = true
+    setTimeout(() => (publicUrlSaved.value = false), 2000)
+  } catch (e) {
+    verifyError.value = e.message
+  } finally {
+    publicUrlBusy.value = false
+  }
+}
+
+async function verifyPublicUrl() {
+  const value = String(form.value?.public_url || '').trim()
+  if (!value || verifying.value || !permissions.value.admin) return
+  verifying.value = true
+  verifyError.value = ''
+  try {
+    const out = await api.post('/settings/public-url/verify', { public_url: value })
+    verifyResult.value = { url: value, ...out }
+  } catch (e) {
+    verifyResult.value = null
+    verifyError.value = e.message
+  } finally {
+    verifying.value = false
+  }
+}
+watch(() => form.value?.public_url, () => {
+  verifyResult.value = null
+  verifyError.value = ''
+})
 
 const probeNew = ref('')
 // The tag editor's view of probe_programs: the same comma-joined setting string,
@@ -58,15 +117,15 @@ async function loadTokens() {
 async function createToken() {
   try {
     createdToken.value = await api.post('/tokens', {
-      name: newTokenName.value, external: newTokenExternal.value,
-      admin: newTokenAdmin.value, terminal: newTokenTerminal.value, webhook: newTokenWebhook.value,
+      name: newTokenName.value, panel: newTokenPanel.value, api: newTokenApi.value,
+      admin: newTokenAdmin.value, terminal: newTokenTerminal.value,
       computer: newTokenComputer.value,
     })
     newTokenName.value = ''
-    newTokenExternal.value = false
+    newTokenPanel.value = true
+    newTokenApi.value = false
     newTokenAdmin.value = false
     newTokenTerminal.value = false
-    newTokenWebhook.value = false
     newTokenComputer.value = false
     copiedId.value = null
     await loadTokens()
@@ -79,13 +138,38 @@ async function createToken() {
 // terminal (ADR 0062). It may be this panel's own token, so ask again what it
 // may do: unticking its administrator hides this card, its terminal the tab.
 async function setFlag(token, key, value) {
-  try {
-    await api.put('/tokens/' + token.id, { [key]: value })
-  } catch (e) {
-    error.value = e.message
+  if (key === 'panel' && !value) {
+    if (lastAdmin(token)) return
+    if (!(await askConfirm({ tone: 'warn', message: t('settings.panelOffConfirm') }))) return
+    try {
+      // 取消界面操作会同时取消管理员（终端由服务端连带取消，ADR 0146）
+      await api.put('/tokens/' + token.id, { panel: false, admin: false })
+    } catch (e) {
+      error.value = e.message
+    }
+  } else if (key === 'admin' && value) {
+    try {
+      await api.put('/tokens/' + token.id, { admin: true, panel: true, terminal: true })
+    } catch (e) {
+      error.value = e.message
+    }
+  } else {
+    try {
+      await api.put('/tokens/' + token.id, { [key]: value })
+    } catch (e) {
+      error.value = e.message
+    }
   }
   await refreshPermissions()
   await loadTokens()
+}
+const flagTitle = (tok, key) => {
+  if (key === 'panel') return lastAdmin(tok) ? t('settings.lastAdminPanel') : t('settings.tokenPanelHint')
+  if (key === 'admin' || key === 'terminal') {
+    if (!tok.panel) return t('settings.tokenNeedsPanel')
+    if (key === 'admin' && lastAdmin(tok)) return t('settings.lastAdmin')
+  }
+  return t('settings.token' + (key === 'api' ? 'Api' : key[0].toUpperCase() + key.slice(1)) + 'Hint')
 }
 
 async function deleteToken(token) {
@@ -119,7 +203,13 @@ async function load() {
       retention_days: s.retention_days, archive_retention_days: s.archive_retention_days,
       probe_programs: s.probe_programs, currency: s.currency || 'CNY',
       tavily_api_key: s.tavily_api_key, firecrawl_api_key: s.firecrawl_api_key,
+      public_url: s.public_url || '',
+      shared_upload_max_mb: s.shared_upload_max_mb ?? 50,
     }
+    savedPublicUrl.value = s.public_url || ''
+    savedSharedMax.value = Number(s.shared_upload_max_mb ?? 50)
+    verifyResult.value = null
+    verifyError.value = ''
     noteWebKeys(s)
     meta.value = m
   } catch (e) {
@@ -174,7 +264,15 @@ async function openArchive(a) {
 async function save() {
   try {
     const body = { ...form.value }
-    for (const key of Object.keys(body)) if (!key.endsWith('_api_key') && key !== 'probe_programs' && key !== 'currency' && typeof body[key] !== 'boolean') body[key] = Number(body[key])
+    // 页底保存只在相对加载值有改动时才带上这两项（ADR 0144 §4 / ux H3）
+    if (String(body.public_url || '').trim() === savedPublicUrl.value) delete body.public_url
+    else body.public_url = String(body.public_url || '').trim()
+    if (Number(body.shared_upload_max_mb) === savedSharedMax.value) delete body.shared_upload_max_mb
+    for (const key of Object.keys(body)) {
+      if (key === 'public_url' || key.endsWith('_api_key') || key === 'probe_programs' || key === 'currency'
+          || typeof body[key] === 'boolean') continue
+      body[key] = Number(body[key])
+    }
     await api.put('/settings', body)
     error.value = ''
     saved.value = true
@@ -198,10 +296,10 @@ async function save() {
             <th>{{ t('common.name') }}</th>
             <th>{{ t('settings.tokenColumn') }}</th>
             <th>{{ t('settings.lastUsed') }}</th>
+            <th class="nowrap" :title="t('settings.tokenPanelHint')">{{ t('settings.tokenPanel') }}</th>
             <th class="nowrap" :title="t('settings.tokenAdminHint')">{{ t('settings.tokenAdmin') }}</th>
-            <th class="nowrap" :title="t('settings.tokenExternalHint')">{{ t('settings.tokenExternal') }}</th>
+            <th class="nowrap" :title="t('settings.tokenApiHint')">{{ t('settings.tokenApi') }}</th>
             <th class="nowrap" :title="t('settings.tokenTerminalHint')">{{ t('settings.tokenTerminal') }}</th>
-            <th class="nowrap" :title="t('settings.tokenWebhookHint')">{{ t('settings.tokenWebhook') }}</th>
             <th class="nowrap" :title="t('settings.tokenComputerHint')">{{ t('settings.tokenComputer') }}</th>
             <th class="shrink">{{ t('common.actions') }}</th>
           </tr>
@@ -211,16 +309,18 @@ async function save() {
             <td><strong>{{ tok.name }}</strong></td>
             <td class="mono small muted">{{ tok.prefix }}…</td>
             <td class="small muted">{{ tok.last_used_at ? fmtTime(tok.last_used_at) : t('settings.never') }}</td>
-            <td><input type="checkbox" :checked="tok.admin" :disabled="tok.admin && adminCount <= 1"
-                       :title="tok.admin && adminCount <= 1 ? t('settings.lastAdmin') : t('settings.tokenAdminHint')"
+            <td><input type="checkbox" :checked="tok.panel" :disabled="lastAdmin(tok)"
+                       :title="flagTitle(tok, 'panel')"
+                       @change="setFlag(tok, 'panel', $event.target.checked)" /></td>
+            <td><input type="checkbox" :checked="tok.admin" :disabled="!tok.panel || lastAdmin(tok)"
+                       :title="flagTitle(tok, 'admin')"
                        @change="setFlag(tok, 'admin', $event.target.checked)" /></td>
-            <td><input type="checkbox" :checked="tok.external" :title="t('settings.tokenExternalHint')"
-                       @change="setFlag(tok, 'external', $event.target.checked)" /></td>
-            <td><input type="checkbox" :checked="tok.terminal" :title="t('settings.tokenTerminalHint')"
+            <td><input type="checkbox" :checked="tok.api" :title="flagTitle(tok, 'api')"
+                       @change="setFlag(tok, 'api', $event.target.checked)" /></td>
+            <td><input type="checkbox" :checked="tok.terminal" :disabled="!tok.panel"
+                       :title="flagTitle(tok, 'terminal')"
                        @change="setFlag(tok, 'terminal', $event.target.checked)" /></td>
-            <td><input type="checkbox" :checked="tok.webhook" :title="t('settings.tokenWebhookHint')"
-                       @change="setFlag(tok, 'webhook', $event.target.checked)" /></td>
-            <td><input type="checkbox" :checked="tok.computer" :title="t('settings.tokenComputerHint')"
+            <td><input type="checkbox" :checked="tok.computer" :title="flagTitle(tok, 'computer')"
                        @change="setFlag(tok, 'computer', $event.target.checked)" /></td>
             <td class="nowrap shrink">
               <div class="row" style="flex-wrap: nowrap">
@@ -240,13 +340,14 @@ async function save() {
       <div class="callout warn small" style="margin-top: 8px">{{ t('settings.tokenComputerOnlyHint') }}</div>
       <div class="row" style="margin-top: 10px">
         <input v-model="newTokenName" :placeholder="t('settings.tokenName')" style="max-width: 240px" @keyup.enter="createToken" />
-        <label class="row small" :title="t('settings.tokenAdminHint')"><input v-model="newTokenAdmin" type="checkbox" /> {{ t('settings.tokenAdmin') }}</label>
-        <label class="row small" :title="t('settings.tokenExternalHint')"><input v-model="newTokenExternal" type="checkbox" /> {{ t('settings.tokenExternal') }}</label>
-        <label class="row small" :title="t('settings.tokenTerminalHint')"><input v-model="newTokenTerminal" type="checkbox" /> {{ t('settings.tokenTerminal') }}</label>
-        <label class="row small" :title="t('settings.tokenWebhookHint')"><input v-model="newTokenWebhook" type="checkbox" /> {{ t('settings.tokenWebhook') }}</label>
+        <label class="row small" :title="t('settings.tokenPanelHint')"><input v-model="newTokenPanel" type="checkbox" /> {{ t('settings.tokenPanel') }}</label>
+        <label class="row small" :title="newTokenPanel ? t('settings.tokenAdminHint') : t('settings.tokenNeedsPanel')"><input v-model="newTokenAdmin" type="checkbox" :disabled="!newTokenPanel" /> {{ t('settings.tokenAdmin') }}</label>
+        <label class="row small" :title="t('settings.tokenApiHint')"><input v-model="newTokenApi" type="checkbox" /> {{ t('settings.tokenApi') }}</label>
+        <label class="row small" :title="newTokenPanel ? t('settings.tokenTerminalHint') : t('settings.tokenNeedsPanel')"><input v-model="newTokenTerminal" type="checkbox" :disabled="!newTokenPanel" /> {{ t('settings.tokenTerminal') }}</label>
         <label class="row small" :title="t('settings.tokenComputerHint')"><input v-model="newTokenComputer" type="checkbox" /> {{ t('settings.tokenComputer') }}</label>
         <button type="button" @click="createToken">{{ t('settings.createToken') }}</button>
       </div>
+      <p v-if="!newTokenPanel" class="hint">{{ t('settings.panelOffHint') }}</p>
       <div v-if="createdToken" class="created-token">
         <p class="hint">{{ t('settings.tokenOnce') }}</p>
         <div class="row">
@@ -256,6 +357,43 @@ async function save() {
           </button>
         </div>
       </div>
+    </div>
+    <div class="card">
+      <h2 class="row" style="gap: 8px; flex-wrap: wrap">
+        {{ t('settings.publicUrl') }}
+        <span v-if="savedPublicUrl" class="badge available">{{ t('settings.publicUrlSet') }}</span>
+        <span v-else class="badge disabled">{{ t('settings.publicUrlUnset') }}</span>
+        <span v-if="!permissions.admin" class="hint" style="margin: 0">{{ t('settings.publicUrlAdminOnly') }}</span>
+      </h2>
+      <p class="hint">{{ t('settings.publicUrlHint') }}</p>
+      <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+        <input v-model="form.public_url" class="mono" :disabled="!permissions.admin" spellcheck="false" autocomplete="off"
+               placeholder="https://agent.example.com" style="flex: 1 1 360px; max-width: 560px" />
+        <template v-if="permissions.admin">
+          <button type="button" :disabled="publicUrlBusy" @click="savePublicUrl">{{ t('settings.publicUrlSave') }}</button>
+          <button type="button" class="ghost" :disabled="verifying || !String(form.public_url || '').trim()"
+                  :title="String(form.public_url || '').trim() ? '' : t('settings.publicUrlNeedValue')" @click="verifyPublicUrl">
+            <UiIcon :name="verifying ? 'loader' : 'check'" :size="14" />
+            {{ verifying ? t('settings.publicUrlVerifying') : t('settings.publicUrlVerify') }}
+          </button>
+          <span v-if="publicUrlSaved" class="ok-text">{{ t('common.saved') }}</span>
+        </template>
+      </div>
+      <p v-if="verifyError" class="error-text" style="margin: 8px 0 0">{{ verifyError }}</p>
+      <div v-if="verifyResult" class="ag-verify" aria-live="polite">
+        <p class="hint" style="margin: 0">{{ t('settings.publicUrlVerifiedAt') }} <span class="mono">{{ verifyResult.url }}</span></p>
+        <p :class="verifyResult.ping.ok ? 'ok-text' : 'error-text'" style="margin: 4px 0 0">
+          <UiIcon :name="verifyResult.ping.ok ? 'check' : 'alert'" :size="14" />
+          {{ verifyResult.ping.ok ? t('settings.verifyPingOk') : t('settings.verifyPingFail', { reason: verifyReason(verifyResult.ping) }) }}
+        </p>
+        <p v-if="verifyResult.card" :class="verifyResult.card.ok ? 'ok-text' : (verifyResult.card.reason === 'card_unsaved' ? 'warn-text' : 'error-text')" style="margin: 4px 0 0">
+          <UiIcon :name="verifyResult.card.ok ? 'check' : 'alert'" :size="14" />
+          {{ verifyResult.card.ok ? t('settings.verifyCardOk')
+            : verifyResult.card.reason === 'card_unsaved' ? t('settings.verifyReason_card_unsaved')
+            : t('settings.verifyCardFail', { reason: verifyReason(verifyResult.card) }) }}
+        </p>
+      </div>
+      <p class="hint" style="margin-top: 8px">{{ t('settings.publicUrlVerifyNote') }}</p>
     </div>
     <div class="card">
       <h2>{{ t('settings.toolCalls') }}</h2>
@@ -375,14 +513,20 @@ async function save() {
           <input v-model="form.archive_retention_days" type="number" min="7" max="365" required />
           <p class="hint">{{ t('settings.archiveRetentionHint') }}</p>
         </label>
+        <label class="field">
+          <span>{{ t('settings.sharedUploadMax') }}</span>
+          <input v-model="form.shared_upload_max_mb" type="number" min="1" max="10240" step="1" required />
+          <p class="hint">{{ t('settings.sharedUploadMaxHint') }}</p>
+        </label>
       </div>
       <div class="row" style="margin-top: 4px">
         <button type="button" class="ghost" @click="openArchives()">{{ t('settings.archivedRecords') }}</button>
       </div>
     </div>
-    <div class="row" style="margin-bottom: 16px">
+    <div class="row" style="margin-bottom: 16px; flex-wrap: wrap">
       <button type="submit">{{ t('common.save') }}</button>
       <span v-if="saved" class="ok-text">{{ t('common.saved') }}</span>
+      <span class="hint" style="margin: 0">{{ t('settings.publicUrlFooterHint') }}</span>
     </div>
   </form>
 
