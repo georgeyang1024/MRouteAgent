@@ -11,6 +11,7 @@ import { parseFileRefs, refLabel, removeFileRef } from '../fileRefs'
 import {
   fmtBytes, sfSendBlock, sfPaths, routeUpload,
 } from '../sharedRefs'
+import { applySharedFilesToTasks } from '../sharedEvents'
 import SharedFilePreview from '../components/SharedFilePreview.vue'
 import { MAX_SECONDS, MIN_SECONDS, Recorder, SpaceHold, fmtClock as fmtVoiceClock, insecureOriginGuide, insertAt, micUnavailable } from '../voice'
 import ChatTurn from '../components/ChatTurn.vue'
@@ -2415,6 +2416,10 @@ function onEvent(ev) {
     pendingCalls.delete(ev.data.id)
     if (!loadingHistory.value && touchesFiles(ev.data, call)) changesFlash.value++
   }
+  if (ev.type === 'shared_files' && session.value && Array.isArray(session.value.tasks)) {
+    // 定稿识别晚于终态 status 到达（decision-log §11 ③）：直接写进对应轮次。
+    session.value.tasks = applySharedFilesToTasks(session.value.tasks, ev.task_id, ev.data?.files)
+  }
   events.value.push(ev)
   triggerRef(events)
   if (ev.type !== 'tool_result' && !loadingHistory.value) reloadSession()
@@ -4028,11 +4033,13 @@ async function confirmPurge() {
         <AgentTreeSelect :model-value="session.agent || MAIN_AGENT_NAME" :options="agentOptions" @change="tuneAgent" />
       </div>
       <template v-if="sessionIsAgent">
-        <p v-if="agentInfo && agentInfo.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
-          ⚠ {{ agentInfo.error || t('chat.agentInvalid') }}
-        </p>
-        <AgentConfigCard v-else-if="session.agent_config?.keys && Object.keys(session.agent_config.keys).length" :config="session.agent_config" />
-        <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
+        <template v-if="!sessionRemote">
+          <p v-if="agentInfo && agentInfo.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
+            ⚠ {{ agentInfo.error || t('chat.agentInvalid') }}
+          </p>
+          <AgentConfigCard v-else-if="session.agent_config?.keys && Object.keys(session.agent_config.keys).length" :config="session.agent_config" />
+          <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
+        </template>
       </template>
       <template v-else>
       <!-- 工具次数、对话时限、压缩阈值一行，1:1:2，一个「跟随默认」管三个，和创建对话的

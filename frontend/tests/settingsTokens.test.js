@@ -8,6 +8,8 @@ const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)),
 
 test('SystemSettings token card uses panel/api flags and drops external/webhook', () => {
   const src = read('../src/views/SystemSettings.vue')
+  assert.match(src, /<div v-if="tokens\.length" class="table-wrap">[\s\S]*?<table/)
+  assert.match(src, /<\/table>\s*<\/div>/)
   assert.match(src, /newTokenPanel/)
   assert.match(src, /newTokenApi/)
   assert.doesNotMatch(src, /newTokenExternal|newTokenWebhook|tokenExternal|tokenWebhook/)
@@ -57,6 +59,11 @@ test('i18n has the panel-only login text and every verify reason in both languag
   const text = read('../src/i18n.js')
   assert.match(text, /panelOnly: 'This token is for API access only/)
   assert.match(text, /panelOnly: '这个令牌只用于 API 接入/)
+  assert.match(text, /tokenComputerOnlyHint: '电脑专用令牌只能调 \/api\/computer\/\*（不能登录\/写面板、\/mcp、终端、API 接入、webhook）/)
+  for (const key of ['idlePromptTitle', 'idlePromptHint', 'inputPromptTitle', 'inputPromptHint']) {
+    const hits = text.split(key + ':').length - 1
+    assert.ok(hits >= 2, `${key} exists in en and zh`)
+  }
   for (const code of ['timeout', 'certificate', 'tls', 'dns', 'connect', 'not_http', 'redirect',
     'status', 'not_mrouteagent', 'other_instance', 'not_card', 'card_address', 'card_unsaved', 'other']) {
     const hits = text.split('verifyReason_' + code + ':').length - 1

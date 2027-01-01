@@ -43,7 +43,7 @@ function makeNode(raw) {
     key,
     name: key,
     label: String(raw.label || raw.display_name || key),
-    icon: raw.icon || '🤖',
+    icon: raw.icon ?? '🤖',
     description: raw.description || '',
     source: raw.source || (raw.system ? 'system' : ''),
     model: raw.model ?? null,

@@ -13,6 +13,15 @@ const agent = (name, extra = {}) => ({
   name, display_name: name, icon: '🤖', description: '', source: 'system', ok: true, internal: false, parent: '', ...extra,
 })
 
+test('tree: an explicit empty icon (the team option) is kept instead of falling back to 🤖', () => {
+  const tree = buildAgentTree([
+    { name: '__team__', label: '👥 agent团队', icon: '', source: 'team' },
+    agent('plain', { icon: undefined }),
+  ])
+  assert.equal(tree.roots[0].icon, '')
+  assert.equal(tree.roots[1].icon, '🤖')
+})
+
 test('tree: project roots first, then system, then remote; same level sorted by name', () => {
   const tree = buildAgentTree([
     agent('sys-b'), agent('remote-b', { source: 'remote', remote: { url: 'https://r/b', protocol: '1.0' } }),

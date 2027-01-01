@@ -16,6 +16,14 @@ test('remote A2A sessions: upload menu item is first and disabled with the remot
   assert.match(menu, /sessionRemote \? t\('chat\.remoteNoAttach'\)/)
 })
 
+test('remote A2A sessions: session settings hide the agent config card and model hint', () => {
+  const src = read('../src/views/Chat.vue')
+  const start = src.indexOf('<template v-if="sessionIsAgent">')
+  const block = src.slice(start, src.indexOf('<template v-else>', start))
+  assert.match(block, /<template v-if="!sessionRemote">/)
+  assert.match(block, /<AgentConfigCard[\s\S]*?agentModelSwapHint/)
+})
+
 test('remote A2A sessions: cache hit rate and context block are hidden', () => {
   const src = read('../src/views/Chat.vue')
   assert.match(src, /<div v-if="context && !sessionRemote" class="ctx"/)

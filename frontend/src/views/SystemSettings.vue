@@ -290,7 +290,8 @@ async function save() {
     <div v-if="permissions.admin" class="card">
       <h2>{{ t('settings.tokens') }}</h2>
       <p class="hint">{{ t('settings.tokensHint') }}</p>
-      <table v-if="tokens.length">
+      <div v-if="tokens.length" class="table-wrap">
+      <table>
         <thead>
           <tr>
             <th>{{ t('common.name') }}</th>
@@ -336,6 +337,7 @@ async function save() {
           </tr>
         </tbody>
       </table>
+      </div>
       <p v-if="adminCount === 1" class="hint">{{ t('settings.lastAdmin') }}</p>
       <div class="callout warn small" style="margin-top: 8px">{{ t('settings.tokenComputerOnlyHint') }}</div>
       <div class="row" style="margin-top: 10px">
