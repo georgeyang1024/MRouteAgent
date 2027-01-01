@@ -136,7 +136,7 @@ def _session_says(data_dir: str | None = None) -> None:
     for t in tasks:
         mode = t["mode"] or "task"
         if mode != "chat":
-            continue
+            continue  # 压缩与智能体任务的任务书/追加消息都不打印
         session = by_id.get(t["session_id"])
         if session is None:
             continue
@@ -144,24 +144,33 @@ def _session_says(data_dir: str | None = None) -> None:
             meta = json.loads(t["meta"] or "{}")
         except (TypeError, ValueError):
             meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
         src = session["source"]
+        s_caller = session["caller"] or ""
         caller = t["caller"] or ""
-        if src == "team" or session["options"].find('"team_id":') != -1:
-            origin = "panel" if meta.get("via") == "panel" else "api"
-        elif src == "computer":
+        if src == "computer":
             continue
+        # 定时任务、exec_run_then 回送与值守自身触点都不是人在说话。
+        if caller in ("schedule", "delivery", "assistant"):
+            continue
+        if s_caller == "assistant":
+            # 值守常驻会话：只有值守页面输入（caller=panel + trigger=input_task）
+            # 算 sentinel_page；webhook、巡检与其它触发都排除。
+            if caller == "panel" and meta.get("trigger") == "input_task":
+                origin = "sentinel_page"
+            else:
+                continue
+        elif src == "team":
+            origin = "panel" if meta.get("via") == "panel" else "api"
         elif src != "chat":
             origin = f"integration:{src}"
-        elif caller == "assistant" or meta.get("source") in ("sentinel_page", "inspection", "callback", "schedule"):
-            continue
         elif caller.startswith("integration:"):
             origin = f"integration:{caller.split(':', 1)[1]}"
         elif meta.get("via") == "panel":
             origin = "panel"
         elif caller == "tui":
             origin = "tui"
-        elif caller == "panel":
-            origin = "api"
         else:
             origin = "api"
         when = datetime.datetime.fromtimestamp(t["created_at"] or 0).strftime("%Y-%m-%d %H:%M:%S")

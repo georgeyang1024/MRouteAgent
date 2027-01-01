@@ -314,6 +314,28 @@ def test_api_chat_flow(client, tmp_path):
     assert client.get(f"/api/sessions/{sid}").status_code == 404
 
 
+def test_fs_recent_excludes_a2a_and_remote_team_directories(tmp_path):
+    from mrouteagent.app import State, create_app
+    s = State(tmp_path / "data.db")
+    c = TestClient(create_app(s))
+    dirs = []
+    for i in range(5):
+        d = tmp_path / f"d{i}"
+        d.mkdir()
+        dirs.append(str(d))
+    s.tasks.create_session(dirs[0], source="chat")
+    s.tasks.create_session(dirs[1], source="a2a", caller="a2a:1")
+    s.tasks.create_session(dirs[2], source="chat", caller="a2a:1")
+    sid = s.tasks.create_session(dirs[3], source="chat")
+    s.db.update_session(sid, team_id="s_group", agent="rem")
+    s.db.create_remote_agent("rem", "http://remote.example", "1.0")
+    s.tasks.create_session(dirs[4], source="chat")
+    recent = c.get("/api/fs/recent").json()
+    assert dirs[0] in recent and dirs[4] in recent
+    assert dirs[1] not in recent and dirs[2] not in recent and dirs[3] not in recent
+    s.db.close()
+
+
 def test_api_session_model_choice(client, tmp_path):
     mid = client.get("/api/models").json()[0]["id"]
     sid = client.post("/api/sessions", json={"cwd": str(tmp_path)}).json()["id"]

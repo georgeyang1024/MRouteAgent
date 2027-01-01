@@ -706,11 +706,9 @@ async def _verify_public_url(state: Any, url: str) -> dict:
             card_url = ""
             # First published custom agent (safe fallback: A2A routes choose the same).
             from . import agents as _agents
-            from pathlib import Path as _Path
-            root = _Path(db.path).parent / "agents"
-            for name in _agents.list_agents(root):
-                info = name if isinstance(name, dict) else {"name": str(name)}
-                if info.get("a2a") and not info.get("problems") and not info.get("project"):
+            for info in _agents.list_agents(system_dir=_agents.system_agents_dir()):
+                if info.get("source") == "system" and info.get("ok") and info.get("a2a") \
+                        and not info.get("shadowed"):
                     card_url = f"{url}/a2a/agents/{info['name']}/.well-known/agent-card.json"
                     break
         if card_url:
@@ -722,8 +720,8 @@ async def _verify_public_url(state: Any, url: str) -> dict:
                 except (ValueError, UnicodeDecodeError):
                     card = {"ok": False, "reason": "not_card"}
                 else:
-                    card_addr = payload.get("url") if isinstance(payload, dict) else None
-                    if not isinstance(card_addr, str) or not card_addr:
+                    card_addr = _card_endpoint(payload)
+                    if not card_addr:
                         card = {"ok": False, "reason": "not_card"}
                     elif not card_addr.startswith(url):
                         card = {"ok": False, "reason": "card_address"}
@@ -734,6 +732,22 @@ async def _verify_public_url(state: Any, url: str) -> dict:
         if db.get_setting("public_url") != url:
             card = {"ok": False, "reason": "card_unsaved"}
     return {"ping": ping, "card": card}
+
+
+def _card_endpoint(payload: Any) -> str:
+    """The endpoint address of an agent card: A2A 1.0 lists interfaces in
+    `supportedInterfaces` (snake_case too), 0.3 carries a top-level `url`."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("supportedInterfaces", "supported_interfaces",
+                "additionalInterfaces", "additional_interfaces"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]:
+                    return item["url"]
+    url = payload.get("url")
+    return url if isinstance(url, str) else ""
 
 
 def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
@@ -910,7 +924,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         (ADR 0116 §6): its icon, whether the file is usable, and the reason it
         is not. A missing or invalid agent shows in red; the turn fails on it."""
         brief = {"name": name, "display_name": name, "icon": "🤖", "status": "ok",
-                 "error": "", "description": "", "computer": None}
+                 "error": "", "description": "", "computer": None, "internal": False}
         path = agents.find(cwd, name) if name else None
         if path is None:
             remote_row = remote_agent.resolve_remote(db, cwd, name) if name else None
@@ -929,6 +943,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         brief.update(display_name=keys.get("name") or name,
                      icon=keys.get("icon", "🤖"), description=keys.get("description", ""),
                      source="project" if not path.startswith(agents.system_agents_dir()) else "system",
+                     internal=bool(keys.get("internal")),
                      computer=computers.binding_view(db, keys.get("computer")))
         return brief
 
@@ -978,6 +993,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                           "display_name": assembled.get("display_name") or assembled["name"],
                           "icon": assembled["keys"].get("icon", {}).get("value", "🤖"),
                           "status": "ok", "error": "", "source": assembled.get("source", ""),
+                          "internal": bool(assembled["keys"].get("internal", {}).get("value")),
                           "description": assembled["keys"].get("description", {}).get("value", "")},
                 "config": out}
 
@@ -1448,6 +1464,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if agents.find(here, name) is None:
                 raise HTTPException(404, f"找不到 agent <{name}>")
             return {"brief": brief, "config": None, "name": name, "slot": slot, "cwd": here,
+                    "internal": bool(brief.get("internal")),
                     "scenario_limits": agents.scenario_limits()}
         system_cfg = agents.system_config(slot, {k: db.get_setting(k) for k in DEFAULT_SETTINGS})
         # 没勾「定义」的 prompt 行显示系统模板的前段（角色 + <rules>），让人不勾也知道现在是什么。
@@ -1462,6 +1479,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                         for n in (entry.get("notes") or [])
                         if n.startswith(agents.PARENT_NOTE_PREFIX)]
         info.update(name=name, display_name=cfg.get("display_name") or name, slot=slot, cwd=here,
+                    internal=bool(((cfg.get("keys") or {}).get("internal") or {}).get("value")),
                     system_config=system_cfg,
                     computer=computers.binding_view(db, cfg.get("computer")),
                     scenario_limits=agents.scenario_limits(),
@@ -1609,7 +1627,19 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     @api.get("/sessions/{session_id}")
     def get_session(session_id: str, request: Request, shared_links: bool = False):
         out = _session(session_id)
-        out["share_id"] = _share_id_for_session(session_id) if access.panel_token(db, request.headers) else ""
+        share_id = _share_id_for_session(session_id) if access.panel_token(db, request.headers) else ""
+        out["share_id"] = share_id
+        _sid, base, on = _shared_links_ctx(request, shared_links)
+        if on and share_id and base:
+            for t in out["tasks"]:
+                if not t.get("result"):
+                    continue
+                try:
+                    refs = json.loads(t.get("shared_files") or "[]")
+                except (TypeError, ValueError):
+                    refs = []
+                if refs:
+                    t["result"] = _rewrite_result(t["result"], refs, share_id, base)
         return out
 
     @api.get("/sessions/{session_id}/info")
@@ -1944,7 +1974,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.put("/schedules/{schedule_id}")
     def update_schedule(schedule_id: str, body: ScheduleUpdateIn):
-        _a2a_readonly_schedule(schedule_id, body=body)
+        _a2a_readonly_schedule(schedule_id, disable_only=True, body=body)
         row = sched.set_schedule(db, schedule_id, body.enabled, body.prompt)
         if row is None:
             raise HTTPException(404, "schedule not found")
@@ -2090,32 +2120,41 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if body.attachments or shared_files:
                 raise HTTPException(400, "a message with files needs text too")
             raise HTTPException(400, "the message is empty")
-        remote_row = None
-        if session and session["source"] == TEAM_SOURCE:
-            members = team_member_names(db, session_id, db.team_members(session_id, deleted=False))
-            general = next((m for m in members if not m["agent"]), None)
-            mentions = parse_mentions(body.text.strip(), members)
-            target = next((m for m in members if m["agent"] == mentions[0]), None) if mentions else general
-            target_session = db.get_session(target["id"]) if target and target.get("id") else None
-            remote_row = remote_agent.session_remote_agent(db, target_session)
-        else:
-            remote_row = remote_agent.session_remote_agent(db, session)
-        if remote_row is not None:
-            # Remote A2A agents take text only (ADR 0149 §4).
-            if body.attachments or shared_files:
-                raise HTTPException(400, "远程 A2A Agent 会话只收文字，不能发送图片或共享文件")
-            if remote_agent.FILE_REF_RE.search(body.text):
-                raise HTTPException(400, remote_agent.FILE_REF_ERROR)
         base = shared.shared_dir(db, session_id)
-        uploads = []
+        non_team_remote = None
+        if not (session and session["source"] == TEAM_SOURCE):
+            non_team_remote = remote_agent.session_remote_agent(db, session)
+            if non_team_remote is not None:
+                # Remote A2A agents take text only (ADR 0149 §4).
+                if body.attachments or shared_files:
+                    raise HTTPException(400, "远程 A2A Agent 会话只收文字，不能发送图片或共享文件")
+                if remote_agent.FILE_REF_RE.search(body.text):
+                    raise HTTPException(400, remote_agent.FILE_REF_ERROR)
         if shared_files:
             _uploadable_session(session_id)
+        uploads = []
+        if shared_files:
             for rel in shared_files:
                 f = base / str(rel)
                 if not rel or not f.is_file() or not f.resolve().is_relative_to(base.resolve()):
                     raise HTTPException(400, f"共享文件不存在：{rel}")
                 uploads.append({"path": str(rel), "size": f.stat().st_size})
         text = shared.attach_uploaded(body.text.strip(), uploads, base) if uploads else body.text.strip()
+        # The delivered text (with <uploaded_files>) is what TaskManager.send
+        # parses mentions from: validate the delivered member on the same text.
+        remote_row = non_team_remote
+        if session and session["source"] == TEAM_SOURCE:
+            members = team_member_names(db, session_id, db.team_members(session_id, deleted=False))
+            general = next((m for m in members if not m["agent"]), None)
+            mentions = parse_mentions(text, members)
+            target = next((m for m in members if m["agent"] == mentions[0]), None) if mentions else general
+            target_session = db.get_session(target["id"]) if target and target.get("id") else None
+            remote_row = remote_agent.session_remote_agent(db, target_session)
+        if remote_row is not None:
+            if body.attachments or shared_files:
+                raise HTTPException(400, "远程 A2A Agent 会话只收文字，不能发送图片或共享文件")
+            if remote_agent.FILE_REF_RE.search(text):
+                raise HTTPException(400, remote_agent.FILE_REF_ERROR)
         via_panel = body.caller.strip() == "panel" and bool(request.headers.get("origin"))
         if session and session["source"] == TEAM_SOURCE:
             # agent 团队（ADR 0121）：路由、接力与时间线落库都在 TaskManager.send
@@ -2329,11 +2368,11 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         brief["attachments"] = _attachments_out(row.get("attachments"))
         brief["shared_files"] = json.loads(row.get("shared_files") or "[]")
         brief["uploads"] = (json.loads(row.get("meta") or "{}") or {}).get("uploads", [])
-        if share_id and base and brief["result"] and brief["shared_files"]:
-            brief["result"] = _rewrite_result(brief["result"], brief["shared_files"], share_id, base)
         # 成功结果、超限结论和生成的结论都能在收起的轮次下直接看到，状态一律是库里的原状态
         # （ADR 0103）；压缩轮的结果是进展摘要，展开后能看到
         brief["result"] = row["result"] if (row.get("result") and not compact) else None
+        if share_id and base and brief["result"] and brief["shared_files"]:
+            brief["result"] = _rewrite_result(brief["result"], brief["shared_files"], share_id, base)
         brief["switches"] = counts.get("switches", 0)
         # 压缩轮自己的那次压缩不算「这一轮里自动压缩过」
         brief["compactions"] = 0 if compact else counts.get("compactions", 0)
@@ -2392,7 +2431,15 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     @api.get("/fs/recent")
     def recent_dirs():
-        rows = db.all("SELECT cwd, MAX(updated_at) AS t FROM sessions WHERE deleted_at IS NULL GROUP BY cwd ORDER BY t DESC LIMIT 8")
+        # A2A 工作目录不进「最近用过的目录」（spec §3.3）：通用 Agent 任务是
+        # source='a2a'，自定义 Agent 会话是 caller 以 a2a: 开头的对话；远程 A2A
+        # 团队成员的会话目录同理不列。
+        rows = db.all(
+            "SELECT cwd, MAX(updated_at) AS t FROM sessions WHERE deleted_at IS NULL "
+            "AND source != 'a2a' AND NOT (source = 'chat' AND caller LIKE 'a2a:%') "
+            "AND NOT (team_id != '' AND agent != '' AND EXISTS ("
+            "SELECT 1 FROM remote_agents r WHERE lower(r.name) = lower(sessions.agent))) "
+            "GROUP BY cwd ORDER BY t DESC LIMIT 8")
         return [r["cwd"] for r in rows if os.path.isdir(r["cwd"])]
 
     # -- memory (ADR 0054) ---------------------------------------------
@@ -2788,7 +2835,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 last = 0
                 for ev in backlog:
                     last = ev["id"]
-                    ev = _sse_shared(ev, share_id, base)
+                    ev = await _sse_shared(ev, share_id, base)
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                 # Marker after the replay: a subscriber that needs the whole
                 # history on screen at once (the chat hides it behind a
@@ -2802,7 +2849,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
                         continue
-                    ev = _sse_shared(ev, share_id, base)
+                    ev = await _sse_shared(ev, share_id, base)
                     if ev["id"] is None:  # streamed text, not stored
                         yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     elif ev["id"] > last:
@@ -2814,24 +2861,32 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    def _sse_shared(ev: dict, share_id: str, base: str) -> dict:
+    async def _sse_shared(ev: dict, share_id: str, base: str) -> dict:
         if not share_id or not base:
             return ev
         data = ev.get("data")
         if not isinstance(data, dict):
             return ev
-        out = dict(ev)
-        data = dict(data)
         if data.get("status") in FINAL_STATUSES and data.get("result"):
-            task = db.get_task(data.get("task_id") or data.get("id") or "")
+            task = db.get_task(data.get("task_id") or data.get("id") or ev.get("task_id") or "")
             if task:
                 try:
                     refs = json.loads(task.get("shared_files") or "[]")
                 except (TypeError, ValueError):
                     refs = []
-                data["result"] = _rewrite_result(data["result"], refs, share_id, base)
-        out["data"] = data
-        return out
+                if not refs and task.get("session_id"):
+                    # Recognition may still be running when the status event
+                    # arrives: detect now so the live event carries links too.
+                    refs = await asyncio.to_thread(
+                        shared.detect_refs, shared.shared_dir(db, task["session_id"]),
+                        data["result"])
+                if refs:
+                    out = dict(ev)
+                    new_data = dict(data)
+                    new_data["result"] = _rewrite_result(data["result"], refs, share_id, base)
+                    out["data"] = new_data
+                    return out
+        return ev
 
     def _sse_data(payload: dict) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -3706,31 +3761,38 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if row is None:
                 raise HTTPException(400, "session not found")
             settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
+            assembled = None
+            if (row.get("agent") or ""):
+                try:
+                    assembled = state.agent.agent_config(row, settings)
+                except agents.AgentError:
+                    assembled = None
             out = state.agent._preview(row, "chat", settings,
                                        bool(session_options(row).get("system_mcp")),
-                                       bool(session_options(row).get("system")))
+                                       bool(session_options(row).get("system")),
+                                       assembled=assembled)
             return out
         if agent == "main":
             return state.agent.preview_task()
         if not agent:
             raise HTTPException(400, "session or agent is required")
         path = _system_agent_path(agent)
-        if not path.is_file() or agents.find(_agent_cwd(""), agent) is not None:
+        if not path.is_file() or agents.find_system(agent) != str(path):
             raise HTTPException(400, f"agent <{agent}> 找不到或不可发布")
         try:
             definition = agents.parse(path.read_text(encoding="utf-8"), agent)
         except agents.AgentError as e:
             raise HTTPException(400, str(e)) from None
-        keys = definition["keys"]
-        opts = {"project_mcp": False, "system_mcp": False, "skills": False,
-                "system": False, "project_instructions": False, "system_instructions": False,
-                "vision": False, "schedules": False, "bash_bg": True,
-                "memory": bool(keys.get("memory")),
-                "tasks": bool(keys.get("subagents")), "modify_exec": True}
         settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
-        out = state.agent._preview({"source": "chat", "cwd": "{cwd}", "options": json.dumps(opts)},
-                                   "chat", settings, False, False,
-                                   extra=(keys.get("prompt") or ""))
+        try:
+            assembled = agents.assemble(
+                "a2a", definition, "{cwd}", settings,
+                system_prompt=db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT,
+                **state.agent.system_limits())
+        except agents.AgentError as e:
+            raise HTTPException(400, str(e)) from None
+        out = state.agent._preview({"source": "chat", "cwd": "{cwd}", "options": "{}"},
+                                   "chat", settings, False, False, assembled=assembled)
         return out
 
     # -- access tokens ---------------------------------------------------------
@@ -3784,7 +3846,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             panel = True
         if creating and admin and terminal is None:
             terminal = True
-        if creating and panel is True and not any((api, admin, terminal)) and body.computer:
+        explicit_panel = "panel" in getattr(body, "model_fields_set", set())
+        if creating and not explicit_panel and panel is True \
+                and not any((api, admin, terminal)) and body.computer:
             panel = False
         return api, panel, terminal
 
@@ -3818,10 +3882,12 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             return
         if not disable_only:
             raise HTTPException(409, "A2A 会话只读：新建定时任务不可用")
-        if body is not None:
-            raw = body.model_dump(exclude_unset=True)
-            if body.prompt is not None or body.enabled is not True or "enabled" not in raw:
-                raise HTTPException(409, "A2A 会话只读：定时任务只能停用或删除")
+        if body is None:
+            raise HTTPException(409, "A2A 会话只读：定时任务只能停用或删除")
+        raw = body.model_dump(exclude_unset=True)
+        # 只允许 {"enabled": false}（spec §3.4）：启用、改 prompt 或混合请求都 409。
+        if set(raw) != {"enabled"} or raw.get("enabled") is not False:
+            raise HTTPException(409, "A2A 会话只读：定时任务只能停用或删除")
 
     def _admin(request: Request) -> dict:
         """Only an administrator token manages the tokens, the list included
@@ -3844,7 +3910,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         _admin(request)
         api, panel, terminal = _check_token_permissions(body, creating=True)
         out = db.create_token(body.name, api=bool(api), panel=bool(panel),
-                              admin=bool(body.admin), terminal=terminal, computer=body.computer)
+                              admin=bool(body.admin), terminal=terminal, computer=body.computer,
+                              explicit_panel="panel" in body.model_fields_set)
         return {**_token_out(out), "token": out["token"]}
 
     # Async: taking the terminal away drops that token's terminal connections,
@@ -4317,7 +4384,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         return _assistant(state.assistant.receive_event, body)
 
     @api.get("/assistants/webhook/tasks/{task_id}")
-    def assistant_webhook_task(request: Request, task_id: str):
+    def assistant_webhook_task(request: Request, task_id: str, shared_links: bool = False):
         """The pusher pulls its turn's status and result — the service never
         calls out. Only turns of the assistant session, only while on."""
         _webhook_token(request)
@@ -4325,7 +4392,17 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         session = db.get_session(task["session_id"]) if task and task["session_id"] else None
         if task is None or session is None or (session["caller"] or "") != ASSISTANT_CALLER:
             raise HTTPException(404, "no such sentinel turn")
-        return {"task_id": task["id"], "status": task["status"], "result": task["result"],
+        try:
+            refs = json.loads(task.get("shared_files") or "[]")
+        except (TypeError, ValueError):
+            refs = []
+        _sid, base, on = _shared_links_ctx(request, shared_links)
+        share_id = _share_id_for_session(session["id"]) if access.panel_token(db, request.headers) else ""
+        result = task["result"]
+        if on and share_id and base and result and refs:
+            result = _rewrite_result(result, refs, share_id, base)
+        return {"task_id": task["id"], "status": task["status"], "result": result,
+                "shared_files": refs, "share_id": share_id,
                 "error": task["error"], "created_at": task["created_at"], "finished_at": task["finished_at"]}
 
     # -- downstream MCP servers ------------------------------------------------

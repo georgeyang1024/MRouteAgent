@@ -139,6 +139,15 @@ def test_detail_returns_every_key_with_source_and_inactive_marks(client):
     assert client.get("/api/agents/reviewer", params={"slot": "task"}).status_code == 400  # ADR 0133
 
 
+def test_detail_and_brief_mark_internal_agent(client):
+    sys_file(client, "helper", "description: 辅助\na2a: true\ninternal: true\n")
+    out = client.get("/api/agents/helper").json()
+    assert out["internal"] is True and out["brief"]["internal"] is True
+    items = client.get("/api/agents", params={"cwd": str(client.layout["proj"])}).json()["items"]
+    item = next(a for a in items if a["name"] == "helper")
+    assert item["internal"] is True
+
+
 def test_detail_of_prompt_file_agent_reports_error(client):
     sys_file(client, "old", "description: 老写法\nprompt_file: head.md\n")
     r = client.get("/api/agents/old")

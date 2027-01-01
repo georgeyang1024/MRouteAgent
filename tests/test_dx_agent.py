@@ -64,7 +64,11 @@ def test_grep_tool_only_by_literal_allow(tmp_path):
     assert "grep" in handlers
     (tmp_path / "a.txt").write_text("hello world\n", encoding="utf-8")
     import asyncio
-    assert "a.txt:1:hello world" in asyncio.run(handlers["grep"]({"pattern": "hello"}, ctx))
+    emitted = []
+    call = {"id": "c1", "function": {"name": "grep", "arguments": json.dumps({"pattern": "hello"})}}
+    text, _images = asyncio.run(agent._run_call(call, handlers, lambda t, d: emitted.append((t, d))))
+    assert "a.txt:1:hello world" in text
+    assert emitted and emitted[-1][0] == "tool_result" and emitted[-1][1]["is_error"] is False
     # wildcard does not qualify
     assembled_wild = {"keys": {"tools_allow": ["*"], "tools_deny": []},
                       "tools_allow": ["*"], "tools_deny": [],
@@ -73,6 +77,75 @@ def test_grep_tool_only_by_literal_allow(tmp_path):
                                  {}, ctx, assembled=assembled_wild)
     assert "grep" not in handlers2
     s.db.close()
+
+
+async def test_grep_real_turn_through_run_call_and_prompt_snapshot(db, tmp_path, monkeypatch, agent_roots):
+    add_model(db, "m")
+    write_agent(agent_roots, "grepper", "description: grep agent\ntools_allow: [grep]\n")
+    (tmp_path / "a.txt").write_text("hello world\n", encoding="utf-8")
+    fake = FakeLLM({"m": [sse("", tool_calls=[{"name": "grep", "arguments": {"pattern": "hello"}}]),
+                          sse("done")]})
+    agent = Agent(db, Scheduler(db, random.Random(0)), None, fake.client())
+    task = session_task(db, tmp_path, source="chat", mode="chat", agent_name="grepper")
+    events = []
+    assert await agent.run(task, lambda t, d: events.append((t, d))) == "done"
+    tool_results = [d for t, d in events if t == "tool_result"]
+    assert tool_results and tool_results[0]["is_error"] is False
+    assert "a.txt:1:hello world" in tool_results[0]["output"]
+    prompt = fake.requests[0]["messages"][0]["content"]
+    assert prompt.count("Use the grep tool to search file contents.") == 1
+    assert "There is no content-search tool" not in prompt
+    # The stored snapshot keeps the original wording; grep is render-time only.
+    snap = db.get_prompt_snapshot("s1")
+    assert snap is not None
+    version = db.get_system_prompt(snap["prompt_id"])["content"]
+    assert "Use the grep tool" not in version
+    assert "There is no content-search tool" in version
+
+
+def test_session_says_sources_and_exclusions(tmp_path, capsys):
+    from mrouteagent.db import Database
+    d = Database(tmp_path / "data.db")
+    cwd = str(tmp_path)
+
+    def add_session(sid, source="chat", caller="", ext_source=""):
+        d.insert_session(sid, cwd, source, sid, caller=caller, options="{}")
+        if ext_source:
+            d.update_session(sid, ext_source=ext_source)
+
+    def add_task(tid, sid, text, caller="panel", meta=None, mode="chat"):
+        d.insert_task(tid, text, cwd, caller, sid, mode, meta=meta or {})
+
+    add_session("s_panel", caller="panel")
+    add_task("t1", "s_panel", "面板消息", caller="panel", meta={"via": "panel"})
+    add_task("t2", "s_panel", "接口消息", caller="panel")
+    add_task("t3", "s_panel", "TUI消息", caller="tui")
+    add_session("s_asst", caller="assistant")
+    add_task("t4", "s_asst", "值守页面消息", caller="panel", meta={"trigger": "input_task"})
+    add_task("t5", "s_asst", "值守webhook", caller="assistant", meta={"trigger": "input_task"})
+    add_task("t6", "s_asst", "值守巡检", caller="panel", meta={"trigger": "idle_inspection"})
+    add_session("s_int", caller="integration:dingtalk", ext_source="dingtalk")
+    add_task("t7", "s_int", "接入消息", caller="integration:dingtalk")
+    add_task("t8", "s_panel", "定时任务消息", caller="schedule")
+    add_task("t9", "s_panel", "回送消息", caller="delivery")
+    add_task("t10", "s_panel", "压缩轮", caller="panel", mode="compact")
+    add_session("s_task", source="mcp", caller="")
+    add_task("t11", "s_task", "任务书", caller="", mode="task")
+    d.close()
+    cli_main(["session-says", "--data-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    lines = {}
+    for line in out.splitlines():
+        source, rest = line.split("\t", 1)
+        text = rest.split("\t", 1)[1]
+        lines[text] = source
+    assert lines["面板消息"] == "panel"
+    assert lines["接口消息"] == "api"
+    assert lines["TUI消息"] == "tui"
+    assert lines["值守页面消息"] == "sentinel_page"
+    assert lines["接入消息"] == "integration:dingtalk"
+    for excluded in ("值守webhook", "值守巡检", "定时任务消息", "回送消息", "压缩轮", "任务书"):
+        assert excluded not in lines
 
 
 def test_session_says_read_only(tmp_path, capsys):

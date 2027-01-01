@@ -552,6 +552,13 @@ class Database:
         self._migrate()
         run_schema(self._conn, SCHEMA)
         self._conn.execute("CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id, created_at)")
+        # 远程 A2A Agent 名称不分大小写唯一（ADR 0149 §1）；旧库若已有重复行
+        # 无法建索引时保留可用（应用层仍按不区分大小写查重）。
+        try:
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS remote_agents_name_nocase ON remote_agents(name COLLATE NOCASE)")
+        except sqlite3.IntegrityError:
+            log.warning("remote_agents has duplicate names differing only by case; unique index skipped")
         # A settings store from the editable-guidance era (ADR 0110): the
         # section is gone — the lead is fixed text — so the saved section
         # setting goes. The template's {guidance} line stays: it is the
@@ -1074,18 +1081,20 @@ class Database:
     def create_token(self, name: str, api: bool = False, admin: bool = False,
                      terminal: bool | None = None, panel: bool = True,
                      computer: bool = False, external: bool = False,
-                     webhook: bool = False) -> dict:
+                     webhook: bool = False, explicit_panel: bool = False) -> dict:
         """A new token. `terminal` left out follows `admin`; `panel` is on by
         default (ADR 0144–0146). Old names are accepted for callers and folded
-        into `api`."""
+        into `api`. `explicit_panel` marks a caller that named `panel` on
+        purpose: an explicit panel+computer request keeps panel on."""
         value = new_token()
         now = time.time()
         name = name.strip()[:60] or "default"
         terminal = admin if terminal is None else terminal
         api = bool(api or external or webhook)
         # Only `computer` requested: keep the ADR 0130 computer-only lock
-        # (security-a2a-shared-files-design risk 2).
-        if panel is True and not any((api, admin, terminal)) and computer:
+        # (security-a2a-shared-files-design risk 2). An explicit panel request
+        # (ADR 0146) is not flipped off.
+        if panel is True and not explicit_panel and not any((api, admin, terminal)) and computer:
             panel = False
         panel = True if admin else bool(panel)
         terminal = bool(terminal) if panel else False

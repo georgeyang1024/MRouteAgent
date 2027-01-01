@@ -263,6 +263,105 @@ def test_terminal_websocket_requires_panel(state, tmp_path):
             ws.receive_text()
 
 
+async def test_verify_public_url_card_shapes_and_proxy_errors(state, monkeypatch):
+    from mrouteagent import api as api_mod
+    state.db.create_token("api", api=True)
+    url = "http://pub.example"
+    state.db.set_setting("public_url", url)
+    state.db.set_setting("a2a_main", True)
+    card_body = {"kind": "json"}
+
+    async def fake_probe(target):
+        if target.endswith("/shared/-/ping"):
+            return {"ok": True, "status": 200,
+                    "body": json.dumps({"mrouteagent": state.ping_id}).encode()}
+        if target.endswith("/.well-known/agent-card.json"):
+            if card_body.get("kind") == "json":
+                return {"ok": True, "status": 200, "body": json.dumps(card_body["payload"]).encode()}
+            if card_body.get("kind") == "bytes":
+                return {"ok": True, "status": 200, "body": card_body["payload"]}
+            return card_body["response"]
+        return {"ok": False, "reason": "status", "status": 404}
+
+    monkeypatch.setattr(api_mod, "_probe_url", fake_probe)
+    # 1.0 card: the endpoint lives in supportedInterfaces
+    card_body.clear()
+    card_body.update(kind="json", payload={
+        "name": "通用 Agent",
+        "supportedInterfaces": [{"url": f"{url}/a2a/agents/main",
+                                 "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"}]})
+    out = await api_mod._verify_public_url(state, url)
+    assert out["ping"]["ok"] is True and out["card"] == {"ok": True}
+    # snake_case and 0.3 top-level url are accepted too
+    card_body.update(kind="json", payload={"supported_interfaces": [{"url": f"{url}/a2a/agents/main"}]})
+    assert (await api_mod._verify_public_url(state, url))["card"] == {"ok": True}
+    card_body.update(kind="json", payload={"url": f"{url}/a2a/agents/main"})
+    assert (await api_mod._verify_public_url(state, url))["card"] == {"ok": True}
+    # address mismatch / not a card / missing endpoint
+    card_body.update(kind="json", payload={"supportedInterfaces": [{"url": "http://other.example/a2a/agents/main"}]})
+    assert (await api_mod._verify_public_url(state, url))["card"] == {"ok": False, "reason": "card_address"}
+    card_body.update(kind="bytes", payload=b"not json")
+    assert (await api_mod._verify_public_url(state, url))["card"] == {"ok": False, "reason": "not_card"}
+    card_body.update(kind="json", payload={"name": "no endpoint"})
+    assert (await api_mod._verify_public_url(state, url))["card"] == {"ok": False, "reason": "not_card"}
+    # card failure (proxy does not allow the card) does not change the ping result
+    card_body.clear()
+    card_body.update(kind="response", response={"ok": False, "reason": "status", "status": 404})
+    out = await api_mod._verify_public_url(state, url)
+    assert out["ping"]["ok"] is True
+    assert out["card"] == {"ok": False, "reason": "status", "status": 404}
+    # unsaved public_url still reports card_unsaved, with ping passing
+    card_body.clear()
+    card_body.update(kind="json", payload={
+        "supportedInterfaces": [{"url": f"{url}/a2a/agents/main"}]})
+    state.db.set_setting("public_url", "http://saved.example")
+    out = await api_mod._verify_public_url(state, url)
+    assert out["ping"]["ok"] is True and out["card"] == {"ok": False, "reason": "card_unsaved"}
+
+
+async def test_verify_public_url_a2a_main_false_uses_system_custom_agent(state, tmp_path, monkeypatch):
+    from mrouteagent import api as api_mod, agents
+    root = tmp_path / "agents"
+    root.mkdir()
+    monkeypatch.setattr(agents, "SYSTEM_AGENTS_ROOT", str(root))
+    state.db.create_token("api", api=True)
+    state.db.set_setting("a2a_main", False)
+    url = "http://pub.example"
+    state.db.set_setting("public_url", url)
+    seen = []
+
+    async def fake_probe(target):
+        seen.append(target)
+        if target.endswith("/shared/-/ping"):
+            return {"ok": True, "status": 200, "body": json.dumps({"mrouteagent": state.ping_id}).encode()}
+        if target == f"{url}/a2a/agents/helper/.well-known/agent-card.json":
+            return {"ok": True, "status": 200, "body": json.dumps(
+                {"supportedInterfaces": [{"url": f"{url}/a2a/agents/helper"}]}).encode()}
+        return {"ok": False, "reason": "status", "status": 404}
+
+    monkeypatch.setattr(api_mod, "_probe_url", fake_probe)
+    # Nothing published -> card null.
+    out = await api_mod._verify_public_url(state, url)
+    assert out["ping"]["ok"] is True and out["card"] is None
+    (root / "helper.yaml").write_text("description: helper\na2a: true\n", encoding="utf-8")
+    out = await api_mod._verify_public_url(state, url)
+    assert out["card"] == {"ok": True}
+    assert f"{url}/a2a/agents/helper/.well-known/agent-card.json" in seen
+    assert f"{url}/.well-known/agent-card.json" not in seen
+
+
+def test_create_token_explicit_panel_with_computer_stays_panel(state):
+    admin = _make_panel(state)
+    both = admin.post("/api/tokens", json={"name": "both", "panel": True, "computer": True})
+    assert both.status_code == 200
+    body = both.json()
+    assert body["panel"] is True and body["computer"] is True
+    pc = admin.post("/api/tokens", json={"name": "pc", "computer": True}).json()
+    assert pc["panel"] is False and pc["computer"] is True
+    plain = admin.post("/api/tokens", json={"name": "plain"}).json()
+    assert plain["panel"] is True
+
+
 def test_public_url_verify_ping_and_card(state, tmp_path):
     admin = _make_panel(state)
     assert admin.post("/api/settings/public-url/verify", json={"public_url": ""}).status_code == 400

@@ -672,11 +672,20 @@ class AssistantManager:
         self.db.set_setting("assistant_session_id", sid)
         return sid
 
+    def _is_remote_agent(self, name: str) -> bool:
+        if not name:
+            return False
+        from . import remote_agent
+        return remote_agent.resolve_remote(self.db, str(root(self.db)), name) is not None
+
     def _saved_model_choice(self) -> dict:
         # agent 定义了 model 就每轮对齐到它（ADR 0116 §6）；没定义或 pin 失效时
-        # 才用值守设置的选择，和 ADR 0080 一样。
-        chosen = agents.model_fields(self.db, str(self.db.get_setting("assistant_agent") or ""),
-                                     str(root(self.db)))
+        # 才用值守设置的选择，和 ADR 0080 一样。远程 A2A Agent 没有本机模型，
+        # 选它时不修改会话的 model_id/auto_order（spec 0149 §4）。
+        name = str(self.db.get_setting("assistant_agent") or "")
+        if self._is_remote_agent(name):
+            return {}
+        chosen = agents.model_fields(self.db, name, str(root(self.db)))
         if chosen is not None:
             return chosen
         return _model_choice(self.db, int(self.db.get_setting("assistant_model_id") or 0),
@@ -687,16 +696,18 @@ class AssistantManager:
         (ADR 0080): the row may have drifted from the setting (the session
         dialog's own pin, a save that failed midway, a deleted model, a model
         an older version drew once for "random"), and the setting — not the
-        stale row — is what the sentinel page speaks with."""
+        stale row — is what the sentinel page speaks with. A remote agent
+        leaves the model fields untouched (spec 0149 §4)."""
         row = self.db.get_session(sid)
         if row is None:
             return
         name = str(self.db.get_setting("assistant_agent") or "")
-        want = self._saved_model_choice()
+        remote = self._is_remote_agent(name)
+        want = {} if remote else self._saved_model_choice()
         updates: dict = {}
         if (row.get("agent") or "") != name:
             updates["agent"] = name
-        if row["model_id"] != want["model_id"] or row["auto_order"] != want["auto_order"]:
+        if not remote and (row["model_id"] != want["model_id"] or row["auto_order"] != want["auto_order"]):
             updates.update(want)
         if updates:
             self.db.update_session(sid, **updates)

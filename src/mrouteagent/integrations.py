@@ -106,6 +106,10 @@ def session_fields(db: Database) -> dict:
     fields: dict[str, Any] = {"options": json.dumps(out, ensure_ascii=False),
                               # 选中的 agent 记在会话上：Agent.run 据此按接入位置装配每一轮
                               "agent": str(db.get_setting("integration_agent") or "")}
+    # 远程 A2A Agent 会话不改 model_id/auto_order（spec 0149 §4）。
+    from . import remote_agent
+    if fields["agent"] and remote_agent.resolve_remote(db, str(root(db)), fields["agent"]) is not None:
+        return fields
     # agent 定义了 model 时它说了算；没定义（或 pin 失效）继续走接入设置的模型选择
     chosen = agents.model_fields(db, fields["agent"], str(root(db)))
     if chosen is not None:
@@ -221,7 +225,7 @@ class Integrations:
         同步过全部会话，这里再兜住直接改设置的调用方与 agent 文件的改动。改了
         配置来源就让提示词快照失效，下一轮重新合成（ADR 0110/0116）。"""
         fields = session_fields(self.db)
-        want = {key: fields[key] for key in ("agent", "model_id", "auto_order")}
+        want = {key: fields[key] for key in ("agent", "model_id", "auto_order") if key in fields}
         if all(session.get(key) == want[key] for key in want):
             return
         self.db.update_session(session["id"], **want)

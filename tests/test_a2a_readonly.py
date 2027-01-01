@@ -83,6 +83,25 @@ def test_custom_agent_session_binding_and_panel_readonly(a2a_state):
     assert c.post(f"/api/sessions/{sid}/restore", headers=panel).status_code == 200
 
 
+def test_a2a_schedule_put_only_allows_disable(a2a_state):
+    s, tok, agent_file = a2a_state
+    c = TestClient(create_app(s))
+    assert _send_custom(c, tok["token"], message_id="sched1", context_id="ctx-s").status_code == 200
+    sid = s.db.one("SELECT id FROM sessions WHERE source = 'chat' AND caller LIKE 'a2a:%'")["id"]
+    from mrouteagent import schedules as sched
+    row = sched.create_schedule(s.db, sid, "ping", "cron", cron="0 9 * * *")
+    panel = {"Authorization": f"Bearer {s.db.new_default_token}"}
+    # enable or changing the prompt is refused; only {"enabled": false} is allowed
+    assert c.put(f"/api/schedules/{row['id']}", json={"enabled": True}, headers=panel).status_code == 409
+    assert c.put(f"/api/schedules/{row['id']}", json={"prompt": "changed"}, headers=panel).status_code == 409
+    assert c.put(f"/api/schedules/{row['id']}", json={"enabled": False, "prompt": "x"},
+                 headers=panel).status_code == 409
+    assert c.put(f"/api/schedules/{row['id']}", json={"enabled": False}, headers=panel).status_code == 200
+    assert sched.get_schedule(s.db, row["id"])["enabled"] == 0
+    assert c.put(f"/api/schedules/{row['id']}", json={"enabled": True}, headers=panel).status_code == 409
+    assert c.delete(f"/api/schedules/{row['id']}", headers=panel).status_code == 200
+
+
 def test_a2a_panel_agents_and_in_place_yaml_toggle(a2a_state):
     s, tok, agent_file = a2a_state
     c = TestClient(create_app(s))
@@ -104,3 +123,28 @@ def test_a2a_panel_agents_and_in_place_yaml_toggle(a2a_state):
     # prompt preview does not include share_id
     p = c.get("/api/a2a/prompt-preview", params={"agent": "main"}).json()
     assert "system_prompt" in p and "share_id" not in json.dumps(p)
+
+
+def test_a2a_prompt_preview_applies_fixed_off_switches(a2a_state):
+    s, tok, agent_file = a2a_state
+    for key in ("default_session_mcp", "default_session_system_mcp", "default_session_skills",
+                "default_session_system", "default_session_schedules", "default_session_tasks",
+                "default_session_project_instructions", "default_session_system_instructions",
+                "default_session_memory"):
+        s.db.set_setting(key, True)
+    c = TestClient(create_app(s))
+    p = c.get("/api/a2a/prompt-preview", params={"agent": "helper"}).json()
+    tools = json.loads(p["tools"])
+    names = [t["function"]["name"] for t in tools]
+    assert not any(n.startswith(("schedule_", "memory_")) for n in names)
+    assert "load_skill" not in names
+    assert "mcp__mrouteagent__submit_tasks" not in names and "exec_run_then" not in names
+    prompt = p["system_prompt"]
+    assert "<memory>" not in prompt and "<parallel_tasks>" not in prompt
+    # The session preview of a live A2A conversation uses the same a2a slot.
+    assert _send_custom(c, tok["token"], message_id="pv1", context_id="ctx-pv").status_code == 200
+    sid = s.db.one("SELECT id FROM sessions WHERE source = 'chat' AND caller LIKE 'a2a:%'")["id"]
+    p2 = c.get("/api/a2a/prompt-preview", params={"session": sid}).json()
+    names2 = [t["function"]["name"] for t in json.loads(p2["tools"])]
+    assert "memory_search" not in names2 and "load_skill" not in names2
+    assert "schedule_create" not in names2

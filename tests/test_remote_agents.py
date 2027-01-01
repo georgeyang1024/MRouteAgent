@@ -428,7 +428,9 @@ def test_remote_crud_and_token_never_echoed(client):
         "name": "alpha", "kind": "remote", "source": "remote", "display_name": "alpha",
         "icon": "🤖", "description": "d",
         "brief": {"name": "alpha", "display_name": "alpha", "icon": "🤖", "description": "d",
-                  "status": "ok", "error": "", "source": "remote", "computer": None},
+                  "status": "ok", "error": "", "source": "remote", "computer": None,
+                  "remote": {"url": "https://example.com/a2a/agents/alpha", "protocol": "1.0",
+                             "has_token": True}},
         "remote": {"url": "https://example.com/a2a/agents/alpha", "protocol": "1.0", "has_token": True},
         "model": None, "computer": None, "parent": "", "config": None, "keys": {},
         "note": "远程 A2A Agent 没有本地定义；在自定义 Agent 页编辑远程记录",
@@ -468,6 +470,12 @@ def test_remote_crud_and_token_never_echoed(client):
     assert create_remote(client, name="l4", token="x" * 513).status_code == 400
     assert create_remote(client, name="l5", protocol="2.0").status_code == 400
     assert create_remote(client, name="l6", protocol="").status_code == 400
+    for bad_token in ("bad\ntoken", "bad\r\ntoken", " leading", "trailing ", "bad\x01token"):
+        r = create_remote(client, name="ltok", token=bad_token)
+        assert r.status_code == 400, bad_token
+    # L-05: the brief carries the remote summary so the session chip can show the URL
+    assert client.get("/api/agents/alpha").json()["brief"]["remote"]["url"] == \
+        "https://example.com/a2a/agents/alpha"
 
     # delete and missing behaviour
     assert client.delete("/api/agents/remote/alpha").json() == {"ok": True}
@@ -1110,6 +1118,27 @@ def test_remote_session_restrictions_and_team_delivery_rules(client):
         assert local_task["status"] == "succeeded" and local_task["result"] == "local answer"
 
 
+def test_team_uploaded_filename_mention_cannot_bypass_remote_member_restriction(client):
+    mock = MockRemote("1.0")
+    with serve(mock.build) as (base, _app):
+        assert create_remote(client, name="rem2", url=base, protocol="1.0").status_code == 200
+        write_agent(client.layout["proj"] / ".agents" / "agents", "loc2")
+        team = client.post("/api/sessions", json={"cwd": str(client.layout["proj"]), "team": True})
+        assert team.status_code == 200, team.text
+        gid = team.json()["id"]
+        up = client.post(f"/api/sessions/{gid}/shared-files",
+                         files={"file": ("@rem2", b"data", "text/plain")})
+        assert up.status_code == 200, up.text
+        rel = up.json()["path"]
+        # The "<uploaded_files>" line names @rem2; the delivered member is the remote
+        # member, so shared files are refused (400) and nothing is sent to it.
+        r = client.post(f"/api/sessions/{gid}/messages",
+                        json={"text": "请看附件", "shared_files": [rel]})
+        assert r.status_code == 400, r.text
+        assert "远程" in r.json()["detail"]
+        assert mock.sends == 0
+
+
 def test_switch_remote_and_team_creation_keep_model_fields(client):
     model_id = client.state.db.one("SELECT id FROM models ORDER BY id LIMIT 1")["id"]
     with serve(MockRemote("1.0").build) as (base, _app):
@@ -1154,6 +1183,53 @@ def test_switch_remote_and_team_creation_keep_model_fields(client):
         remote_member = next(m for m in members if m["agent"] == "rmod")
         member_row = client.state.db.get_session(remote_member["session_id"])
         assert member_row["model_id"] is None and member_row["auto_order"] is None
+
+
+def test_remote_agent_leaves_assistant_and_integration_model_fields_alone(client):
+    mid = client.state.db.one("SELECT id FROM models ORDER BY id LIMIT 1")["id"]
+    assert create_remote(client, name="rmodelkeep", url="http://127.0.0.1:9/rmodelkeep",
+                         protocol="1.0").status_code == 200
+    s = client.state
+    sid = s.assistant.ensure_session()
+    s.db.update_session(sid, model_id=mid, auto_order=None)
+    r = client.put("/api/assistant", json={"assistant_agent": "rmodelkeep"})
+    assert r.status_code == 200, r.text
+    row = s.db.get_session(sid)
+    assert row["agent"] == "rmodelkeep" and row["model_id"] == mid and row["auto_order"] is None
+    # A brand-new resident session created while a remote agent is selected gets no
+    # model fields applied either.
+    s.db.delete_setting("assistant_session_id")
+    sid_new = s.assistant.ensure_session()
+    new_row = s.db.get_session(sid_new)
+    assert new_row["agent"] == "rmodelkeep"
+    assert new_row["model_id"] is None and new_row["auto_order"] is None
+    s.db.insert_session("s_int", str(client.layout["proj"]), "chat", "接入",
+                        caller="integration:dingtalk")
+    s.db.update_session("s_int", ext_source="dingtalk", model_id=mid, auto_order=None)
+    r = client.put("/api/settings", json={"integration_agent": "rmodelkeep"})
+    assert r.status_code == 200, r.text
+    row = s.db.get_session("s_int")
+    assert row["agent"] == "rmodelkeep" and row["model_id"] == mid and row["auto_order"] is None
+
+
+def test_remote_session_info_short_circuits_prompt_composition(client):
+    assert create_remote(client, name="rdesc", url="http://127.0.0.1:9/rdesc",
+                         protocol="1.0").status_code == 200
+    sess = new_remote_session(client, "rdesc")
+    info = client.get(f"/api/sessions/{sess['id']}/info").json()
+    assert info["remote"] is True
+    assert info["system_prompt"] == "" and info["tools"] == []
+    assert info["agent"]["brief"]["source"] == "remote" and info["agent"]["config"] is None
+
+
+def test_remote_agents_name_unique_nocase_at_db_level(client):
+    import sqlite3
+    db = client.state.db
+    idx = db.one("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'remote_agents_name_nocase'")
+    assert idx is not None
+    db.create_remote_agent("DupCase", "http://127.0.0.1:9", "1.0")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.create_remote_agent("dupcase", "http://127.0.0.1:9", "1.0")
 
 
 def test_agents_module_recognizes_remote_agents(client):

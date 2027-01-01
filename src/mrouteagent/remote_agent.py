@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import socket
+import sqlite3
 import ssl
 import time
 import uuid
@@ -163,6 +164,10 @@ def _clean_token(value: Any) -> str:
         raise RemoteAgentError("令牌必须是字符串")
     if len(value) > MAX_TOKEN_CHARS:
         raise RemoteAgentError(f"令牌最多 {MAX_TOKEN_CHARS} 个字符")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
+        raise RemoteAgentError("令牌不能包含控制字符或换行")
+    if value != value.strip():
+        raise RemoteAgentError("令牌不能有首尾空白")
     return value
 
 
@@ -243,6 +248,7 @@ def brief(row: dict) -> dict:
         "error": "",
         "source": "remote",
         "computer": None,
+        "remote": remote_summary(row),
     }
 
 
@@ -313,7 +319,10 @@ def create_remote(db, name: str, url: str, protocol: str, token: str = "",
     display_name = _clean_display_name(display_name, name)
     icon = _clean_icon(icon)
     description = _clean_description(description)
-    return public_remote(db.create_remote_agent(name, url, protocol, token, display_name, description, icon))
+    try:
+        return public_remote(db.create_remote_agent(name, url, protocol, token, display_name, description, icon))
+    except sqlite3.IntegrityError:
+        raise RemoteAgentError(f"agent <{name}> 已存在") from None
 
 
 def update_remote(db, name: str, fields: dict[str, Any] | None = None,
