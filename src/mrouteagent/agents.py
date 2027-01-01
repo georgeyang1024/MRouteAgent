@@ -32,8 +32,25 @@ from .defaults import (ASSISTANT_COMPACTION_THRESHOLD, COMPACTION_THRESHOLD_MAX,
                        DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT)
 
 SLOTS = ("chat", "integration", "assistant")
-SLOT_PAGES = {"chat": "对话设置", "integration": "接入设置", "assistant": "值守设置"}
-SLOT_NAMES = {"chat": "对话", "integration": "接入", "assistant": "值守"}
+# Internal position for custom A2A conversations (spec §3.5): not a panel
+# selectable slot; only Agent._selected_agent asks for it.
+A2A_SLOT = "a2a"
+ALL_SLOTS = (*SLOTS, A2A_SLOT)
+SLOT_PAGES = {"chat": "对话设置", "integration": "接入设置", "assistant": "值守设置",
+              A2A_SLOT: "A2A 对话"}
+SLOT_NAMES = {"chat": "对话", "integration": "接入", "assistant": "值守", A2A_SLOT: "A2A"}
+# 自定义 A2A 会话固定关掉的开关（spec §3.5）：YAML 写了也钳制为关（视觉、定时、
+# 项目配置、说明文件与技能）；memory/subagents 默认关、YAML 明写可开。
+A2A_FIXED_OFF = ("project_mcp", "skills", "project_instructions", "system_instructions",
+                 "vision", "schedules")
+A2A_CLAMP_REASONS = {
+    "project_mcp": "A2A 会话不加载项目 MCP",
+    "skills": "A2A 会话不加载项目技能",
+    "project_instructions": "A2A 会话不加载项目说明文件",
+    "system_instructions": "A2A 会话不加载说明文件",
+    "vision": "A2A 会话不处理图片",
+    "schedules": "A2A 会话没有定时任务与回送工具",
+}
 # 场景钳制（2026-12-12；2026-12-21 随任务位置取消只剩两项）：agent 只有一套定义，
 # 但有些 key 在某些场景里用不上，装配时强制关掉；agent 定义了的项标成不生效并给出警告。
 SCENARIO_CLAMPS = {
@@ -114,6 +131,19 @@ def find(cwd: str, name: str, system_dir: str | None = None) -> str | None:
             file = os.path.join(directory, name + suffix)
             if os.path.isfile(file):
                 return file
+    return None
+
+
+def find_system(name: str, system_dir: str | None = None) -> str | None:
+    """Only the system directory (published A2A agents never resolve a project
+    copy of the same name; spec §3.3/ADR 0142 §4)."""
+    if name_problem(name):
+        return None
+    directory = str(system_dir if system_dir is not None else system_agents_dir())
+    for suffix in SUFFIXES:
+        file = os.path.join(directory, name + suffix)
+        if os.path.isfile(file):
+            return file
     return None
 
 
@@ -344,6 +374,9 @@ def resolve_tree(items: list[dict]) -> list[dict]:
         else:
             effective[name] = item
     for name, item in effective.items():
+        if (item.get("source") or "") == "remote" or item.get("kind") == "remote":
+            item["parent"] = ""  # 远程 A2A 永远是一级叶子（与前端一致）
+            continue
         parent = item["parent"]
         if not parent:
             continue
@@ -353,6 +386,10 @@ def resolve_tree(items: list[dict]) -> list[dict]:
         elif parent not in effective:
             item["parent"] = ""
             item["notes"].append(PARENT_NOTE_PREFIX + f"上级 <{parent}> 不存在，按一级显示")
+        elif (effective[parent].get("source") or "") == "remote" \
+                or effective[parent].get("kind") == "remote":
+            # 本地 Agent 不挂到远程 A2A 名下（前端对远程父级不建立层级）。
+            item["parent"] = ""
     state: dict[str, int] = {}
     for start in list(effective):
         if state.get(start) == 2:
@@ -380,7 +417,15 @@ def resolve_tree(items: list[dict]) -> list[dict]:
             children[parent].append(item)
         else:
             roots.append(item)
-    roots.sort(key=lambda it: (0 if (it.get("source") or "") == "project" else 1, it.get("name") or ""))
+    def _root_rank(it: dict) -> int:
+        source = it.get("source") or ""
+        if source == "project":
+            return 0
+        if source == "remote" or it.get("kind") == "remote":
+            return 2
+        return 1
+
+    roots.sort(key=lambda it: (_root_rank(it), it.get("name") or ""))
     ordered: list[dict] = []
 
     def visit(item: dict) -> None:
@@ -528,6 +573,19 @@ def system_config(slot: str, settings: dict) -> dict:
         return {"page": SLOT_PAGES[slot], "switches": switches, "model": model, "computer": "",
                 "max_steps": ASSISTANT_MAX_STEPS, "timeout_s": 0,
                 "compaction_threshold": ASSISTANT_COMPACTION_THRESHOLD}
+    if slot == A2A_SLOT:
+        # 自定义 A2A 会话（spec §3.5）：沿用对话设置的限额与开关，但项目配置、
+        # 说明文件、技能、图片、定时任务与记忆/任务工具默认全关。可执行的本地
+        # 工具（modify_exec/bash_bg）与生成开关按对话设置走；YAML 可明写其它项。
+        switches = {key: bool(s.get(sk, DEFAULT_SETTINGS.get(sk))) for key, sk in _CHAT_SWITCHES.items()}
+        switches.update(project_mcp=False, system_mcp=False, skills=False, system=False,
+                        project_instructions=False, system_instructions=False,
+                        vision=False, schedules=False, memory=False, subagents=False, tasks=False)
+        return {"page": SLOT_PAGES[slot], "switches": switches,
+                "model": {"sort": str(s.get("model_sort_chat", DEFAULT_SETTINGS["model_sort_chat"]))},
+                "computer": "",
+                "max_steps": _int(s, "max_steps_chat"), "timeout_s": _int(s, "chat_timeout_s"),
+                "compaction_threshold": _fraction(s, "compaction_threshold_chat")}
     raise ValueError(f"未知位置 {slot!r}（可选：{'/'.join(SLOTS)}）")
 
 
@@ -655,7 +713,7 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
     keys 逐项 {value, source, active, note?}，switches / model / max_steps /
     timeout_s / compaction_threshold / prompt / agent_skills 是接线用的平铺值，
     warnings 是「有提示」（不失败）。"""
-    if slot not in SLOTS:
+    if slot not in ALL_SLOTS:
         raise ValueError(f"未知位置 {slot!r}（可选：{'/'.join(SLOTS)}）")
     keys = definition["keys"]
     syscfg = system_config(slot, settings)
@@ -738,8 +796,18 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
             entry["active"] = False
             warnings.append(f"{key} 定义了但{SLOT_NAMES[slot]}场景不适用"
                             f"（{SCENARIO_CLAMP_REASONS[key]}），已钳制为关闭")
+    if slot == A2A_SLOT:
+        # 固定关（spec §3.5）：YAML 写了也钳制为关（项目 MCP/Skills/说明文件、
+        # 图片、定时任务）。YAML 明写的其它开关（如 memory/subagents）已生效。
+        for key in A2A_FIXED_OFF:
+            switches[key] = False
+            entry = out["keys"].get(key)
+            if entry and entry["source"] == "agent" and entry["value"]:
+                entry["active"] = False
+                warnings.append(f"{key} 定义了但 A2A 场景不适用"
+                                f"（{A2A_CLAMP_REASONS[key]}），已钳制为关闭")
     switches["tasks"] = switches["subagents"]  # 委派能力只由 subagents 决定（ADR 0116）
-    switches["skills_full"] = "skills" in keys  # 定义了 skills：全文进提示词，没有 load_skill
+    switches["skills_full"] = "skills" in keys and slot != A2A_SLOT  # 定义了 skills：全文进提示词，没有 load_skill
     switches["skill_tool"] = not switches["skills_full"]
     switches["send_message"] = bool(outbound) if slot == "assistant" else False
     out["switches"] = switches
@@ -757,9 +825,15 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
     off = settings.get("system_skills_off")
     off = off if isinstance(off, list) else []
     if "skills" in keys:
-        section, statuses = skills_section(cwd, keys["skills"], system_off=off, system_dir=skills_dir)
-        out["agent_skills"], out["skill_files"] = section, statuses
-        warnings += [f"Skill <{s['name']}> {s['reason']}" for s in statuses if not s["ok"]]
+        if slot == A2A_SLOT:
+            entry = out["keys"].get("skills")
+            if entry:
+                entry["active"] = False
+            warnings.append("skills 定义了但 A2A 场景不适用（A2A 会话不加载项目技能），已忽略")
+        else:
+            section, statuses = skills_section(cwd, keys["skills"], system_off=off, system_dir=skills_dir)
+            out["agent_skills"], out["skill_files"] = section, statuses
+            warnings += [f"Skill <{s['name']}> {s['reason']}" for s in statuses if not s["ok"]]
 
     # 系统 MCP 上限收口：停用的系统服务器跳过（项目的不受约束）。
     if "mcp" in keys:
@@ -769,7 +843,7 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
         # agent 定义了 mcp 且列了能解析的项目服务器：这一轮允许读该仓库的
         # .mcp.json（ADR 0035 的 keyed 例外；没列项目服务器就不开，不会替
         # agent 启动它没点名的命令）。
-        if any(s["ok"] and s["source"] == "project" for s in statuses):
+        if slot != A2A_SLOT and any(s["ok"] and s["source"] == "project" for s in statuses):
             switches["project_mcp"] = True
 
     out["tools_allow"] = keys.get("tools_allow", [])
@@ -795,12 +869,12 @@ def resolve(slot: str, name: str, cwd: str, settings: dict, *, system_dir: str |
     """给一个位置、agent 名、工作目录 → 一轮的完整装配参数（见 assemble）。
     agent 找不到、名字不合规或文件有误抛 AgentError；「找不到」的报错里列出
     该目录下可用的 agent（委派整批拒收用同一条消息）。"""
-    if slot not in SLOTS:
+    if slot not in ALL_SLOTS:
         raise ValueError(f"未知位置 {slot!r}（可选：{'/'.join(SLOTS)}）")
     problem = name_problem(name)
     if problem:
         raise AgentError(f"agent <{name}> 不合规：{problem}")
-    path = find(cwd, name, system_dir)
+    path = find_system(name, system_dir) if slot == A2A_SLOT else find(cwd, name, system_dir)
     if path is None:
         names = [a["name"] for a in available(cwd, system_dir)]
         hint = f"；可用的 agent：{', '.join(names)}" if names else "（该目录与系统目录都没有可用的 agent）"

@@ -23,7 +23,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Match, Route
 
-from . import access, agents
+from . import access, agents, shared
 from .auth import extract_token
 
 log = logging.getLogger(__name__)
@@ -113,6 +113,17 @@ def rpc_url_for(base: str, name: str) -> str:
     return f"{base}/a2a/agents/{quote(name, safe='')}"
 
 
+def _system_definition(name: str) -> dict | None:
+    """A published custom agent's definition: system directory only (ADR 0142 §4)."""
+    path = agents.find_system(name)
+    if not path:
+        return None
+    try:
+        return agents.load(path, name)
+    except agents.AgentError:
+        return None
+
+
 def build_card(state, name: str, request: Request | None = None):
     """Build the SDK AgentCard for a published agent."""
     sdk = _sdk()
@@ -126,18 +137,23 @@ def build_card(state, name: str, request: Request | None = None):
                                     description="Run AgentTasks on the user's machine",
                                     tags=["general"])]
     else:
-        definition = agents.load(str(Path(agents.system_agents_dir()) / (name + ".yaml")), name)
+        definition = _system_definition(name) or {"keys": {}}
         names = definition["keys"].get("skills") or []
         skills = [sdk["AgentSkill"](id=str(s), name=str(s),
                                     description=str(s), tags=["agent"]) for s in names] \
             or [sdk["AgentSkill"](id=name, name=item["display_name"],
                                   description=item["description"], tags=["agent"])]
+    interfaces = [
+        sdk["AgentInterface"](url=rpc_url, protocol_binding="HTTP+JSON",
+                              protocol_version=sdk["PROTOCOL_VERSION_1_0"]),
+        sdk["AgentInterface"](url=rpc_url, protocol_binding="JSONRPC",
+                              protocol_version=sdk["PROTOCOL_VERSION_1_0"]),
+    ]
     return sdk["AgentCard"](
         name=item["display_name"],
         description=item["description"],
         version="1.0",
-        supported_interfaces=[sdk["AgentInterface"](
-            url=rpc_url, protocol_binding="HTTP+JSON", protocol_version=sdk["PROTOCOL_VERSION_1_0"])],
+        supported_interfaces=interfaces,
         capabilities=sdk["AgentCapabilities"](streaming=False, push_notifications=False),
         default_input_modes=["text/plain", A2A_JSON],
         default_output_modes=["text/plain", A2A_JSON],
@@ -145,26 +161,50 @@ def build_card(state, name: str, request: Request | None = None):
     )
 
 
+_GRPC_STATUS = {400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED",
+                404: "NOT_FOUND"}
+
+
 def _error(status: int, code: str, message: str) -> JSONResponse:
+    """Simple JSON error for the token-free card/catalog endpoints."""
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
 
 
-def _gate(request: Request, state, name: str | None = None) -> JSONResponse | dict:
-    """Auth/version order mandated by spec §3.2, ahead of the SDK."""
+def _a2a_error(status: int, reason: str, message: str, *, rpc: bool = False) -> JSONResponse:
+    """Task-interface error in the shape spec §3.2/§3.2a pins for each binding."""
+    if rpc:
+        return JSONResponse({"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32000, "message": message,
+                                       "data": {"code": reason}}}, status_code=status)
+    return JSONResponse({
+        "error": {
+            "code": status,
+            "status": _GRPC_STATUS.get(status, "UNKNOWN"),
+            "message": message,
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                         "reason": reason, "domain": "a2a-protocol.org", "metadata": {}}],
+        }}, status_code=status)
+
+
+def _gate(request: Request, state, name: str | None = None, *, rpc: bool = False) -> JSONResponse | dict:
+    """Auth/version order mandated by spec §3.2: 404 all-off -> 401 -> 403 ->
+    version -> 404 agent, ahead of the SDK. Both bindings get the same status
+    and reason code, wrapped in the shape that binding expects."""
     db = state.db
     if not access.api_enabled(db):
-        return _error(404, "NOT_FOUND", "A2A is not available")
-    version = request.headers.get("A2A-Version") or request.query_params.get("A2A-Version")
-    if version is not None and version != A2A_VERSION:
-        return _error(400, "VERSION_NOT_SUPPORTED",
-                      f"A2A version '{version}' is not supported; expected '{A2A_VERSION}'")
+        return _a2a_error(404, "NOT_FOUND", "A2A is not available", rpc=rpc)
     row = db.find_token(extract_token(request.headers))
     if row is None:
-        return _error(401, "UNAUTHENTICATED", "missing or invalid access token")
+        return _a2a_error(401, "UNAUTHENTICATED", "missing or invalid access token", rpc=rpc)
     if not access.has_api(row):
-        return _error(403, "A2A_NOT_ALLOWED", "this access token may not use A2A")
+        return _a2a_error(403, "A2A_NOT_ALLOWED", "this access token may not use A2A", rpc=rpc)
+    version = request.headers.get("A2A-Version") or request.query_params.get("A2A-Version")
+    if version != A2A_VERSION:
+        return _a2a_error(400, "VERSION_NOT_SUPPORTED",
+                          f"A2A version '{version or ''}' is not supported; expected '{A2A_VERSION}'",
+                          rpc=rpc)
     if name is not None and name not in {a["name"] for a in published_agents(state)}:
-        return _error(404, "AGENT_NOT_FOUND", "agent not found")
+        return _a2a_error(404, "AGENT_NOT_FOUND", "agent not found", rpc=rpc)
     db.touch_token(row["id"])
     return row
 
@@ -214,7 +254,26 @@ def _clean_failure(error: str | None) -> str:
     return re.sub(r"https?://\S+", "", text).strip()[:300]
 
 
-def _sdk_task(state, receipt: str, row: dict, context_id: str = ""):
+def _with_shared_links(state, task: dict, text: str, base: str) -> str:
+    """A2A results always carry full shared links (spec §4.6): the host is
+    public_url when set, else the request address; no base keeps plain text."""
+    if not text or not base:
+        return text
+    try:
+        refs = json.loads(task.get("shared_files") or "[]")
+    except (TypeError, ValueError):
+        refs = []
+    session_id = task.get("session_id") or ""
+    if not refs or not session_id:
+        return text
+    row = state.db.one("SELECT share_id FROM sessions WHERE id = ?", (session_id,))
+    share_id = (row or {}).get("share_id") or ""
+    if not share_id:
+        share_id = shared.ensure_share_id(state.db, session_id)
+    return shared.rewrite_links(text, refs, share_id, base) if share_id else text
+
+
+def _sdk_task(state, receipt: str, row: dict, context_id: str = "", *, base: str = ""):
     """Translate a TaskManager row into the SDK Task for get/cancel."""
     sdk = _sdk()
     task = _own_task(state, receipt, row)
@@ -224,7 +283,11 @@ def _sdk_task(state, receipt: str, row: dict, context_id: str = ""):
     meta = _task_meta(task)
     if status == "succeeded":
         state_enum = sdk["TaskState"].TASK_STATE_COMPLETED
-        text = task.get("result") or ""
+        text = _with_shared_links(state, task, task.get("result") or "", base)
+    elif status == "over_limit" and task.get("result"):
+        # over_limit with a conclusion maps to COMPLETED with partial metadata (spec §3.3).
+        state_enum = sdk["TaskState"].TASK_STATE_COMPLETED
+        text = _with_shared_links(state, task, task.get("result") or "", base)
     elif status == "cancelled":
         state_enum = sdk["TaskState"].TASK_STATE_CANCELED
         text = _clean_failure(task.get("error"))
@@ -276,6 +339,15 @@ class _ContextBuilder:
         ctx.user = _TokenUser(self.token["id"])
         ctx.state["a2a_token_id"] = self.token["id"]
         ctx.state["a2a_token_name"] = self.token["name"]
+        version = request.headers.get("A2A-Version") or request.query_params.get("A2A-Version")
+        headers = ctx.state.get("headers")
+        if version and isinstance(headers, dict) \
+                and "a2a-version" not in headers and "A2A-Version" not in headers:
+            # The SDK's version validator reads the header only: mirror the
+            # accepted query-parameter form so both bindings agree (spec §3.1).
+            headers["A2A-Version"] = version
+        if request.scope.get("a2a_message_send"):
+            ctx.state["a2a_message_send"] = True
         return ctx
 
 
@@ -313,9 +385,11 @@ class _MappingStore:
     """Maps SDK-generated A2A task ids onto the service's TaskManager receipts,
     scoped strictly to one token."""
 
-    def __init__(self, state, token: dict):
+    def __init__(self, state, token: dict, agent: str = "", base: str = ""):
         self.state = state
         self.token = token
+        self.agent = agent
+        self.base = base
         self._map: dict[str, str] = {}
         self._initial = None
 
@@ -334,13 +408,17 @@ class _MappingStore:
         task = _own_task(self.state, receipt, self.token)
         if task is None:
             return None
-        # GetTask/CancelTask have no messageId, so `_initial` is never set on
-        # their handler. A replayed SendMessage (messageId present) binds the
-        # original receipt explicitly before returning a terminal task.
-        if context is not None and getattr(context, "message", None) is not None \
-                and self.receipt(task_id) is None:
-            return None
-        return _sdk_task(self.state, receipt, self.token, _task_meta(task).get("a2a_context_id", ""))
+        # A SendMessage that names an existing taskId: custom agents reject
+        # appending outright (spec §3.3); the general agent's task is handed to
+        # the SDK/executor, which refuses terminal tasks and appends the rest.
+        cstate = getattr(context, "state", None) or {}
+        if cstate.get("a2a_message_send") and self.receipt(task_id) is None \
+                and self.agent and self.agent != "main":
+            raise _sdk()["UnsupportedOperationError"](
+                message="custom agents do not support appending messages")
+        await self.state.tasks.ensure_shared_files(receipt)
+        return _sdk_task(self.state, receipt, self.token, _task_meta(task).get("a2a_context_id", ""),
+                         base=self.base)
 
     async def save(self, task, context):
         """Keep only a fresh per-request protocol task before the executor enqueues
@@ -353,6 +431,88 @@ class _MappingStore:
 
     async def list(self, params, context):
         return _sdk()["ListTasksResponse"]()
+
+
+def _a2a_model_choice(state, definition: dict) -> tuple[dict, str]:
+    """The session's model fields and YAML stamp for a new A2A custom session
+    (spec §3.5): pin/order as configured, `auto: random` drawn once now and
+    pinned; nothing available for random fails before any session exists."""
+    model = (definition.get("keys") or {}).get("model")
+    stamp = json.dumps(model, ensure_ascii=False, sort_keys=True) if model else ""
+    out = {"model_id": None, "auto_order": None}
+    if model:
+        if "pin" in model:
+            label = str(model["pin"]).strip()
+            row = state.db.one("SELECT m.id, m.enabled, p.enabled AS provider_enabled FROM models m "
+                               "JOIN providers p ON p.id = m.provider_id "
+                               "WHERE p.name || '/' || m.model = ?", (label,))
+            if row is not None and row["enabled"] and row["provider_enabled"]:
+                out = {"model_id": int(row["id"]), "auto_order": None}
+        elif "auto" in model:
+            order = str(model["auto"]).strip()
+            if order == "random":
+                drawn = state.scheduler.draw()
+                if drawn is None:
+                    raise RuntimeError("No model is available: none configured, or all are disabled or cooling down.")
+                out = {"model_id": int(drawn["id"]), "auto_order": None}
+            elif order in state.scheduler.SORT_ORDERS:
+                out = {"model_id": None, "auto_order": order}
+    return out, stamp
+
+
+def _find_bound_session(db, token_id: int, caller: str, agent: str, context_id: str) -> str | None:
+    """Bound session key `(token_id, agent, contextId)` (spec §3.3): marker in
+    sessions.options for new rows, recent task meta as fallback for old ones;
+    an empty contextId always starts a new session."""
+    if not context_id:
+        return None
+    rows = db.all(
+        "SELECT id, options FROM sessions WHERE source = 'chat' AND caller = ? AND agent = ? "
+        "AND deleted_at IS NULL AND options LIKE '%\"a2a_context_id\"%' "
+        "ORDER BY updated_at DESC LIMIT 50", (caller, agent))
+    for r in rows:
+        try:
+            opts = json.loads(r.get("options") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(opts, dict) and opts.get("a2a_context_id") == context_id:
+            return r["id"]
+    # Old sessions created before the marker lived in options: look at recent
+    # task meta for the same token/agent/context and confirm the session.
+    rows = db.all("SELECT session_id, meta FROM tasks WHERE meta LIKE ? ORDER BY created_at DESC LIMIT 200",
+                  ('%"a2a_context_id"%',))
+    for r in rows:
+        m = _task_meta(r)
+        a2a = m.get("a2a") if isinstance(m.get("a2a"), dict) else {}
+        if a2a.get("context_id") != context_id or m.get("a2a_agent") != agent:
+            continue
+        try:
+            if int(a2a.get("token_id")) != int(token_id):
+                continue
+        except (TypeError, ValueError):
+            continue
+        sid = r.get("session_id") or ""
+        session = db.get_session(sid) if sid else None
+        if session and session["deleted_at"] is None and session.get("source") == "chat" \
+                and (session.get("caller") or "") == caller and (session.get("agent") or "") == agent:
+            return sid
+    return None
+
+
+def _remember_context(db, session_id: str, context_id: str) -> None:
+    session = db.get_session(session_id)
+    if session is None or not context_id:
+        return
+    try:
+        opts = json.loads(session.get("options") or "{}")
+    except (TypeError, ValueError):
+        opts = {}
+    if not isinstance(opts, dict):
+        opts = {}
+    if opts.get("a2a_context_id") == context_id:
+        return
+    opts["a2a_context_id"] = context_id
+    db.update_session(session_id, options=json.dumps(opts, ensure_ascii=False))
 
 
 class _Executor:
@@ -376,7 +536,9 @@ class _Executor:
         await updater.start_work()
         try:
             receipt = await self._run(context, text)
-            task = _sdk_task(self.state, receipt, self.token, context.context_id)
+            await self.state.tasks.ensure_shared_files(receipt)
+            task = _sdk_task(self.state, receipt, self.token, context.context_id,
+                             base=self.store.base)
             if task is None:
                 final_text, state_enum = "A2A task failed", sdk["TaskState"].TASK_STATE_FAILED
             else:
@@ -384,15 +546,16 @@ class _Executor:
                 state_enum = task.status.state
             # Publish a final Task event (not just a status event) so the SDK
             # can map task_id and return the full projected state.
+            artifacts = [sdk["Artifact"](artifact_id="result-" + context.task_id,
+                                         name="result", parts=[sdk["Part"](text=final_text)])] \
+                if state_enum == sdk["TaskState"].TASK_STATE_COMPLETED and final_text else []
             await event_queue.enqueue_event(sdk["Task"](
                 id=context.task_id, context_id=context.context_id,
                 status=sdk["TaskStatus"](state=state_enum,
                                          message=sdk["Message"](message_id="msg-" + context.task_id,
                                                                 role="ROLE_AGENT",
                                                                 parts=[sdk["Part"](text=final_text)])),
-                artifacts=[sdk["Artifact"](artifact_id="result-" + context.task_id,
-                                           name="result", parts=[sdk["Part"](text=final_text)])
-                           if state_enum == sdk["TaskState"].TASK_STATE_COMPLETED and final_text else []],
+                artifacts=artifacts,
                 metadata=dict(task.metadata) if task is not None else {}))
         except sdk["UnsupportedOperationError"] as e:
             await event_queue.enqueue_event(sdk["Task"](
@@ -436,7 +599,8 @@ class _Executor:
                     if _own_task(self.state, r["id"], self.token) is not None:
                         self.store.bind(context.task_id, r["id"])
                         return r["id"]
-        existing = self.store.receipt(context.task_id)
+        existing = self.store.receipt(context.task_id) or _resolve_task_id(
+            self.state, context.task_id, self.token)
         if existing is not None:
             current = _own_task(self.state, existing, self.token)
             if current is None:
@@ -454,8 +618,9 @@ class _Executor:
                 receipt = self.state.tasks.submit(text, cwd, caller=caller, source="a2a",
                                                   meta={**meta, "a2a_message_id": msg_id})
             else:
-                definition = agents.load(str(Path(agents.system_agents_dir()) / (self.name + ".yaml")),
-                                         self.name)
+                definition = _system_definition(self.name)
+                if definition is None:
+                    raise LookupError(f"agent <{self.name}> not found")
                 keys = definition["keys"]
                 # 固定关 7 项（spec §3.5）：项目 MCP/Skills/说明、图片、定时任务、
                 # 记忆默认关、任务工具默认关；YAML 明写的其它开关以 YAML 为准。
@@ -463,12 +628,24 @@ class _Executor:
                            "system": False, "project_instructions": False, "system_instructions": False,
                            "vision": False, "schedules": False, "bash_bg": True,
                            "memory": bool(keys.get("memory")),
-                           "tasks": bool(keys.get("subagents")), "modify_exec": True}
-                sid = self.state.tasks.create_session(cwd, source="chat", title=f"A2A {self.name}",
-                                                      caller=caller, options=json.dumps(options))
-                db.update_session(sid, agent=self.name)
-                receipt = self.state.tasks.send(sid, text, caller=caller,
-                                                meta={**meta, "a2a_message_id": msg_id})
+                           "tasks": bool(keys.get("subagents")), "modify_exec": True,
+                           "a2a_context_id": context_id}
+                # Same (token, agent, contextId) continues the bound session
+                # (spec §3.3); an empty contextId starts a new one every time.
+                bound = _find_bound_session(db, self.token["id"], caller, self.name, context_id)
+                if bound is not None:
+                    _remember_context(db, bound, context_id)
+                    receipt = self.state.tasks.send(bound, text, caller=caller,
+                                                    meta={**meta, "a2a_message_id": msg_id})
+                else:
+                    model_fields, model_stamp = _a2a_model_choice(self.state, definition)
+                    options["a2a_model_yaml"] = model_stamp
+                    sid = self.state.tasks.create_session(cwd, source="chat", title=f"A2A {self.name}",
+                                                          caller=caller,
+                                                          options=json.dumps(options, ensure_ascii=False))
+                    db.update_session(sid, agent=self.name, **model_fields)
+                    receipt = self.state.tasks.send(sid, text, caller=caller,
+                                                    meta={**meta, "a2a_message_id": msg_id})
         self.store.bind(context.task_id, receipt)
         if return_immediately:
             return receipt
@@ -512,11 +689,12 @@ def _find_idempotent_receipt(state, token: dict, agent_name: str, msg_id: str) -
     return None
 
 
-def _protocol_routes(state, name: str, token: dict, body: dict | None = None) -> list[BaseRoute]:
+def _protocol_routes(state, name: str, token: dict, body: dict | None = None,
+                     base: str = "") -> list[BaseRoute]:
     sdk = _sdk()
     card = build_card(state, name)
     builder = _ContextBuilder(token)
-    store = _MappingStore(state, token)
+    store = _MappingStore(state, token, name, base)
     gen = _ReceiptIdGenerator()
     gen.token, gen.context_id, gen.body = token, card.name, body
     from a2a.server.agent_execution import SimpleRequestContextBuilder
@@ -564,6 +742,8 @@ def build_a2a_routes(state) -> list[BaseRoute]:
         path = request.url.path
         # /a2a/agents/{name}/.well-known/agent-card.json
         if path.endswith("/.well-known/agent-card.json"):
+            if not access.api_enabled(state.db):
+                return _error(404, "NOT_FOUND", "A2A is not available")
             name = unquote(path[len("/a2a/agents/"):-len("/.well-known/agent-card.json")])
             if "/" in name or name not in {a["name"] for a in published_agents(state)}:
                 return _error(404, "AGENT_NOT_FOUND", "agent not found")
@@ -571,9 +751,12 @@ def build_a2a_routes(state) -> list[BaseRoute]:
         # /a2a/agents/{name}[/...]
         rest = path[len("/a2a/agents/"):]
         name = unquote(rest.split("/", 1)[0])
-        row = _gate(request, state, name)
+        # JSON-RPC binds exactly POST /a2a/agents/{name}; REST lives below it.
+        rpc = request.method == "POST" and unquote(rest) == name
+        row = _gate(request, state, name, rpc=rpc)
         if isinstance(row, JSONResponse):
             return row
+        base = _base_url(request, state.db)
         body = None
         if request.method == "POST":
             try:
@@ -581,6 +764,11 @@ def build_a2a_routes(state) -> list[BaseRoute]:
                 body = parsed if isinstance(parsed, dict) else None
             except ValueError:
                 body = None
+        # Mark SendMessage requests so the gate/store layer can reject custom
+        # agent appends before the executor runs (both bindings).
+        is_message_send = (rpc and bool(body) and body.get("method") == "SendMessage") \
+            or (request.method == "POST" and unquote(rest).endswith("/message:send"))
+        request.scope["a2a_message_send"] = is_message_send
         # Idempotency at the protocol edge: a replayed (token, agent,
         # messageId) returns the first task result directly and never creates
         # a new SDK ActiveTask. GetTask/CancelTask pass their own params.
@@ -593,13 +781,14 @@ def build_a2a_routes(state) -> list[BaseRoute]:
                 if receipt is not None:
                     sdk = _sdk()
                     from google.protobuf.json_format import MessageToDict
+                    await state.tasks.ensure_shared_files(receipt)
                     meta = _task_meta(state.db.get_task(receipt))
-                    task = _sdk_task(state, receipt, row, meta.get("a2a_context_id", ""))
+                    task = _sdk_task(state, receipt, row, meta.get("a2a_context_id", ""), base=base)
                     task.id = meta.get("a2a_task_id") or receipt
                     from a2a.types import SendMessageResponse
                     return JSONResponse({"jsonrpc": "2.0", "id": body.get("id"),
                                          "result": MessageToDict(SendMessageResponse(task=task))})
-        for route in _protocol_routes(state, name, row, body):
+        for route in _protocol_routes(state, name, row, body, base=base):
             match, child = route.matches(request.scope)
             if match == Match.FULL:
                 # The child route's own endpoint expects its matched path_params.

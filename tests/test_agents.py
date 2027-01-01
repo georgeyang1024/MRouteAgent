@@ -271,6 +271,28 @@ def test_task_slot_is_gone_and_assistant_clamps_schedules(layout, settings):
     assert out["keys"]["subagents"]["active"] is True and out["switches"]["tasks"] is True
 
 
+def test_a2a_slot_fixed_off_and_yaml_overrides(layout, settings):
+    make_agent(layout, "helper", "description: helper\na2a: true\n", system=True)
+    out = agents.resolve("a2a", "helper", str(layout["proj"]), settings)
+    sw = out["switches"]
+    for key in ("project_mcp", "system_mcp", "skills", "system", "project_instructions",
+                "system_instructions", "vision", "schedules", "memory", "subagents", "tasks"):
+        assert sw[key] is False, key
+    assert sw["modify_exec"] is True  # other switches follow the chat settings
+    # YAML memory/subagents open those two; vision/schedules stay clamped off.
+    make_agent(layout, "opened", "description: open\na2a: true\nmemory: true\nsubagents: true\n"
+                                 "vision: true\nschedules: true\nskills: [review]\n", system=True)
+    out2 = agents.resolve("a2a", "opened", str(layout["proj"]), settings)
+    sw2 = out2["switches"]
+    assert sw2["memory"] is True and sw2["subagents"] is True and sw2["tasks"] is True
+    assert sw2["vision"] is False and sw2["schedules"] is False and sw2["skills"] is False
+    assert out2["keys"]["vision"]["active"] is False and out2["keys"]["schedules"]["active"] is False
+    assert out2["agent_skills"] == "" and out2["keys"]["skills"]["active"] is False
+    assert any("A2A" in w for w in out2["warnings"])
+    # The panel slot list stays the original three (a2a is internal only).
+    assert agents.SLOTS == ("chat", "integration", "assistant")
+
+
 def test_scenario_limits_table():
     limits = {item["key"]: item for item in agents.scenario_limits()}
     assert limits["schedules"]["scenarios"] == ["assistant"]
@@ -510,6 +532,24 @@ def test_resolve_tree_validates_parent_cycles_and_preorder(layout):
     raw_by = {a["name"]: a for a in raw}
     assert raw_by["s-dangling"]["parent"] == "ghost"
     assert names(agents.tree(str(layout["proj"]))) == names(items)
+
+
+def test_resolve_tree_remote_rank_and_parent_rules():
+    items = [
+        {"name": "rem", "source": "remote", "kind": "remote", "parent": "", "errors": [], "notes": []},
+        {"name": "sys", "source": "system", "parent": "", "errors": [], "notes": []},
+        {"name": "proj", "source": "project", "parent": "", "errors": [], "notes": []},
+        {"name": "local", "source": "system", "parent": "rem", "errors": [], "notes": []},
+        {"name": "aux", "source": "system", "internal": True, "parent": "rem", "errors": [], "notes": []},
+    ]
+    out = agents.resolve_tree(items)
+    # project -> system -> remote (matches frontend SOURCE_RANK), same rank by name
+    assert [a["name"] for a in out] == ["proj", "aux", "local", "sys", "rem"]
+    by = {a["name"]: a for a in out}
+    assert by["rem"]["parent"] == ""
+    # local/parent entries never hang under a remote A2A node
+    assert by["local"]["parent"] == "" and by["aux"]["parent"] == ""
+    assert by["proj"]["parent"] == "" and by["sys"]["parent"] == ""
 
 
 def test_resolve_tree_shadowing_uses_effective_and_ignores_shadowed(layout):

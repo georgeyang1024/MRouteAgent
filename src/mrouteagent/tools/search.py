@@ -109,11 +109,12 @@ async def glob(args: dict, ctx: ToolContext) -> str:
     return await asyncio.to_thread(_glob, _root(ctx, args.get("path")), args["pattern"], limit)
 
 
-async def grep(args: dict, ctx: ToolContext) -> str:
-    """Literal content search over files under a directory (dx ADR 0148)."""
+def _grep_blocking(args: dict, ctx: ToolContext) -> str:
     pattern = str(args.get("pattern") or "")
     if not pattern:
         return "pattern is empty"
+    if len(pattern) > 500:
+        return "pattern is too long (at most 500 characters)"
     try:
         rx = re.compile(pattern)
     except re.error as e:
@@ -128,12 +129,14 @@ async def grep(args: dict, ctx: ToolContext) -> str:
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
             p = Path(dirpath) / name
-            if p.is_symlink() or p.stat().st_size > MAX_BYTES:
-                continue
             try:
+                if p.is_symlink() or p.stat().st_size > MAX_BYTES:
+                    continue
                 data = p.read_bytes()
                 text = data.decode("utf-8")
-            except (OSError, UnicodeDecodeError):
+            except OSError:
+                continue
+            except UnicodeDecodeError:
                 continue
             for i, line in enumerate(text.splitlines(), 1):
                 if rx.search(line):
@@ -141,6 +144,12 @@ async def grep(args: dict, ctx: ToolContext) -> str:
                     if len(out) >= limit or time.monotonic() - start > TIME_BUDGET_S:
                         return "\n".join(out)
     return "\n".join(out) if out else "no matches"
+
+
+async def grep(args: dict, ctx: ToolContext) -> str:
+    """Content search over files under a directory (dx ADR 0148). The walk
+    runs in a worker thread so a large tree never blocks the event loop."""
+    return await asyncio.to_thread(_grep_blocking, args, ctx)
 
 
 GREP_TOOL = Tool(

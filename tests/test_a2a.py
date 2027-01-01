@@ -66,6 +66,49 @@ def test_default_off_and_auth_order(state):
                   headers={"Authorization": f"Bearer {state.a2a_token}", "A2A-Version": "1.0"}).status_code == 404
     assert c.post("/a2a/agents/main", json=_rpc({}, params={}),
                   headers={"Authorization": f"Bearer {state.a2a_token}", "A2A-Version": "0.3"}).status_code == 400
+    # JSON-RPC error shape (spec §3.2a) and auth-before-version order
+    unauth = _send(c, "nat_invalid").json()
+    assert unauth["jsonrpc"] == "2.0" and unauth["id"] is None
+    assert unauth["error"]["code"] == -32000 and unauth["error"]["data"]["code"] == "UNAUTHENTICATED"
+    forbidden = _send(c, state.db.new_default_token).json()
+    assert forbidden["error"]["data"]["code"] == "A2A_NOT_ALLOWED"
+    auth = {"Authorization": f"Bearer {state.a2a_token}"}
+    wrong_ver = c.post("/a2a/agents/main", json=_rpc({}, params={}),
+                       headers={"Authorization": "Bearer nat_invalid", "A2A-Version": "0.3"})
+    assert wrong_ver.status_code == 401 and wrong_ver.json()["error"]["data"]["code"] == "UNAUTHENTICATED"
+    no_api_bad_ver = c.post("/a2a/agents/main", json=_rpc({}, params={}),
+                            headers={"Authorization": f"Bearer {state.db.new_default_token}", "A2A-Version": "0.3"})
+    assert no_api_bad_ver.status_code == 403
+    assert no_api_bad_ver.json()["error"]["data"]["code"] == "A2A_NOT_ALLOWED"
+    bad_ver = c.post("/a2a/agents/main", json=_rpc({}, params={}),
+                     headers={**auth, "A2A-Version": "0.3"})
+    assert bad_ver.status_code == 400 and bad_ver.json()["error"]["data"]["code"] == "VERSION_NOT_SUPPORTED"
+    missing_ver = c.post("/a2a/agents/main", json=_rpc({}, params={}), headers=auth)
+    assert missing_ver.status_code == 400 and missing_ver.json()["error"]["data"]["code"] == "VERSION_NOT_SUPPORTED"
+    nope = c.post("/a2a/agents/nope", json=_rpc({}, params={}),
+                  headers={**auth, "A2A-Version": "1.0"})
+    assert nope.status_code == 404 and nope.json()["error"]["data"]["code"] == "AGENT_NOT_FOUND"
+    # Version via query parameter is accepted like the header (both bindings)
+    params = {"message": {"messageId": "query-ver-1", "role": "ROLE_USER",
+                          "parts": [{"text": "hello"}]}}
+    q = c.post("/a2a/agents/main", params={"A2A-Version": "1.0"},
+               json=_rpc({}, params=params), headers=auth)
+    assert q.status_code == 200, q.text
+    assert "error" not in q.json() and q.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    # HTTP+JSON binding gets the SDK error body, same statuses and reason code
+    rest = c.get("/a2a/agents/main/tasks/x", headers={"Authorization": "Bearer nat_invalid", "A2A-Version": "1.0"})
+    assert rest.status_code == 401
+    rbody = rest.json()["error"]
+    assert rbody["code"] == 401 and rbody["status"] == "UNAUTHENTICATED"
+    assert rbody["details"][0]["reason"] == "UNAUTHENTICATED"
+    assert rbody["details"][0]["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+    assert rbody["details"][0]["domain"] == "a2a-protocol.org"
+    rest_ver = c.get("/a2a/agents/main/tasks/x", headers={**auth})
+    assert rest_ver.status_code == 400 and rest_ver.json()["error"]["details"][0]["reason"] == "VERSION_NOT_SUPPORTED"
+    # M-11: the card declares both bindings (JSON-RPC and HTTP+JSON)
+    ifaces = card.json().get("supportedInterfaces") or card.json().get("supported_interfaces")
+    bindings = {(i.get("protocolBinding") or i.get("protocol_binding")) for i in ifaces}
+    assert bindings == {"HTTP+JSON", "JSONRPC"}
 
 
 def test_main_task_completed_isolated_and_idempotent(state):
@@ -128,6 +171,30 @@ def test_return_immediately_and_custom_agent_card(state, tmp_path):
         assert card.json()["skills"][0]["name"] == "research"
         assert "ETag" in card.headers
         assert _send(c, state.a2a_token).status_code == 404  # main is off
+    finally:
+        agent_file.unlink()
+
+
+def test_card_paths_404_when_api_disabled(state):
+    """H-03: all three card paths 404 while no token has API access."""
+    agent_file = Path(agents.system_agents_dir()) / "helper.yaml"
+    agent_file.parent.mkdir(parents=True, exist_ok=True)
+    agent_file.write_text("name: Helper\ndescription: helper\na2a: true\n", encoding="utf-8")
+    try:
+        c = TestClient(create_app(state))
+        assert c.get("/.well-known/agent-card.json").status_code == 404
+        assert c.get("/a2a/agents/main/.well-known/agent-card.json").status_code == 404
+        assert c.get("/a2a/agents/helper/.well-known/agent-card.json").status_code == 404
+        assert c.get("/a2a/agents").status_code == 404
+        tok = state.db.one("SELECT id FROM tokens WHERE name = 'we:hook'")
+        state.db.update_token(tok["id"], api=True)
+        assert c.get("/.well-known/agent-card.json").status_code == 200
+        assert c.get("/a2a/agents/main/.well-known/agent-card.json").status_code == 200
+        card = c.get("/a2a/agents/helper/.well-known/agent-card.json")
+        assert card.status_code == 200
+        ifaces = card.json().get("supportedInterfaces") or card.json().get("supported_interfaces")
+        bindings = {(i.get("protocolBinding") or i.get("protocol_binding")) for i in ifaces}
+        assert bindings == {"HTTP+JSON", "JSONRPC"}
     finally:
         agent_file.unlink()
 

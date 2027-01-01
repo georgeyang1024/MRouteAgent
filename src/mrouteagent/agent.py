@@ -463,6 +463,13 @@ def _task_meta(task: dict | None) -> dict:
         return {}
 
 
+def is_a2a_chat_session(session: dict | None) -> bool:
+    """A custom A2A conversation (spec §3.3): source chat, caller a2a:<token id>,
+    with a selected agent. The general agent's A2A work is a normal task."""
+    return bool(session) and session.get("source") == "chat" \
+        and (session.get("caller") or "").startswith("a2a:") and bool(session.get("agent"))
+
+
 def extra_section(db: Database, session: dict | None, task: dict | None = None) -> str:
     """Append the assistant mode paragraph selected for this turn, or the
     team-member mode paragraph (ADR 0124) that replaces `{mode}`."""
@@ -680,12 +687,6 @@ def compose_system_prompt(db: Database, mode: str, tool_names: list[str],
     else:
         for chunk in ("\n\n{vision}", "\n{vision}", "{vision}"):
             template = template.replace(chunk, "")
-    if "grep" in tool_names:
-        template = _apply_grep_prompt(template)
-    # dx ADR 0148: an agent's role prompt or a task's instruction can override
-    # the two-section task mode format; the saved mode_prompt_task is untouched.
-    if "grep" in tool_names:
-        template = _apply_grep_prompt(template)
     mode_text = section
     if mode == "task":
         # dx ADR 0148: an agent's role prompt or the task instruction can
@@ -785,6 +786,8 @@ def render_system_prompt(template: str, cwd: str, tool_names: list[str],
     out = template
     for key, value in values.items():  # plain replace: the prompt may contain other braces
         out = out.replace("{" + key + "}", value)
+    if "grep" in tool_names:  # dx ADR 0148: render-time wording, never stored in a snapshot
+        out = _apply_grep_prompt(out)
     return out
 
 
@@ -928,6 +931,8 @@ class Agent:
             return "integration", name
         if (session.get("caller") or "") == ASSISTANT_CALLER:
             return "assistant", name
+        if is_a2a_chat_session(session) and (task is None or (task.get("mode") or "task") in ("chat", "compact")):
+            return "a2a", name
         if task is None or (task.get("mode") or "task") in ("chat", "compact"):
             return "chat", name
         return "", ""  # AgentTask：只用通用 agent（ADR 0133）
@@ -1012,8 +1017,7 @@ class Agent:
         if not modify_exec:
             tools = [t for t in tools if t.name not in MODIFY_EXEC_TOOLS]
         for tool in tools:
-            handlers[tool.name] = (tool.handler if tool.name == "grep"
-                                   else lambda args, t=tool: self._run_builtin(t, args, ctx))
+            handlers[tool.name] = lambda args, t=tool: self._run_builtin(t, args, ctx)
             schemas.append(tool.schema())
         # The switches of this turn: a conversation's own, or the task settings
         # (ADR 0035: a task gets nothing of the project, and the system's MCP
@@ -1257,6 +1261,11 @@ class Agent:
         so entries and settings saved after it was created show up here.
         `assembled` is the selected agent's configuration, already resolved by
         the caller when the info dialog lists the agent (ADR 0116)."""
+        from . import remote_agent as _remote
+        if _remote.session_remote_agent(self.db, session) is not None:
+            # 远程 A2A Agent 会话的上下文在远端，没有本机提示词可合成（spec 0149 §4）。
+            return {"system_prompt": "", "tools": [], "tool_definitions": "[]",
+                    "preview_tokens": 0, "remote": True}
         settings = load_settings(self.db)
         if assembled is None:
             try:
@@ -1314,11 +1323,18 @@ class Agent:
                              bool(opts.get("system_mcp")), bool(opts.get("system")), extra=extra)
 
     def _preview(self, session: dict, mode: str, settings: dict, system_mcp_on: bool,
-                 system_skills_on: bool, extra: str = "") -> dict:
-        handlers, schemas = self.toolset(session, settings, ToolContext(cwd=PREVIEW_CWD, settings=settings, db=self.db))
-        prompt = system_prompt(self.db, mode, PREVIEW_CWD, list(handlers),
-                               turn_options(self.db, session, settings), PREVIEW_SESSION, extra=extra,
-                               guidance=self.memory.guidance_entries())
+                 system_skills_on: bool, extra: str = "", assembled: dict | None = None) -> dict:
+        handlers, schemas = self.toolset(session, settings,
+                                         ToolContext(cwd=PREVIEW_CWD, settings=settings, db=self.db),
+                                         assembled)
+        opts = turn_options(self.db, session, settings, assembled)
+        if assembled is not None:
+            prompt = self.session_system_prompt(None, mode, PREVIEW_CWD, list(handlers), opts,
+                                                assembled=assembled)
+        else:
+            prompt = system_prompt(self.db, mode, PREVIEW_CWD, list(handlers),
+                                   opts, PREVIEW_SESSION, extra=extra,
+                                   guidance=self.memory.guidance_entries())
         # The session id is only known when a task is created, too (ADR 0054).
         variables = [PREVIEW_CWD] + ([PREVIEW_SESSION] if PREVIEW_SESSION in prompt else [])
         counted = prompt + json.dumps(schemas, ensure_ascii=False)
@@ -1332,7 +1348,7 @@ class Agent:
         groups = {
             "builtin": len(names) - len(mcp_tools) - (skills.SKILL_TOOL in names),
             "system_mcp": len(mcp_tools), "system_mcp_on": system_mcp_on,
-            "system_skills": len(skills.enabled(PREVIEW_CWD, turn_options(self.db, session, settings),
+            "system_skills": len(skills.enabled(PREVIEW_CWD, opts,
                                                 skills.system_off(self.db))),
             "system_skills_on": system_skills_on,
         }
@@ -1393,6 +1409,12 @@ class Agent:
             raise TaskFailed(str(e)) from None
         if assembled is not None and assembled.get("name"):
             ctx.env["MROUTEAGENT_AGENT"] = str(assembled["name"])
+        # 自定义 A2A 会话的模型每轮开始前按 YAML 的 model 核对一次（spec §3.5）：
+        # 没有人能在面板上替它换，pin 失效回退且记说明，auto: random 建会话时
+        # 抽一次钉死，YAML 改了或模型被删/停用才重抽。
+        if session is not None and is_a2a_chat_session(session) \
+                and (task.get("mode") or "task") in ("chat", "compact"):
+            session = self._reconcile_a2a_model(session, task, emit)
         remote_meta = _task_meta(task)
         if remote_meta.get("computer_remote") and assembled is not None:
             # Remote warnings (missing skills/MCP on that node) travel back to
@@ -1457,7 +1479,8 @@ class Agent:
         if isinstance(_meta, dict) and isinstance(_meta.get("merged_from"), list):
             merged_from = [e for e in _meta["merged_from"]
                            if isinstance(e, dict) and isinstance(e.get("text"), str) and e["text"]]
-        if mode == "chat" and not remote_meta.get("computer_remote"):
+        # 外来 A2A 消息以 `/技能名` 开头不触发 load_skill 点名（spec §3.5）。
+        if mode == "chat" and not remote_meta.get("computer_remote") and not is_a2a_chat_session(session):
             if merged_from:
                 suffix, named = skills.attach_merged([e["text"] for e in merged_from], task["cwd"],
                                                      session_options(session), skills.system_off(self.db))
@@ -1514,6 +1537,74 @@ class Agent:
                 self.db.update_session(
                     session["id"], messages=json.dumps(close_open_tool_calls(box[0][1:]), ensure_ascii=False)
                 )
+
+    def _reconcile_a2a_model(self, session: dict, task: dict, emit: Emit) -> dict:
+        """Align a custom A2A conversation's model with its YAML `model` key
+        before a turn (spec §3.5). Published agents only ever come from the
+        system directory. `pin` missing/disabled falls back to the chat
+        selection with a trace note; `auto: random` is pinned at session
+        creation and only redrawn when YAML changed or the model is gone."""
+        name = session.get("agent") or ""
+        path = agents.find_system(name)
+        if not path:
+            return session
+        try:
+            definition = agents.load(path, name)
+        except agents.AgentError:
+            return session
+        model = definition["keys"].get("model")
+        stamp = json.dumps(model, ensure_ascii=False, sort_keys=True) if model else ""
+        try:
+            opts = json.loads(session.get("options") or "{}")
+        except (TypeError, ValueError):
+            opts = {}
+        if not isinstance(opts, dict):
+            opts = {}
+        changed = opts.get("a2a_model_yaml") != stamp
+        if not model:
+            desired = {"model_id": None, "auto_order": None}
+        elif "pin" in model:
+            label = str(model["pin"]).strip()
+            row = self.db.one("SELECT m.id, m.enabled, p.enabled AS provider_enabled FROM models m "
+                              "JOIN providers p ON p.id = m.provider_id "
+                              "WHERE p.name || '/' || m.model = ?", (label,))
+            if row is not None and row["enabled"] and row["provider_enabled"]:
+                desired = {"model_id": int(row["id"]), "auto_order": None}
+            else:
+                desired = {"model_id": None, "auto_order": None}
+                emit("model_unavailable", {
+                    "model": label, "reason": "disabled" if row is not None else "missing",
+                    "cooldown_until": 0,
+                    "note": f"agent <{name}> 的 model 固定模型 {label} 不可用，本轮按对话设置的模型选择"})
+        elif "auto" in model:
+            order = str(model["auto"]).strip()
+            if order == "random":
+                current_id = int(session.get("model_id") or 0)
+                current = self.db.get_model(current_id) if current_id > 0 else None
+                usable_pinned = bool(current and current.get("enabled") and current.get("provider_enabled"))
+                if changed or not usable_pinned:
+                    drawn = self.scheduler.draw()
+                    if drawn is None:
+                        raise TaskFailed("No model is available: none configured, or all are disabled or cooling down.")
+                    desired = {"model_id": int(drawn["id"]), "auto_order": None}
+                else:
+                    desired = {"model_id": current_id, "auto_order": None}
+            elif order in self.scheduler.SORT_ORDERS:
+                desired = {"model_id": None, "auto_order": order}
+            else:
+                desired = {"model_id": None, "auto_order": None}
+        else:
+            desired = {"model_id": None, "auto_order": None}
+        updates: dict = {}
+        if changed:
+            opts["a2a_model_yaml"] = stamp
+            updates["options"] = json.dumps(opts, ensure_ascii=False)
+        if session.get("model_id") != desired["model_id"] or session.get("auto_order") != desired["auto_order"]:
+            updates.update(desired)
+        if not updates:
+            return session
+        self.db.update_session(session["id"], **updates)
+        return self.db.get_session(session["id"]) or session
 
     @staticmethod
     def _session_choice(task: dict, session: dict | None, settings: dict) -> dict:
@@ -1748,7 +1839,8 @@ class Agent:
             emit("model_selected", {"model": model_label(model), "tier": model["tier"]})
         images.model = model
         set_env_model(model)
-        if chat_session:  # the model in use when the person spoke: the global "last used" (ADR 0027)
+        if chat_session and not is_a2a_chat_session(session):
+            # the model in use when the person spoke: the global "last used" (ADR 0027)
             self.db.set_setting("last_chat_model_id", model["id"])
         if resume:
             stats = {"models": list(json.loads(task.get("models") or "[]")),
@@ -1966,7 +2058,8 @@ class Agent:
                 emit("delta", {"kind": "reset", "text": ""})  # a manual switch dropped this call's stream
                 continue
             self._call_succeeded(call_model, retry)
-            if chat_session and call_model["id"] != last_id and not team_fb.used:  # what the next turn stays on
+            if chat_session and not is_a2a_chat_session(session) \
+                    and call_model["id"] != last_id and not team_fb.used:  # what the next turn stays on
                 last_id = call_model["id"]
                 self.db.update_session(chat_session["id"], last_model_id=last_id)
             # Round-start switches (failover, busy-swap, compaction) are not what
