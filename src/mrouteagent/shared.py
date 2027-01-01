@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import quote
 
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
 
 SHARED_HEADERS = {
     "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-downloads",
@@ -92,19 +92,32 @@ def save_upload(db, session_id: str, filename: str, reader, max_mb: int) -> dict
     limit = int(max_mb) * 1024 * 1024
     stem, dot, ext = name.rpartition(".") if "." in name else (name, "", "")
     candidate = name
-    n = 1
-    while (directory / candidate).exists():
-        candidate = f"{stem}-{n}.{ext}" if dot else f"{stem}-{n}"
+    n = 0
+    while True:
+        target = directory / candidate
+        if not target.exists():
+            try:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                pass  # concurrent upload took the name: try the next sequence number
         n += 1
-    target = directory / candidate
+        candidate = f"{stem}-{n}.{ext}" if dot else f"{stem}-{n}"
     size = 0
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as out:
-        while chunk := reader(64 * 1024):
-            size += len(chunk)
-            if size > limit:
-                raise TooLarge(f"file exceeds {max_mb}MiB")
-            out.write(chunk)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while chunk := reader(64 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise TooLarge(f"file exceeds {max_mb}MiB")
+                out.write(chunk)
+    except BaseException:
+        # 413 (or any failure) must not leave a half-written file behind.
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
     return {"path": candidate, "size": size}
 
 
@@ -151,9 +164,14 @@ pre{{margin:0;padding:1rem 1.25rem;white-space:pre-wrap;word-break:break-word}}
 
 
 def _wrap_markdown(text: str, name: str) -> bytes:
-    """Self-contained Markdown preview page: inline renderer, no extra requests."""
+    """Self-contained Markdown preview page: inline renderer, no extra requests.
+
+    The source text travels as a JSON string (with `<`, `>`, `&` escaped so it
+    can never close the script element) and is parsed once — no HTML entity
+    escaping, so `<`, `>`, `&`, `"` render as written."""
     title = html.escape(name)
-    payload = html.escape(text).replace("</", "<\\/")
+    payload = (json.dumps(text, ensure_ascii=False)
+               .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
     return (f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title><style>
 :root{{color-scheme:light dark}}body{{margin:0;padding:1.25rem 1.5rem;font:15px/1.7 system-ui,sans-serif;background:#fff;color:#1f2328}}
@@ -164,7 +182,7 @@ table{{border-collapse:collapse}}td,th{{border:1px solid #8883;padding:.3em .6em
 </style><div id="md"></div><script id="src" type="text/plain">{payload}</script>
 <script>
 const esc=s=>s.replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}})[c]);
-const src=document.getElementById('src').textContent.replace(/<\\\\//g,'</');
+const src=JSON.parse(document.getElementById('src').textContent);
 function inline(s){{
  s=esc(s);
  s=s.replace(/`([^`]+)`/g,'<code>$1</code>');
@@ -189,6 +207,46 @@ document.getElementById('md').innerHTML=out.join('');
 </script>""").encode("utf-8")
 
 
+def _open_checked_posix(base: Path, parts: list[str]):
+    """POSIX branch: open segment by segment with O_NOFOLLOW and close every
+    intermediate fd on every outcome (no fd leak on a refused path)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(base, flags)
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, flags, dir_fd=fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = nxt
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                return None
+        st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            return None
+        file_fd = os.open(parts[-1], flags, dir_fd=fd)
+        try:
+            file_st = os.fstat(file_fd)
+            if stat.S_ISDIR(file_st.st_mode):
+                os.close(file_fd)
+                return None
+        except OSError:
+            os.close(file_fd)
+            raise
+        os.close(fd)
+        fd = -1
+        return file_fd, file_st
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _open_checked(base: Path, rel: str):
     """Open a relative path one segment at a time with O_NOFOLLOW on POSIX,
     refusing dot segments, hidden segments, colon segments and symlinks."""
@@ -197,24 +255,7 @@ def _open_checked(base: Path, rel: str):
                         or BAD_SEGMENT.search(p) for p in parts):
         return None
     if os.name == "posix":
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(base, flags)
-        try:
-            for part in parts[:-1]:
-                nxt = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = nxt
-                if not stat.S_ISDIR(os.fstat(fd).st_mode):
-                    return None
-            st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(st.st_mode):
-                return None
-            file_fd = os.open(parts[-1], flags, dir_fd=fd)
-            os.close(fd)
-            return file_fd, st
-        except OSError:
-            os.close(fd)
-            return None
+        return _open_checked_posix(base, parts)
     # Windows: open then verify the resolved target stays inside base and is not a link.
     target = base.joinpath(*parts)
     try:
@@ -228,6 +269,17 @@ def _open_checked(base: Path, rel: str):
         return os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0)), st
     except OSError:
         return None
+
+
+def _read_fd_all(fd: int) -> bytes:
+    """Read a whole already-open fd without closing it (small wrapped files)."""
+    chunks = []
+    while True:
+        chunk = os.read(fd, 64 * 1024)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _resp(body: bytes, status: int = 200, *, content_type: str = "application/octet-stream",
@@ -300,50 +352,86 @@ async def shared_app(scope, receive, send, *, state=None):
         await _resp(b"not found", 404)(scope, receive, send)
         return
     fd, st = opened
-    try:
-        with os.fdopen(fd, "rb") as f:
-            size = st.st_size
-            rng = _parse_range(request.headers.get("range") or "", size)
-            start, end = rng if rng else (0, size - 1)
-            f.seek(start)
-            body = f.read(end - start + 1) if size else b""
-    except OSError:
-        await _resp(b"not found", 404)(scope, receive, send)
-        return
     name = rel.rsplit("/", 1)[-1]
     kind = _content_type(name)
     download = request.query_params.get("download") == "1"
     raw = request.query_params.get("raw") == "1"
+    size = st.st_size
+    rng = _parse_range(request.headers.get("range") or "", size) if size else None
+    start, end = rng if rng else (0, size - 1)
     extra: dict[str, Any] = {}
     if download:
         extra["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name)}"
     status = 206 if rng else 200
     if rng:
         extra["Content-Range"] = f"bytes {start}-{end}/{size}"
-    if not download and not raw and not rng and request.method == "GET":
-        as_page = (request.headers.get("sec-fetch-dest") == "document"
-                   or (request.url.scheme == "http"
-                       and (host := request.headers.get("host", "")).split(":")[0] in ("127.0.0.1", "localhost")
-                       and "text/html" in (request.headers.get("accept") or "")))
-        if as_page:
-            suffix = Path(name).suffix.lower()
-            if suffix == ".md" and size <= MD_WRAP_MAX:
+    # HEAD carries the same headers as GET (content type/length/range); body empty.
+    as_page = (not download and not raw and not rng
+               and (request.headers.get("sec-fetch-dest") == "document"
+                    or (request.url.scheme == "http"
+                        and (host := request.headers.get("host", "")).split(":")[0] in ("127.0.0.1", "localhost")
+                        and "text/html" in (request.headers.get("accept") or ""))))
+    wrapped: bytes | None = None
+    if as_page:
+        suffix = Path(name).suffix.lower()
+        wrap_kind = ""
+        if suffix == ".md" and size <= MD_WRAP_MAX:
+            wrap_kind = "md"
+        elif size <= TEXT_WRAP_MAX and (kind.startswith(TEXT_WRAP_TYPES) or suffix in
+                                        (".py", ".js", ".ts", ".vue", ".json", ".md", ".sh", ".toml", ".yaml")):
+            wrap_kind = "text"
+        if wrap_kind:
+            try:
+                data = _read_fd_all(fd)
+                text = data.decode("utf-8")
+                wrapped = _wrap_markdown(text, name) if wrap_kind == "md" else _wrap_text(text, name)
+                kind, status = "text/html; charset=utf-8", 200
                 try:
-                    body = _wrap_markdown(body.decode("utf-8"), name)
-                    kind, status = "text/html; charset=utf-8", 200
-                except UnicodeDecodeError:
+                    os.close(fd)
+                except OSError:
                     pass
-            elif size <= TEXT_WRAP_MAX and (kind.startswith(TEXT_WRAP_TYPES) or suffix in
-                                            (".py", ".js", ".ts", ".vue", ".json", ".md", ".sh", ".toml", ".yaml")):
+                fd = -1
+            except UnicodeDecodeError:
+                pass  # not UTF-8: served as its raw MIME below
+            except OSError:
                 try:
-                    body = _wrap_text(body.decode("utf-8"), name)
-                    kind, status = "text/html; charset=utf-8", 200
-                except UnicodeDecodeError:
+                    os.close(fd)
+                except OSError:
                     pass
-    if request.method == "HEAD":
-        body = b""
-    extra["Content-Length"] = str(len(body))
-    await _resp(body, status, content_type=kind, extra=extra)(scope, receive, send)
+                await _resp(b"not found", 404)(scope, receive, send)
+                return
+    if wrapped is not None:
+        extra["Content-Length"] = str(len(wrapped))
+        body = b"" if request.method == "HEAD" else wrapped
+        await _resp(body, status, content_type=kind, extra=extra)(scope, receive, send)
+        return
+    full_len = (end - start + 1) if rng and end >= start else (size if not rng else 0)
+    if size == 0:
+        full_len = 0
+    extra["Content-Length"] = str(full_len)
+    if request.method == "HEAD" or full_len <= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        await _resp(b"", status, content_type=kind, extra=extra)(scope, receive, send)
+        return
+    async def stream():
+        with os.fdopen(fd, "rb") as f:
+            f.seek(start)
+            remaining = full_len
+            while remaining > 0:
+                try:
+                    chunk = f.read(min(64 * 1024, remaining))
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+    headers = {**SHARED_HEADERS, **extra}
+    await StreamingResponse(stream(), status_code=status, media_type=kind,
+                            headers=headers)(scope, receive, send)
 
 
 REF_LIKE = re.compile(r"[\w\u4e00-\u9fff.()\-]+\.[A-Za-z0-9]{1,12}")

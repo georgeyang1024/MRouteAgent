@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 import traceback
 from collections import deque
@@ -492,6 +493,8 @@ def is_exchange(task: dict, status: str) -> bool:
         return False
     if (task.get("caller") or "") in (SCHEDULE_CALLER, ASSISTANT_CALLER, bgshell.DELIVERY_CALLER):
         return False  # 定时任务送的、回送消息唤醒的、值守心跳与 webhook 唤醒的，都不是人在说话（ADR 0073、0114）
+    if (task.get("caller") or "").startswith("a2a:"):
+        return False  # 外部 A2A 调用，不算一次沟通（spec §3.3）
     return exchange_model(task.get("models")) is not None
 
 
@@ -550,6 +553,10 @@ class TaskManager:
         self._reopened_children: dict[str, set[str]] = {}  # parent turn -> receipts it reopened
         self._generating: dict[str, asyncio.Event] = {}  # one conclusion generation per receipt
         self._conclusion_errors: dict[str, str] = {}  # transient failure shown to callers, never stored
+        # Shared-file detection (spec §4.5): worker threads and the awaitable
+        # handles that keep them visible to stop() and tests.
+        self._background: set[asyncio.Task] = set()
+        self._detect_threads: set[threading.Thread] = set()
         # 正在流式输出的思考/回复文字（按任务 id）：delta 不落库，只推给当时在线的
         # 订阅者；保留一份内存副本，供新连上的会话流/群流在 caught_up 后补发，
         # 打开正在跑的轮（agent团队 → 成员详情、断线重连）时已思考出的内容不丢。
@@ -604,14 +611,20 @@ class TaskManager:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.sleep(0)  # let the done-callbacks record the final statuses
+        # Finish in-flight shared-file detections (their worker threads keep
+        # running through a loop teardown; give them a bounded moment here).
+        for th in list(self._detect_threads):
+            th.join(5.0)
+        if self._background:
+            await asyncio.gather(*list(self._background), return_exceptions=True)
         await bgshell.kill_all()  # nothing survives a restart (ADR 0026)
 
     async def _purge_loop(self) -> None:
         """One integrated pass, every six hours of wall-clock time (ADR 0038):
         everything the data retention covers (ADR 0106) - expired sessions,
         the usage/delivery sweeps, cost data, generation records, integration
-        events, orphaned images, the scratchpad's old files - and the audit
-        archive by its own retention;
+        events, orphaned images, the scratchpad's old files, orphaned shared
+        directories - and the audit archive by its own retention;
         then the model-selection statistics are added up afresh. The
         deadline is judged on `time.time()` and checked hourly, so the hours a
         suspended machine spends asleep count toward it; the first pass runs
@@ -621,57 +634,69 @@ class TaskManager:
             try:
                 if time.time() >= next_pass:
                     next_pass = time.time() + USAGE_REFRESH_S
-                    days = self.db.retention_days()  # 7 to 365 (ADR 0106)
-                    # Use the ids the purge actually removed: the expiry cutoff is
-                    # computed once, inside the purge.
-                    purged = self.db.purge_older_than_with_ids(days)
-                    if purged:
-                        log.info("purged %d expired sessions", len(purged))
-                    # The archives of the deleted sessions keep their conversation
-                    # text for their own retention (ADR 0067).
-                    a = self.db.purge_archives_older_than(float(self.db.get_setting("archive_retention_days")))
-                    if a:
-                        log.info("purged %d expired archives", a)
-                    # The full pass over the usage rows: the ones whose task is gone
-                    # are dropped. A delivery row always names a task; both go with
-                    # the session deletions above, this catches the rest.
-                    n = self.db.sweep_model_usage(days)
-                    m = self.db.sweep_model_delivery(days)
-                    if n or m:
-                        log.info("swept %d usage and %d delivery rows of deleted tasks", n, m)
-                    # The cost data goes with the usage it belongs to (ADR 0105).
-                    c = self.db.sweep_costs()
-                    if c:
-                        log.info("swept %d cost rows no usage needs", c)
-                    # The rest of the stored data follows the same retention (ADR 0106):
-                    # generation records go with their session, integration events
-                    # are kept 7 days or the retention when shorter.
-                    g = self.db.sweep_gen_jobs()
-                    e = self.db.purge_integration_events(event_keep_days(self.db))
-                    if g or e:
-                        log.info("swept %d generation records and %d integration events", g, e)
-                    # The scratchpad's files untouched for the retention, walked
-                    # off the event loop: it can be a big tree (ADR 0106).
-                    f = await asyncio.to_thread(scratch.sweep, self.db.path, days)
-                    if f:
-                        log.info("swept %d old scratchpad entries", f)
-                    # Images no task refers to, untouched for a day (ADR 0053).
-                    k = self.agent.store.sweep()
-                    if k:
-                        log.info("swept %d images no task refers to", k)
-                    # 上传文件的行随会话删除，这里补扫删行时漏掉的磁盘文件。
-                    u = files.Store(self.db).sweep()
-                    if u:
-                        log.info("swept %d orphaned uploaded files", u)
-                    self.agent.scheduler.refresh_usage()
-                    try:
-                        computer_transport.sweep_workspaces(self.db)
-                        computers.sweep_local_outputs(self.db)
-                    except Exception:
-                        log.exception("computer workspace sweep failed")
+                    await self._purge_once()
             except Exception:
                 log.exception("purge failed")
             await asyncio.sleep(3600)
+
+    async def _purge_once(self) -> None:
+        """One retention pass (extracted so tests can run it directly)."""
+        from . import shared as _shared
+        days = self.db.retention_days()  # 7 to 365 (ADR 0106)
+        # Use the ids the purge actually removed: the expiry cutoff is
+        # computed once, inside the purge.
+        purged = self.db.purge_older_than_with_ids(days)
+        if purged:
+            log.info("purged %d expired sessions", len(purged))
+        # The archives of the deleted sessions keep their conversation
+        # text for their own retention (ADR 0067).
+        a = self.db.purge_archives_older_than(float(self.db.get_setting("archive_retention_days")))
+        if a:
+            log.info("purged %d expired archives", a)
+        # The full pass over the usage rows: the ones whose task is gone
+        # are dropped. A delivery row always names a task; both go with
+        # the session deletions above, this catches the rest.
+        n = self.db.sweep_model_usage(days)
+        m = self.db.sweep_model_delivery(days)
+        if n or m:
+            log.info("swept %d usage and %d delivery rows of deleted tasks", n, m)
+        # The cost data goes with the usage it belongs to (ADR 0105).
+        c = self.db.sweep_costs()
+        if c:
+            log.info("swept %d cost rows no usage needs", c)
+        # The rest of the stored data follows the same retention (ADR 0106):
+        # generation records go with their session, integration events
+        # are kept 7 days or the retention when shorter.
+        g = self.db.sweep_gen_jobs()
+        e = self.db.purge_integration_events(event_keep_days(self.db))
+        if g or e:
+            log.info("swept %d generation records and %d integration events", g, e)
+        # The scratchpad's files untouched for the retention, walked
+        # off the event loop: it can be a big tree (ADR 0106).
+        f = await asyncio.to_thread(scratch.sweep, self.db.path, days)
+        if f:
+            log.info("swept %d old scratchpad entries", f)
+        # Images no task refers to, untouched for a day (ADR 0053).
+        k = self.agent.store.sweep()
+        if k:
+            log.info("swept %d images no task refers to", k)
+        # 上传文件的行随会话删除，这里补扫删行时漏掉的磁盘文件。
+        u = files.Store(self.db).sweep()
+        if u:
+            log.info("swept %d orphaned uploaded files", u)
+        # 孤儿共享目录（spec §4.7）：会话已不存在的 <数据目录>/shared/<sid>/。
+        try:
+            o = await asyncio.to_thread(_shared.cleanup_orphans, self.db)
+            if o:
+                log.info("removed %d orphaned shared directories", o)
+        except Exception:
+            log.exception("shared directory orphan sweep failed")
+        self.agent.scheduler.refresh_usage()
+        try:
+            computer_transport.sweep_workspaces(self.db)
+            computers.sweep_local_outputs(self.db)
+        except Exception:
+            log.exception("computer workspace sweep failed")
 
     # -- caller-facing operations --------------------------------------------
     def submit(self, instruction: str, cwd: str, caller: str = "", timeout_s: float | None = None,
@@ -1481,6 +1506,19 @@ class TaskManager:
             raise TaskMessageError(
                 f"{receipt} runs on a remote computer: appending messages to remote computer tasks "
                 "is not supported yet (P1) and will not be resent.")
+        if parent is not None:
+            # 自定义 A2A 会话的 send_message 只允许发给本会话派出的任务（spec §3.5）。
+            parent_session = self.db.get_session(parent.get("session_id") or "") \
+                if parent.get("session_id") else None
+            if parent_session and parent_session["source"] == "chat" \
+                    and (parent_session.get("caller") or "").startswith("a2a:") \
+                    and (parent_session.get("agent") or ""):
+                child_parent = meta.get("parent_task_id") if isinstance(meta, dict) else None
+                owner = self.db.get_task(child_parent) if isinstance(child_parent, str) and child_parent else None
+                if owner is None or owner.get("session_id") != parent_session["id"]:
+                    raise TaskMessageError(
+                        f"Task {receipt} was not started by this A2A conversation: send_message may "
+                        "only reach AgentTasks that this conversation spawned.")
         status = task["status"]
         if status == "cancelling" or receipt in self._cancelling:
             raise TaskMessageError(
@@ -1581,12 +1619,101 @@ class TaskManager:
         out["dropped_messages"] = dropped
         return out
 
-    async def _detect_shared_files(self, receipt: str, session_id: str, result: str) -> None:
+    def _detect_shared_worker(self, receipt: str, session_id: str, result: str, status: str,
+                              finished_at: float | None, loop: asyncio.AbstractEventLoop | None) -> list[str]:
+        """Detect shared file mentions and write them back only while the task
+        is still in that same final state with the same result (a reopen or a
+        changed result must never be overwritten by a late detection)."""
         from . import shared as _shared
-        refs = await asyncio.to_thread(_shared.detect_refs, _shared.shared_dir(self.db, session_id), result)
-        if refs:
-            self.db.update_task(receipt, shared_files=json.dumps(refs, ensure_ascii=False))
-            self.emit(receipt, "shared_files", {"files": refs})
+        try:
+            refs = _shared.detect_refs(_shared.shared_dir(self.db, session_id), result)
+            if not refs:
+                return []
+            cur = self.db.execute(
+                "UPDATE tasks SET shared_files = ? WHERE id = ? AND status = ? "
+                "AND IFNULL(result, '') = ? AND finished_at = ?",
+                (json.dumps(refs, ensure_ascii=False), receipt, status, result or "", finished_at))
+            if not cur.rowcount:
+                return []
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(self.emit, receipt, "shared_files", {"files": refs})
+                except RuntimeError:
+                    pass
+            return refs
+        except Exception:
+            log.exception("shared detection failed for task %s", receipt)
+            return []
+        finally:
+            self._detect_threads.discard(threading.current_thread())
+
+    async def _detect_shared_files(self, done: threading.Event) -> None:
+        """Awaitable handle for a detection worker thread (stop()/tests wait on
+        it; the DB write itself lives in the thread and is never cancelled)."""
+        await asyncio.to_thread(done.wait, 60)
+
+    def _start_shared_detection(self, receipt: str, session_id: str, result: str, status: str,
+                                finished_at: float) -> None:
+        loop: asyncio.AbstractEventLoop | None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            self._detect_shared_worker(receipt, session_id, result, status, finished_at, None)
+            return
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                self._detect_shared_worker(receipt, session_id, result, status, finished_at, loop)
+            finally:
+                done.set()
+
+        th = threading.Thread(target=run, name=f"shared:{receipt}", daemon=True)
+        self._detect_threads.add(th)
+        th.start()
+        try:
+            task = loop.create_task(self._detect_shared_files(done), name=f"shared:{receipt}")
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+        except Exception:
+            log.exception("could not schedule shared detection for %s", receipt)
+
+    def wait_shared_detection(self, timeout: float = 5.0) -> None:
+        """Join in-flight detection workers (tests and orderly shutdown)."""
+        deadline = time.monotonic() + timeout
+        for th in list(self._detect_threads):
+            th.join(max(0.0, deadline - time.monotonic()))
+
+    async def ensure_shared_files(self, receipt: str) -> list[str]:
+        """Have `tasks.shared_files` ready for a finished task: if detection
+        has not written it yet, run it now in a worker thread. Used before
+        external results (A2A/MCP) are rendered, so links are always complete."""
+        task = self.db.get_task(receipt)
+        if not task or task.get("status") not in FINAL_STATUSES or not task.get("result"):
+            try:
+                return json.loads((task or {}).get("shared_files") or "[]")
+            except (TypeError, ValueError):
+                return []
+        try:
+            refs = json.loads(task.get("shared_files") or "[]")
+        except (TypeError, ValueError):
+            refs = []
+        if refs or not task.get("session_id"):
+            return refs
+        loop: asyncio.AbstractEventLoop | None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        await asyncio.to_thread(self._detect_shared_worker, receipt, task["session_id"],
+                                task["result"], task["status"], task.get("finished_at"), loop)
+        row = self.db.get_task(receipt) or task
+        try:
+            return json.loads(row.get("shared_files") or "[]")
+        except (TypeError, ValueError):
+            return []
 
     @staticmethod
     def _clip(text: Any, limit: int) -> str:
@@ -2192,23 +2319,35 @@ class TaskManager:
             # Cancelling still ends at once: unread messages are dropped (ADR 0126).
             self.db.discard_queued_messages(receipt)
         # 结束时一并打上沟通标记（ADR 0063）：这时本轮用过的模型已全部记进 `models`。
+        try:
+            task_meta = json.loads(task.get("meta") or "{}")
+        except (TypeError, ValueError):
+            task_meta = {}
+        is_remote_turn = isinstance(task_meta, dict) and bool(task_meta.get("remote_agent"))
         shared_files = None
-        if status in FINAL_STATUSES and result and task.get("session_id"):
+        finished_at = time.time()
+        detect = bool(status in FINAL_STATUSES and result and task.get("session_id")
+                      and not is_remote_turn)
+        try:
+            has_loop = asyncio.get_running_loop() is not None
+        except RuntimeError:
+            has_loop = False
+        if detect and not has_loop:
             from . import shared as _shared
-            # Recognition runs in a worker thread so a large shared directory
-            # never blocks the event loop (spec §4.5).
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                loop.create_task(self._detect_shared_files(receipt, task["session_id"], result))
-            else:
-                shared_files = _shared.detect_refs(_shared.shared_dir(self.db, task["session_id"]), result)
-        self.db.update_task(receipt, status=status, result=result, error=error, finished_at=time.time(),
+            shared_files = _shared.detect_refs(_shared.shared_dir(self.db, task["session_id"]), result)
+        self.db.update_task(receipt, status=status, result=result, error=error, finished_at=finished_at,
                             **({"exchange": 1} if is_exchange(task, status) else {}),
                             **({"shared_files": json.dumps(shared_files, ensure_ascii=False)}
                                if shared_files is not None else {}))
+        # Recognition runs in a worker thread so a large shared directory never
+        # blocks the event loop (spec §4.5); the write-back re-checks the task
+        # is still in this final state before touching it. A remote A2A turn
+        # leaves shared-file recognition to local turns (spec 0149 §5).
+        if detect and has_loop:
+            try:
+                self._start_shared_detection(receipt, task["session_id"], result, status, finished_at)
+            except Exception:
+                log.exception("could not start shared detection for %s", receipt)
         # A task session is one turn: when it ends, the background shells it
         # started die with it (ADR 0026). A conversation keeps its shells for
         # the turns still to come.
@@ -2217,6 +2356,10 @@ class TaskManager:
         data = {"status": status}
         if error:
             data["error"] = error
+        if result is not None and status in FINAL_STATUSES:
+            # 终态 status 事件带 result（spec §4.6）：流式读接口 shared_links=1
+            # 据此改写链接，面板也能直接看到结论。
+            data["result"] = result
         if shared_files is not None:
             self.emit(receipt, "shared_files", {"files": shared_files})
         self.emit(receipt, "status", data)

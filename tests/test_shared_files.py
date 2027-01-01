@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 from pathlib import Path
 
@@ -121,4 +122,143 @@ def test_upload_rules_limit_and_collisions(env):
     s.db.set_setting("shared_upload_max_mb", 1)
     big = io.BytesIO(b"x" * (1024 * 1024 + 10))
     assert up(sid, "big.bin", big).status_code == 413
+    assert not (d / "big.bin").exists()  # L-02: 413 leaves no half-written file
     assert shared.cleanup_orphans(s.db) == 0
+
+
+def test_head_headers_match_get_and_streaming_range(env):
+    s, sid, _, _, share_id, d, _ = env
+    c = TestClient(create_app(s))
+    (d / "hello.txt").write_bytes(b"abcdef")
+    get = c.get(f"/shared/{share_id}/hello.txt")
+    head = c.head(f"/shared/{share_id}/hello.txt")
+    assert get.status_code == 200 and head.status_code == 200
+    assert head.content == b"" and head.headers["content-length"] == get.headers["content-length"] == "6"
+    assert head.headers["content-type"] == get.headers["content-type"]
+    # Range: GET returns just the slice; HEAD carries the same length/range headers.
+    rng = c.get(f"/shared/{share_id}/hello.txt", headers={"Range": "bytes=1-3"})
+    assert rng.status_code == 206 and rng.content == b"bcd"
+    assert rng.headers["content-length"] == "3" and rng.headers["content-range"] == "bytes 1-3/6"
+    rhead = c.head(f"/shared/{share_id}/hello.txt", headers={"Range": "bytes=1-3"})
+    assert rhead.status_code == 206 and rhead.headers["content-length"] == "3"
+    assert rhead.headers["content-range"] == "bytes 1-3/6" and rhead.content == b""
+    # Wrapped markdown: HEAD has the same length/type as the GET page.
+    (d / "note.md").write_text("# Title\n\nA < b & c > d\n", encoding="utf-8")
+    page = c.get(f"/shared/{share_id}/note.md", headers={"Sec-Fetch-Dest": "document"})
+    phead = c.head(f"/shared/{share_id}/note.md", headers={"Sec-Fetch-Dest": "document"})
+    assert page.status_code == 200 and "text/html" in page.headers["content-type"]
+    assert phead.headers["content-length"] == page.headers["content-length"]
+    assert phead.content == b""
+    # A large file streams and ranges read only the requested slice.
+    payload = b"0123456789" * 100_000
+    (d / "big.bin").write_bytes(payload)
+    whole = c.get(f"/shared/{share_id}/big.bin")
+    assert whole.status_code == 200 and len(whole.content) == len(payload)
+    assert whole.headers["content-length"] == str(len(payload))
+    mid = c.get(f"/shared/{share_id}/big.bin", headers={"Range": "bytes=100-199"})
+    assert mid.status_code == 206 and mid.content == payload[100:200]
+    assert mid.headers["content-length"] == "100"
+
+
+def test_markdown_wrapper_does_not_double_escape(env):
+    s, sid, _, _, share_id, d, _ = env
+    c = TestClient(create_app(s))
+    source = '# Title\n\nA < b & c > d "q" `x`\n'
+    (d / "doc.md").write_bytes(source.encode("utf-8"))
+    page = c.get(f"/shared/{share_id}/doc.md", headers={"Sec-Fetch-Dest": "document"})
+    assert page.status_code == 200 and "text/html" in page.headers["content-type"]
+    html = page.text
+    start = html.index('<script id="src" type="text/plain">') + len('<script id="src" type="text/plain">')
+    end = html.index("</script>", start)
+    payload = html[start:end]
+    assert json.loads(payload) == source
+    assert "&lt;" not in payload and "&amp;" not in payload and "&quot;" not in payload
+    assert "JSON.parse(document.getElementById('src').textContent)" in html
+    assert "</script>" not in payload
+
+
+def test_upload_eexist_retry_next_sequence_and_partial_cleanup(env, monkeypatch):
+    s, sid, _, _, _, d, _ = env
+    calls = {"n": 0}
+    real_open = shared.os.open
+
+    def flaky_open(path, flags, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise FileExistsError(path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(shared.os, "open", flaky_open)
+    source = io.BytesIO(b"hello")
+    out = shared.save_upload(s.db, sid, "note.txt", source.read, 50)
+    assert out == {"path": "note-1.txt", "size": 5}
+    assert (d / "note-1.txt").read_bytes() == b"hello"
+
+
+def test_open_checked_posix_closes_every_fd(monkeypatch):
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    def run(parts, final_mode, dir_mode=stat_mod.S_IFDIR | 0o755):
+        opened, closed = [], []
+        counter = iter(range(3, 50))
+
+        def fake_open(path, flags, *args, **kwargs):
+            fd = next(counter)
+            opened.append(fd)
+            return fd
+
+        def fake_close(fd):
+            closed.append(fd)
+
+        def fake_fstat(fd):
+            mode = dir_mode if fd == opened[1] or len(opened) == 2 and fd == opened[0] else stat_mod.S_IFREG | 0o644
+            return SimpleNamespace(st_mode=mode)
+
+        def fake_stat(path, dir_fd=None, follow_symlinks=False):
+            return SimpleNamespace(st_mode=final_mode)
+
+        monkeypatch.setattr(shared.os, "open", fake_open)
+        monkeypatch.setattr(shared.os, "close", fake_close)
+        monkeypatch.setattr(shared.os, "fstat", fake_fstat)
+        monkeypatch.setattr(shared.os, "stat", fake_stat)
+        result = shared._open_checked_posix(Path("/base"), parts)
+        return result, opened, closed
+
+    # success: directories 3/4 closed; the returned file fd (5) stays open for the caller
+    result, opened, closed = run(["d", "f"], stat_mod.S_IFREG | 0o644)
+    assert result is not None and result[0] == 5
+    assert 3 in closed and 4 in closed and 5 not in closed
+    # final path is a directory: base fd is closed and None returned
+    result, opened, closed = run(["d"], stat_mod.S_IFDIR | 0o755)
+    assert result is None and closed == opened
+    # an intermediate segment is not a directory: every opened fd closed
+    def run_bad(monkeypatch):
+        opened, closed = [], []
+        counter = iter(range(10, 50))
+
+        def fake_open(path, flags, *args, **kwargs):
+            fd = next(counter)
+            opened.append(fd)
+            return fd
+
+        monkeypatch.setattr(shared.os, "open", fake_open)
+        monkeypatch.setattr(shared.os, "close", lambda fd: closed.append(fd))
+        monkeypatch.setattr(shared.os, "fstat", lambda fd: SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o644))
+        monkeypatch.setattr(shared.os, "stat", lambda *a, **k: SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o644))
+        res = shared._open_checked_posix(Path("/base"), ["d", "f"])
+        return res, opened, closed
+
+    res, opened, closed = run_bad(monkeypatch)
+    assert res is None and closed == opened
+
+
+def test_purge_once_removes_orphan_shared_dirs(env):
+    import asyncio
+    s, sid, _, _, _, d, _ = env
+    orphan = d.parent / "s_orphan_without_session"
+    orphan.mkdir(parents=True)
+    (orphan / "x.txt").write_text("x", encoding="utf-8")
+    asyncio.run(s.tasks._purge_once())
+    assert not orphan.exists()
+    assert d.exists()

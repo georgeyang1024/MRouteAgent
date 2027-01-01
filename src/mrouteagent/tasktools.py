@@ -182,9 +182,10 @@ def replace_shared_links(text: str, task: dict | None, *, base: str = "", share_
     return shared.rewrite_links(text, refs, share_id, base)
 
 
-def render_task(task_id: str, task: dict | None) -> str:
+def render_task(task_id: str, task: dict | None, *, rewrite=None) -> str:
     """What the caller sees of one task: status, then the result or the failure
-    reason. Model, rounds, timing and token usage stay in the panel."""
+    reason. Model, rounds, timing and token usage stay in the panel. `rewrite`
+    optionally rewrites a task's result text (external MCP outputs)."""
     if task is None:
         return f"### {task_id}\nstatus: not found (unknown id, or the task has expired)"
     status = task["status"]
@@ -204,7 +205,10 @@ def render_task(task_id: str, task: dict | None) -> str:
         # task's status, so `wait` and `status` hand it back alongside the
         # original state; an over_limit task's result is the conclusion it wrote
         # (ADR 0103).
-        text += "\n\n" + task["result"]
+        result_text = task["result"]
+        if rewrite is not None:
+            result_text = rewrite(task, result_text)
+        text += "\n\n" + result_text
     if status in FINAL_STATUSES and task.get("error"):
         text += "\n\n" + task["error"]
     if task.get("conclusion_error"):
@@ -212,12 +216,12 @@ def render_task(task_id: str, task: dict | None) -> str:
     return text
 
 
-def render_tasks(ids: list[str], tasks: list[dict | None]) -> str:
+def render_tasks(ids: list[str], tasks: list[dict | None], *, rewrite=None) -> str:
     unfinished = [i for i, t in zip(ids, tasks) if t is not None and t["status"] not in FINAL_STATUSES]
     head = f"{len(ids) - len(unfinished)} of {len(ids)} tasks finished."
     if unfinished:
         head += f" Still unfinished: {json.dumps(unfinished)}. Call `wait` with these ids to get their results."
-    return "\n\n".join([head, *(render_task(i, t) for i, t in zip(ids, tasks))])
+    return "\n\n".join([head, *(render_task(i, t, rewrite=rewrite) for i, t in zip(ids, tasks))])
 
 
 class TaskTools:
@@ -271,9 +275,45 @@ class TaskTools:
                 except ToolError as e:
                     raise BadArguments(str(e)) from None
                 tasks = await self.manager.wait_all(ids, timeout, parent["id"] if parent else None)
-            return render_tasks(ids, tasks), all(t is None for t in tasks)
+            rewrite = None
+            if parent is None:
+                # 对外（MCP）结果总是替换好共享链接（spec §4.6）；本服务内模型
+                # 调用（parent 有值）保持原文，不泄露共享 id。
+                refreshed = []
+                for t in tasks:
+                    if t is not None and t.get("status") in FINAL_STATUSES and t.get("result"):
+                        await self.manager.ensure_shared_files(t["id"])
+                        current = self.manager.get(t["id"])
+                        if current is not None:
+                            t = current
+                    refreshed.append(t)
+                tasks = refreshed
+                rewrite = self._external_rewrite()
+            return render_tasks(ids, tasks, rewrite=rewrite), all(t is None for t in tasks)
         except (BadArguments, TaskMessageError) as e:
             return str(e), True
+
+    def _external_rewrite(self):
+        """Rewrite a task result with full shared links for an external (MCP)
+        caller; no public_url and no request address keeps the plain text."""
+        base = str(self.db.get_setting("public_url") or "").rstrip("/")
+        if not base:
+            return None
+
+        def rewrite(task: dict | None, text: str) -> str:
+            if not task or not text:
+                return text
+            session_id = task.get("session_id") or ""
+            share_id = ""
+            if session_id:
+                row = self.db.one("SELECT share_id FROM sessions WHERE id = ?", (session_id,))
+                share_id = (row or {}).get("share_id") or ""
+                if not share_id:
+                    from . import shared as _shared
+                    share_id = _shared.ensure_share_id(self.db, session_id)
+            return replace_shared_links(text, task, base=base, share_id=share_id)
+
+        return rewrite
 
     def _send_message(self, args: dict, caller: str, parent: dict | None) -> str:
         receipt = args.get("id")
