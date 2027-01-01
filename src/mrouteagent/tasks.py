@@ -20,7 +20,7 @@ from .agent import (Agent, OverLimit, TaskFailed, is_team_member_session, load_s
 from .assistant import ASSISTANT_CALLER
 from .defaults import CONCLUSION_PROMPT, MAIN_AGENT_NAME, TEAM_SUMMARY_PROMPT, TEAM_SUMMARY_SYSTEM
 from . import files, skills, project_mcp, scratch
-from . import agents, computers, computer_transport
+from . import agents, computers, computer_transport, remote_agent
 
 from .tools import bgshell
 from .tools.shell import resolve_call_limit_s
@@ -78,7 +78,7 @@ def team_member_names(db, group_id: str, members: Iterable[dict]) -> list[dict]:
         agent = row.get("agent") or ""
         if agent and "display_name" not in row:
             if agent not in cache:
-                cache[agent] = agents.display_name(cwd, agent)
+                cache[agent] = agents.display_name(cwd, agent, db=db)
             row["display_name"] = cache[agent]
         out.append(row)
     return out
@@ -403,7 +403,7 @@ def team_timeline_listener(db, state=None):
                 return  # 触发它的群行已被撤回删除：不再补写子任务结论（ADR 0129）
             agent_name = task.get("agent") or ""
             task_session = db.get_session(task["session_id"]) or {}
-            who = (agents.display_name(task.get("cwd") or task_session.get("cwd") or ".", agent_name)
+            who = (agents.display_name(task.get("cwd") or task_session.get("cwd") or ".", agent_name, db=db)
                    if agent_name else "通用")
             speaker = f"子任务 {who}"
             mid = db.add_team_message(group, kind, speaker, receipt, text[:TEAM_CHILD_TEXT_LIMIT])
@@ -1457,14 +1457,18 @@ class TaskManager:
         task = self.db.get_task(receipt)
         if task is None:
             raise TaskMessageError(f"Task {receipt} not found (unknown id, or the task has expired).")
-        if (task.get("mode") or "task") != "task":
-            raise TaskMessageError(
-                f"{receipt} is a conversation message, not an AgentTask: only AgentTasks accept additional "
-                "messages. Use the conversation's own queue, withdraw or interrupt to talk to a conversation.")
         try:
             meta = json.loads(task.get("meta") or "{}")
         except (TypeError, ValueError):
             meta = {}
+        if isinstance(meta, dict) and meta.get("remote_agent"):
+            raise TaskMessageError(
+                f"{receipt} is a remote A2A Agent turn: appending messages or reopening remote "
+                "A2A turns is not supported.")
+        if (task.get("mode") or "task") != "task":
+            raise TaskMessageError(
+                f"{receipt} is a conversation message, not an AgentTask: only AgentTasks accept additional "
+                "messages. Use the conversation's own queue, withdraw or interrupt to talk to a conversation.")
         if isinstance(meta, dict) and (meta.get("computer_id") or meta.get("computer_remote")):
             raise TaskMessageError(
                 f"{receipt} runs on a remote computer: appending messages to remote computer tasks "
@@ -1895,6 +1899,70 @@ class TaskManager:
             return ""  # let Agent.run raise its own error message
         return str(definition["keys"].get("computer") or "")
 
+    def _merge_task_meta(self, receipt: str, updates: dict) -> None:
+        try:
+            current = json.loads((self.db.get_task(receipt) or {}).get("meta") or "{}")
+        except (TypeError, ValueError):
+            current = {}
+        if not isinstance(current, dict):
+            current = {}
+        current.update(updates)
+        self.db.update_task(receipt, meta=json.dumps(current, ensure_ascii=False))
+
+    async def _run_remote_agent(self, receipt: str, task: dict, session: dict | None,
+                                remote_row: dict, limit: float) -> None:
+        """One turn against a remote A2A agent (ADR 0149 §3/§4)."""
+        if (task.get("mode") or "task") == "compact":
+            self._finish(receipt, "failed", error="远程 A2A Agent 会话不支持压缩", reopen_unread=False)
+            return
+        instruction = task.get("instruction") or ""
+        session_id = (session or {}).get("id") or task.get("session_id") or ""
+        run_row = dict(remote_row)
+        stored = self.db.get_remote_agent(run_row.get("name") or "")
+        run_row["token"] = (stored or {}).get("token") or ""
+        try:
+            outcome = await remote_agent.run_turn(run_row, instruction, session_id,
+                                                  time_limit_s=limit)
+        except asyncio.CancelledError:
+            if self._stopping:
+                raise
+            outcome = {"status": "cancelled", "result": None, "error": "本轮已取消",
+                       "meta": {"remote_agent": {"name": remote_row.get("name") or "",
+                                                 "url": remote_row.get("url") or "",
+                                                 "protocol": remote_row.get("protocol") or "",
+                                                 "remote_task_id": "", "context_id": session_id}}}
+        except Exception as e:
+            log.exception("remote A2A turn %s crashed", receipt)
+            outcome = {"status": "failed", "result": None,
+                       "error": f"远程 A2A 轮次异常：{type(e).__name__}", "meta": {}}
+        status = outcome.get("status")
+        if self._stopping and status == "cancelled":
+            raise asyncio.CancelledError()
+        meta = outcome.get("meta") if isinstance(outcome.get("meta"), dict) else {}
+        if meta.get("remote_agent") is not None:
+            self._merge_task_meta(receipt, meta)
+        if session is not None:
+            try:
+                history = json.loads(session.get("messages") or "[]")
+            except (TypeError, ValueError):
+                history = []
+            if not isinstance(history, list):
+                history = []
+            history.append({"role": "user", "content": instruction})
+            if status == "succeeded":
+                history.append({"role": "assistant", "content": outcome.get("result") or ""})
+            self.db.update_session(session["id"], messages=json.dumps(history, ensure_ascii=False))
+        if status == "succeeded":
+            self._finish(receipt, "succeeded", result=outcome.get("result") or "", reopen_unread=False)
+        elif status == "over_limit":
+            self._finish(receipt, "over_limit", result=outcome.get("result"),
+                         error=outcome.get("error"), reopen_unread=False)
+        elif status == "cancelled":
+            self._finish(receipt, "cancelled", error=outcome.get("error"), reopen_unread=False)
+        else:
+            self._finish(receipt, "failed", error=outcome.get("error") or "远程 A2A 轮次失败",
+                         reopen_unread=False)
+
     async def _run_one(self, receipt: str, reopened: bool = False) -> None:
         task = self.db.get_task(receipt)
         if task is None:
@@ -1916,6 +1984,12 @@ class TaskManager:
             clock.event = asyncio.Event()
         since = runclock.now()
         session = self.db.get_session(task["session_id"])
+        mode = task.get("mode") or "task"
+        remote_row = (remote_agent.session_remote_agent(self.db, session)
+                      if mode in ("chat", "compact") else None)
+        if remote_row is not None:
+            await self._run_remote_agent(receipt, task, session, remote_row, limit)
+            return
         target_id = self._remote_target(task, session)
         if target_id:
             settings = load_settings(self.db)

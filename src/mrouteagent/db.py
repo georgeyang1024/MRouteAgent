@@ -292,7 +292,7 @@ CREATE TABLE IF NOT EXISTS remote_agents (
   name TEXT PRIMARY KEY,
   display_name TEXT NOT NULL DEFAULT '',
   description TEXT NOT NULL DEFAULT '',
-  icon TEXT NOT NULL DEFAULT '🌐',
+  icon TEXT NOT NULL DEFAULT '🤖',
   url TEXT NOT NULL,
   protocol TEXT NOT NULL DEFAULT '1.0',
   token TEXT NOT NULL DEFAULT '',
@@ -1023,7 +1023,7 @@ class Database:
         return self.one("SELECT * FROM remote_agents WHERE name = ?", (name,))
 
     def create_remote_agent(self, name: str, url: str, protocol: str, token: str = "",
-                            display_name: str = "", description: str = "", icon: str = "🌐") -> dict:
+                            display_name: str = "", description: str = "", icon: str = "🤖") -> dict:
         now = time.time()
         self.execute(
             "INSERT INTO remote_agents(name, display_name, description, icon, url, protocol, token, created_at, updated_at) "

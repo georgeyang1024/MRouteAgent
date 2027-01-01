@@ -337,7 +337,7 @@ def team_member_prompt_section(db: Database, session: dict) -> str:
         tok = token(agent)
         if not agent:
             return f"{tok} (General agent)"
-        who = agents.display_name(cwd, agent)
+        who = agents.display_name(cwd, agent, db=db)
         if who and who != agent and who != MAIN_AGENT_NAME and not any(ch.isspace() for ch in who):
             return f"{tok}({who})"
         return tok

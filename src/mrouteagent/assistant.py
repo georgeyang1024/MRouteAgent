@@ -265,7 +265,7 @@ def update_settings(db: Database, body: dict) -> None:
             db.set_setting(key, value)
         elif key == "assistant_agent":
             try:
-                db.set_setting(key, agents.check_selection(value, str(root(db))))
+                db.set_setting(key, agents.check_selection(value, str(root(db)), db=db))
             except agents.AgentError as e:
                 raise AssistantError(400, str(e)) from e
         else:

@@ -20,7 +20,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import SERVER_NAME, __version__, a2a, access, agents, asr, attachments, assistant, changes, computers, computer_transport, files, generation, integrations, llm, ocr, shared, skills
+from . import SERVER_NAME, __version__, a2a, access, agents, asr, attachments, assistant, changes, computers, computer_transport, files, generation, integrations, llm, ocr, remote_agent, shared, skills
 from . import modelimport
 from . import project_mcp
 from . import schedules as sched
@@ -283,6 +283,32 @@ class AgentImportIn(BaseModel):
     same handler with a multipart ``file`` field instead."""
     path: str
     name: str | None = None
+
+
+class RemoteAgentCreateIn(BaseModel):
+    name: str = ""
+    display_name: str | None = None
+    icon: str | None = None
+    description: str | None = None
+    url: str = ""
+    protocol: str = ""
+    token: str | None = None
+
+
+class RemoteAgentUpdateIn(BaseModel):
+    name: str | None = None
+    display_name: str | None = None
+    icon: str | None = None
+    description: str | None = None
+    url: str | None = None
+    protocol: str | None = None
+    token: str | None = None
+
+
+class RemoteProbeIn(BaseModel):
+    url: str = ""
+    protocol: str = ""
+    token: str | None = None
 
 
 class AgentRenderIn(BaseModel):
@@ -841,7 +867,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         that is invalid, is refused here — the turn would fail on it anyway."""
         path = agents.find(cwd, name)
         if path is None:
-            names = [a["name"] for a in agents.available(cwd)]
+            if remote_agent.resolve_remote(db, cwd, name) is not None:
+                return {"name": name, "path": "", "keys": {}, "notes": [], "remote": True}
+            names = [a["name"] for a in agents.available(cwd, db=db)]
             hint = f"；可用的 agent：{', '.join(names)}" if names else "（该目录与系统目录都没有可用的 agent）"
             raise HTTPException(400, f"找不到 agent <{name}>：工作目录到仓库根的 .agents/agents 与系统目录都查过了{hint}")
         try:
@@ -855,7 +883,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         `auto: random` draws one now and pins it (ADR 0033), and no `model` key
         goes back to the choice of the chat settings. A pin pointing at no
         usable model falls back to the chat setting — a note, not a failure
-        (ADR 0116 §7)."""
+        (ADR 0116 §7). A remote A2A agent has no model key and leaves the
+        session's model fields untouched."""
+        if remote_agent.resolve_remote(db, cwd, name) is not None:
+            return None
         model = _agent_definition(cwd, name)["keys"].get("model")
         if not model:
             return {"model_id": None, "auto_order": None}
@@ -882,6 +913,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                  "error": "", "description": "", "computer": None}
         path = agents.find(cwd, name) if name else None
         if path is None:
+            remote_row = remote_agent.resolve_remote(db, cwd, name) if name else None
+            if remote_row is not None:
+                return remote_agent.brief(remote_row)
             brief.update(status="missing", error=f"agent <{name}> 找不到（工作目录与系统目录都查过了）")
             return brief
         try:
@@ -930,6 +964,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         name = (session.get("agent") or "")
         if not name:
             return {}
+        remote_row = remote_agent.session_remote_agent(db, session)
+        if remote_row is not None:
+            return {"brief": remote_agent.brief(remote_row), "config": None}
         try:
             assembled = state.agent.agent_config(session, {k: db.get_setting(k) for k in DEFAULT_SETTINGS})
         except agents.AgentError as e:
@@ -1008,6 +1045,14 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         cwd = os.path.abspath(os.path.expanduser(local_cwd(body.cwd.strip())))
         if not os.path.isdir(cwd):
             raise HTTPException(400, f"not a directory: {cwd}")
+        agent_raw = (body.agent or "").strip()[:64] if ("agent" in body.model_fields_set and body.agent) else ""
+        if agent_raw and remote_agent.resolve_remote(db, cwd, agent_raw) is not None:
+            # A remote A2A agent has no local model: creating a session with one
+            # applies no model fields at all (ADR 0149 §4).
+            skip = ("model_id", "auto_order", "random_model", "last_model")
+            body = body.model_copy(update={k: None for k in skip})
+            for key in skip:
+                body.model_fields_set.discard(key)
         if body.random_model:
             # "Random" in the new-session dialog (ADR 0033): one model drawn now
             # and pinned like any other. Drawn before the session exists, so
@@ -1043,7 +1088,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             if any(getattr(body, name) is not None for name in _SESSION_SETTINGS_FIELDS):
                 rename_session(gid, body)
             member_agents = [""]  # 通用 agent 隐式在场，排第一
-            for a in agents.available(cwd):
+            for a in agents.available(cwd, db=db):
                 if a.get("name") and a["name"] not in member_agents:
                     member_agents.append(a["name"])
             summary = db.get_team_summary(gid)  # 建群后的摘要边界（新群没有，游标为 0）
@@ -1057,7 +1102,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                     # 的模型选择（与 PUT /sessions 切 agent 同一语义），成员轮才真的
                     # 用自己定义的模型。没定义 model 的走各自位置系统配置。
                     sync = _agent_model_fields(cwd, name)
-                    if sync.get("model_id") is not None or sync.get("auto_order") is not None:
+                    if sync and (sync.get("model_id") is not None or sync.get("auto_order") is not None):
                         fields.update(sync)
                 db.update_session(mid, **fields)
                 if not name:
@@ -1178,6 +1223,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         is gone is listed as missing so the page can show it in red."""
         here = _agent_cwd(cwd)
         items = agents.list_agents(here)
+        local_names = {str(a["name"]).lower() for a in items}
+        for row in remote_agent.list_remote(db):
+            items.append(remote_agent.list_item(row, shadowed=str(row["name"]).lower() in local_names))
         known = {a["name"] for a in items}
         settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
         for name in (settings.get("integration_agent"), settings.get("assistant_agent")):
@@ -1205,6 +1253,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raw_computer = item.get("computer") or ""
             item["computer_id"] = raw_computer
             item["computer"] = computers.binding_view(db, raw_computer)
+            if item.get("kind") == "remote":
+                item["status"] = "ok"
+                continue
             if not item["ok"]:
                 item["status"] = "missing" if not item.get("path") else "error"
                 continue
@@ -1277,6 +1328,54 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         out = body.rows_to_yaml()
         return {"yaml": yaml.safe_dump(out, allow_unicode=True, sort_keys=False, width=4096)}
 
+    # 远程 A2A 自定义 Agent（ADR 0149；spec 0149 §2）。写方法走 panel 中间件；
+    # 响应永不含 token，只回 has_token。这些路由必须注册在 /agents/{name} 之前。
+    @api.get("/agents/remote")
+    def list_remote_agents():
+        return [remote_agent.public_remote(row) for row in remote_agent.list_remote(db)]
+
+    @api.post("/agents/remote")
+    def create_remote_agent(body: RemoteAgentCreateIn):
+        try:
+            row = remote_agent.create_remote(
+                db, body.name, body.url, body.protocol, token=body.token or "",
+                display_name=body.display_name or "", description=body.description or "",
+                icon=body.icon or "🤖")
+        except remote_agent.RemoteAgentError as e:
+            raise HTTPException(400, str(e)) from None
+        return {**remote_agent.public_remote(row), "ok": True}
+
+    @api.post("/agents/remote/probe")
+    async def probe_remote_agent(body: RemoteProbeIn):
+        try:
+            url = remote_agent.validate_remote_url(body.url)
+        except remote_agent.RemoteAgentError as e:
+            return JSONResponse(status_code=400,
+                                content={"detail": str(e), "ok": False, "reason": "url"})
+        if body.protocol not in remote_agent.PROTOCOLS:
+            raise HTTPException(400, "协议只能是 0.3.0 或 1.0")
+        token = body.token or ""
+        if len(token) > remote_agent.MAX_TOKEN_CHARS:
+            raise HTTPException(400, f"令牌最多 {remote_agent.MAX_TOKEN_CHARS} 个字符")
+        return await remote_agent.probe_card(url, body.protocol, token)
+
+    @api.put("/agents/remote/{name}")
+    def update_remote_agent(name: str, body: RemoteAgentUpdateIn):
+        fields = {key: getattr(body, key) for key in body.model_fields_set}
+        try:
+            row = remote_agent.update_remote(db, name, fields)
+        except remote_agent.RemoteAgentError as e:
+            raise HTTPException(400, str(e)) from None
+        if row is None:
+            raise HTTPException(404, f"找不到远程 Agent <{name}>")
+        return {**remote_agent.public_remote(row), "ok": True}
+
+    @api.delete("/agents/remote/{name}")
+    def delete_remote_agent(name: str):
+        if not remote_agent.delete_remote(db, name):
+            raise HTTPException(404, f"找不到远程 Agent <{name}>")
+        return {"ok": True}
+
     @api.get("/agents/{name}/raw")
     def agent_raw(name: str, cwd: str = ""):
         """The unmodified YAML text and parsed keys of a system or project
@@ -1284,6 +1383,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         here = _agent_cwd(cwd)
         path = agents.find(here, name)
         if path is None:
+            if remote_agent.resolve_remote(db, here, name) is not None:
+                raise HTTPException(400, "远程 A2A Agent 没有本地定义")
             raise HTTPException(404, f"找不到 agent <{name}>")
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
@@ -1304,6 +1405,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         slot = _agent_slot(slot)
         here = _agent_cwd(cwd, slot)
         if agents.find(here, name) is None:
+            if remote_agent.resolve_remote(db, here, name) is not None:
+                raise HTTPException(400, "远程 A2A Agent 没有本地提示词")
             raise HTTPException(404, f"找不到 agent <{name}>")
         cfg = _agent_assembled(slot, name, here)
         settings = {k: db.get_setting(k) for k in DEFAULT_SETTINGS}
@@ -1326,6 +1429,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         source, inactive marks, Skill/MCP statuses and the notes of a turn."""
         slot = _agent_slot(slot)
         here = _agent_cwd(cwd, slot)
+        remote_row = remote_agent.resolve_remote(db, here, name)
+        if remote_row is not None:
+            return remote_agent.detail_response(remote_row)
         brief = _agent_brief(here, name)
         try:
             cfg = _agent_assembled(slot, name, here)
@@ -1364,6 +1470,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         except agents.AgentError as e:
             raise HTTPException(400, str(e)) from e
         target = _system_agent_path(name)
+        if not target.exists() and remote_agent.remote_name_taken(db, name):
+            raise HTTPException(400, f"agent <{name}> 与远程 A2A Agent 重名（不分大小写）")
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
@@ -1388,6 +1496,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             return _update_agent_a2a(name, body["a2a"], cwd)
         path = _system_agent_path(name)
         if not path.is_file():
+            if remote_agent.remote_name_taken(db, name):
+                raise HTTPException(400, f"agent <{name}> 与远程 A2A Agent 重名（不分大小写）")
             # 项目 agent 只读：项目里的同名文件不能用系统写接口盖掉
             if agents.find(_agent_cwd(cwd), name) is not None:
                 raise HTTPException(409, f"agent <{name}> 是项目 agent，只读，不能修改")
@@ -1549,7 +1659,10 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if selected or (agent_given and not selected):
             fields["agent"] = selected
         effective_agent = selected if agent_given else agent_now
-        if effective_agent:
+        remote_selected = bool(selected and remote_agent.resolve_remote(db, current["cwd"], selected) is not None)
+        effective_remote = bool(effective_agent and (
+            remote_selected or remote_agent.resolve_remote(db, current["cwd"], effective_agent) is not None))
+        if effective_agent and not effective_remote:
             blocked = [k for k in _AGENT_LOCKED_FIELDS if k in body.model_fields_set]
             if blocked:
                 raise HTTPException(400, f"this session runs under agent <{effective_agent}>: "
@@ -1567,30 +1680,31 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # A selected agent's own `model` key replaces whatever the body says
         # about the model (ADR 0116 §6): the session keeps the applied choice
         # as its own, so the picker beside the editor still works afterwards.
-        model_sync = _agent_model_fields(current["cwd"], selected) if selected else None
-        if model_sync is None and "model_id" in body.model_fields_set and "auto_order" in body.model_fields_set:
-            raise HTTPException(400, "model_id and auto_order are exclusive")
-        if model_sync is None and body.random_model:
-            # Draw now and pin (ADR 0033); the TUI's `/model random`.
-            if "model_id" in body.model_fields_set or "auto_order" in body.model_fields_set:
-                raise HTTPException(400, "random_model excludes model_id and auto_order")
-            body = body.model_copy(update={"model_id": _draw_model()["id"], "random_model": None})
-        if model_sync is not None:
-            fields.update(model_sync)
-        elif "model_id" in body.model_fields_set:
-            # A positive id pins the session to that model; there is no sentinel.
-            if not body.model_id or body.model_id < 1:
-                raise HTTPException(400, "model_id must be a positive model id")
-            if db.get_model(body.model_id) is None:
-                raise HTTPException(400, "model not found")
-            fields["model_id"] = body.model_id
-            fields["auto_order"] = None
-        elif "auto_order" in body.model_fields_set:
-            if body.auto_order not in ("auto", *Scheduler.SORT_ORDERS):
-                raise HTTPException(400, f"auto_order must be one of: auto, {', '.join(Scheduler.SORT_ORDERS)}")
-            # "auto" stores NULL: the turn follows the system's model_sort_chat.
-            fields["auto_order"] = body.auto_order if body.auto_order != "auto" else None
-            fields["model_id"] = None
+        model_sync = None if effective_remote else (_agent_model_fields(current["cwd"], selected) if selected else None)
+        if not effective_remote:
+            if model_sync is None and "model_id" in body.model_fields_set and "auto_order" in body.model_fields_set:
+                raise HTTPException(400, "model_id and auto_order are exclusive")
+            if model_sync is None and body.random_model:
+                # Draw now and pin (ADR 0033); the TUI's `/model random`.
+                if "model_id" in body.model_fields_set or "auto_order" in body.model_fields_set:
+                    raise HTTPException(400, "random_model excludes model_id and auto_order")
+                body = body.model_copy(update={"model_id": _draw_model()["id"], "random_model": None})
+            if model_sync is not None:
+                fields.update(model_sync)
+            elif "model_id" in body.model_fields_set:
+                # A positive id pins the session to that model; there is no sentinel.
+                if not body.model_id or body.model_id < 1:
+                    raise HTTPException(400, "model_id must be a positive model id")
+                if db.get_model(body.model_id) is None:
+                    raise HTTPException(400, "model not found")
+                fields["model_id"] = body.model_id
+                fields["auto_order"] = None
+            elif "auto_order" in body.model_fields_set:
+                if body.auto_order not in ("auto", *Scheduler.SORT_ORDERS):
+                    raise HTTPException(400, f"auto_order must be one of: auto, {', '.join(Scheduler.SORT_ORDERS)}")
+                # "auto" stores NULL: the turn follows the system's model_sort_chat.
+                fields["auto_order"] = body.auto_order if body.auto_order != "auto" else None
+                fields["model_id"] = None
         if body.mcp is not None and body.system_mcp is None:
             body.system_mcp = body.mcp  # the legacy single switch maps to the system's
         switches = {k: v for k, v in (("project_mcp", body.project_mcp), ("system_mcp", body.system_mcp),
@@ -1957,13 +2071,29 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
     @api.post("/sessions/{session_id}/messages")
     async def send_message(session_id: str, request: Request, body: MessageIn):
         _session_writable(session_id)
-        _not_integration(db.get_session(session_id))
+        session = db.get_session(session_id)
+        _not_integration(session)
         shared_files = getattr(body, "shared_files", None) or []
         if not body.text.strip():
             if body.attachments or shared_files:
                 raise HTTPException(400, "a message with files needs text too")
             raise HTTPException(400, "the message is empty")
-        session = db.get_session(session_id)
+        remote_row = None
+        if session and session["source"] == TEAM_SOURCE:
+            members = team_member_names(db, session_id, db.team_members(session_id, deleted=False))
+            general = next((m for m in members if not m["agent"]), None)
+            mentions = parse_mentions(body.text.strip(), members)
+            target = next((m for m in members if m["agent"] == mentions[0]), None) if mentions else general
+            target_session = db.get_session(target["id"]) if target and target.get("id") else None
+            remote_row = remote_agent.session_remote_agent(db, target_session)
+        else:
+            remote_row = remote_agent.session_remote_agent(db, session)
+        if remote_row is not None:
+            # Remote A2A agents take text only (ADR 0149 §4).
+            if body.attachments or shared_files:
+                raise HTTPException(400, "远程 A2A Agent 会话只收文字，不能发送图片或共享文件")
+            if remote_agent.FILE_REF_RE.search(body.text):
+                raise HTTPException(400, remote_agent.FILE_REF_ERROR)
         base = shared.shared_dir(db, session_id)
         uploads = []
         if shared_files:
@@ -2075,9 +2205,17 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
 
     # -- images (ADR 0053) ----------------------------------------------------
     @api.post("/attachments")
-    async def upload_attachment(file: UploadFile = File(...)):
+    async def upload_attachment(file: UploadFile = File(...),
+                                form_session: str = Form("", alias="session_id"),
+                                query_session: str = Query("", alias="session_id")):
         """One image, already shrunk by the client: kept by content, its id is
         the file name. A write like any other: it needs an access token."""
+        sid = form_session or query_session
+        if sid:
+            upload_session = db.get_session(sid)
+            if (upload_session and not upload_session["deleted_at"]
+                    and remote_agent.session_remote_agent(db, upload_session) is not None):
+                raise HTTPException(409, "远程 A2A Agent 会话只收文字，不能上传图片")
         data = await file.read(attachments.MAX_BYTES + 1)
         try:
             row = await asyncio.to_thread(state.agent.store.save, data)
@@ -2106,6 +2244,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         # 回收站里和没这个会话都不能挂文件：否则保留期清理看不到它。
         if not session or session["deleted_at"]:
             raise HTTPException(404, "session not found")
+        if remote_agent.session_remote_agent(db, session) is not None:
+            raise HTTPException(409, "远程 A2A Agent 会话只收文字，不能上传文件")
         data = await file.read(files.MAX_BYTES + 1)
         store = files.Store(db)
         try:
@@ -2146,6 +2286,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             raise HTTPException(404, "session not found")
         _a2a_readonly(session_id)
         _not_integration(session)
+        if remote_agent.session_remote_agent(db, session) is not None:
+            raise HTTPException(400, "远程 A2A Agent 会话不支持压缩（上下文在远端）")
         if json.loads(session["messages"]) == [] and not db.one(
                 "SELECT 1 AS x FROM tasks WHERE session_id = ? AND status IN ('queued', 'running') LIMIT 1",
                 (session_id,)):
@@ -3378,7 +3520,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         if "integration_agent" in data:
             try:
                 data["integration_agent"] = agents.check_selection(data["integration_agent"],
-                                                                    str(integrations.root(db)))
+                                                                    str(integrations.root(db)), db=db)
             except agents.AgentError as e:
                 raise HTTPException(400, str(e)) from None
         if "integration_model_sort" in data:
@@ -3443,6 +3585,8 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                     and not session.get("team_id") and not caller.startswith("a2a:")))
         if not allowed:
             raise HTTPException(409, "该会话不能上传共享文件（只有人在面板里说话的对话与团队会话可以）")
+        if remote_agent.session_remote_agent(db, session) is not None:
+            raise HTTPException(409, "远程 A2A Agent 会话只收文字，不能上传共享文件")
         return session
 
     @api.post("/sessions/{session_id}/shared-files")

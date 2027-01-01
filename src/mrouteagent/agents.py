@@ -219,13 +219,23 @@ def load(path: str, name: str | None = None) -> dict:
     return parse(text, name, path)
 
 
-def display_name(cwd: str, name: str, system_dir: str | None = None) -> str:
+def display_name(cwd: str, name: str, system_dir: str | None = None, db=None) -> str:
     """agent 对外显示的名字：YAML 的 ``name``，没定义就是 agent 名本身。
-    找不到文件或文件有误时退回 agent 名，不抛错——显示名不该让一轮失败。"""
+    找不到文件或文件有误时退回 agent 名，不抛错——显示名不该让一轮失败。
+    给了 db 时，文件找不到再查远程 A2A Agent 的显示名（ADR 0149）。"""
+    if db is None and system_dir is not None and not isinstance(system_dir, (str, os.PathLike)):
+        db, system_dir = system_dir, None
     if not name:
         return ""
     path = find(cwd, name, system_dir)
     if path is None:
+        if db is not None:
+            try:
+                row = db.get_remote_agent(name)
+            except Exception:
+                row = None
+            if row is not None:
+                return row.get("display_name") or name
         return name
     try:
         return load(path, name)["keys"].get("name") or name
@@ -281,15 +291,31 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
     return found
 
 
-def available(cwd: str, system_dir: str | None = None) -> list[dict]:
+def available(cwd: str, system_dir: str | None = None, db=None) -> list[dict]:
     """该工作目录可用的 agent（项目优先，只列加载成功的）：委派段与「找不到
-    agent」的报错列这份。"""
-    return [a for a in list_agents(cwd, system_dir) if a["ok"]]
+    agent」的报错列这份。给了 db 时含远程 A2A Agent（被项目/系统同名遮住的不列）。"""
+    if db is None and system_dir is not None and not isinstance(system_dir, (str, os.PathLike)):
+        db, system_dir = system_dir, None
+    local = list_agents(cwd, system_dir)
+    out = [a for a in local if a["ok"]]
+    if db is not None:
+        taken = {str(a["name"]).lower() for a in local}
+        try:
+            from . import remote_agent
+            rows = remote_agent.list_remote(db)
+        except Exception:
+            rows = []
+        for row in rows:
+            if str(row["name"]).lower() in taken:
+                continue
+            out.append(remote_agent.list_item(row))
+    return out
 
 
-def check_selection(name, cwd: str) -> str:
+def check_selection(name, cwd: str, db=None) -> str:
     """设置页选中项的校验：空＝通用 agent；否则名字合规、文件存在且内容有效。
-    有问题抛 AgentError，调用方（面板接口）翻成 400；这里不替人改选别的 agent。"""
+    有问题抛 AgentError，调用方（面板接口）翻成 400；这里不替人改选别的 agent。
+    给了 db 时，文件找不到再查远程 A2A Agent（ADR 0149）。"""
     name = str(name or "").strip()
     if not name:
         return ""
@@ -298,7 +324,14 @@ def check_selection(name, cwd: str) -> str:
         raise AgentError(f"agent <{name}> 不合规：{problem}")
     path = find(cwd, name)
     if path is None:
-        names = [a["name"] for a in available(cwd)]
+        if db is not None:
+            try:
+                row = db.get_remote_agent(name)
+            except Exception:
+                row = None
+            if row is not None:
+                return name
+        names = [a["name"] for a in available(cwd, db=db)]
         hint = f"；可用的 agent：{', '.join(names)}" if names else "（该目录与系统目录都没有可用的 agent）"
         raise AgentError(f"找不到 agent <{name}>：工作目录到仓库根的 .agents/agents 与系统目录都查过了{hint}")
     load(path, name)  # 有误的文件不能在设置页被选中
