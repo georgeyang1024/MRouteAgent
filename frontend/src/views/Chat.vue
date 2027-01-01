@@ -26,11 +26,13 @@ import TeamTraceModal from '../components/TeamTraceModal.vue'
 import UiIcon from '../components/UiIcon.vue'
 import UiDatePicker from '../components/UiDatePicker.vue'
 import UiSelect from '../components/UiSelect.vue'
+import AgentTreeSelect from '../components/AgentTreeSelect.vue'
 import { copyText } from '../clipboard'
 import { askConfirm } from '../confirm'
 import { applySkill, completionList, keyAction, moveActive, skillQuery } from '../skillComplete'
 import { MAIN_AGENT_NAME, agentQuery, agentModelText, agentSwitchNeedsConfirm, applyAgent as applyAgentMention, applyMention,
   chipName, chipText, chipTitle, completionList as agentCompletionList, mentionList } from '../agentComplete'
+import { agentModelDisplay, flatAgents } from '../agentTree'
 import AgentConfigCard from '../components/AgentConfigCard.vue'
 import { placePopup } from '../popupPos'
 import { isRemoteAgent, isRemoteSession, remoteBadge } from '../remoteAgents'
@@ -846,14 +848,19 @@ const agentCandidates = ref([])
 const agentLoad = reactive({ seq: 0, cwd: '', status: 'loading' })
 const agentMenu = ref(false) // the chip's popup: the same list the "@" popup shows
 const agentSlot = ref(null) // the chip and its popup, so a click outside closes the popup
+// 层级（ADR 0148 补充、UI 规范 §8）：平铺候选按树先序排，被同名遮盖与无有效
+// 上级的辅助 Agent 不列出；辅助项带 parent/crumb，远程项带 A2A 徽标信息。
 const agentOptions = computed(() => [
   { name: MAIN_AGENT_NAME, label: t('chat.agentMain'), icon: '🤖', description: t('chat.agentMainHint'),
     source: 'main', status: 'ok', error: '' },
-  ...agentCandidates.value.map((a) => ({
-    name: a.name, label: a.display_name || a.name, icon: a.icon || '🤖', description: a.description || '',
-    model: a.model, source: a.source, status: a.ok ? 'ok' : 'error',
-    error: (a.errors || []).join('; '), notes: a.notes || [],
-    remote: isRemoteAgent(a), remoteUrl: a.remote?.url || '', remoteProtocol: a.remote?.protocol || a.protocol,
+  ...flatAgents(agentCandidates.value).map((a) => ({
+    name: a.name, label: a.label, icon: a.icon, description: a.description,
+    model: a.model, source: a.source,
+    status: a.ok === false || a.status === 'error' || a.status === 'missing' ? 'error' : 'ok',
+    error: a.error || (a.errors || []).join('; '), notes: a.notes || [],
+    remote: a.remote, remoteUrl: a.remoteUrl || '', remoteProtocol: a.remoteProtocol,
+    parent: a.parent, internal: a.internal, ancestors: a.ancestors, crumb: a.crumb,
+    depth: a.depth, hasChildren: a.hasChildren,
   })),
 ])
 // 只有新建对话下拉多一项建群入口；胶囊、@ 补全和设置弹窗的 agent 列表不变。
@@ -1062,17 +1069,51 @@ function takeAgentKey(e) {
 // dialog can show an agent that is not selected yet (the new-conversation one).
 const agentPreview = ref(null) // { name, config, error }
 const agentPreviewRemote = computed(() => !!agentPreview.value && isRemoteAgent(agentPreview.value))
+let agentPreviewSeq = 0
 async function loadAgentPreview(name, cwd) {
-  if (!name || name === MAIN_AGENT_NAME) {
+  const seq = ++agentPreviewSeq
+  agentPreview.value = null
+  if (!name || name === MAIN_AGENT_NAME) return
+  try {
+    const out = await api.get(`/agents/${encodeURIComponent(name)}?` +
+      new URLSearchParams({ cwd: cwd || '', slot: 'chat' }))
+    if (seq !== agentPreviewSeq) return
+    agentPreview.value = out
+  } catch (e) {
+    if (seq !== agentPreviewSeq) return
+    agentPreview.value = { name, config: null, brief: { name, status: 'error', error: e.message } }
+  }
+}
+// 新建对话对话框的 Agent 与模型格（UI 规范 §8.4 / §12.4）：选中的 Agent 是远程
+// 还是本地、它定义的模型、无效原因，都直接取自分组后的下拉选项与预览。
+const dialogAgentOption = computed(() => dialogAgentOptions.value.find((a) => a.name === form.agent) || null)
+const dialogAgentRemote = computed(() => !!(dialogAgentOption.value && dialogAgentOption.value.remote)
+  || (!!agentPreview.value && agentPreview.value.name === form.agent && isRemoteAgent(agentPreview.value)))
+const dialogAgentModel = computed(() => agentModelDisplay(dialogAgentOption.value && dialogAgentOption.value.model, {
+  followSystem: t('chat.agentModelFollowSystem'),
+  random: t('chat.agentModelRandom'),
+  auto: (order) => t('chat.autoOrder_' + order),
+}))
+const dialogAgentError = computed(() => {
+  if (!useDialogAgent.value || dialogAgentRemote.value) return ''
+  const preview = agentPreview.value
+  if (preview && preview.name === form.agent) {
+    return preview.brief && preview.brief.status !== 'ok' ? (preview.brief.error || t('chat.agentInvalid')) : ''
+  }
+  const opt = dialogAgentOption.value
+  return opt && opt.status === 'error' ? (opt.error || t('chat.agentInvalid')) : ''
+})
+const dialogAgentFoldCount = computed(() => {
+  const keys = agentPreview.value && agentPreview.value.config && agentPreview.value.config.keys
+  return keys ? Object.keys(keys).length : 0
+})
+function onDialogAgentChange(name) {
+  if (isTeamChoice(name)) {
+    agentPreviewSeq++
     agentPreview.value = null
     return
   }
-  try {
-    agentPreview.value = await api.get(`/agents/${encodeURIComponent(name)}?` +
-      new URLSearchParams({ cwd: cwd || '', slot: 'chat' }))
-  } catch (e) {
-    agentPreview.value = { name, config: null, brief: { name, status: 'error', error: e.message } }
-  }
+  loadAgentPreview(name, form.cwd.trim())
 }
 // The actual-configuration cards (new-conversation dialog, session settings
 // dialog) are the shared AgentConfigCard: agent-defined keys flat, the keys
@@ -1159,10 +1200,11 @@ function openSubDialog(which) {
   else loadSkills() // fresh list every time the pane opens
 }
 // The settings dialog's agent dropdown: the same "next turn on" choice the
-// composer's chip makes, with the same warning. Cancelling (or a failed PUT)
-// puts the select back to the agent the conversation actually still uses.
-async function tuneAgent(e) {
-  if (!(await switchAgent(e.target.value))) e.target.value = session.value?.agent || MAIN_AGENT_NAME
+// composer's chip makes, with the same warning. The tree select shows the
+// session's stored agent (a failed or cancelled switch leaves it unchanged,
+// so the trigger stays on the agent the conversation actually still uses).
+async function tuneAgent(name) {
+  await switchAgent(name)
 }
 
 // A new scheduled task for this session: the "+" menu only creates one. The
@@ -2712,6 +2754,9 @@ const context = computed(() => {
   const task = [...(session.value?.tasks || [])].reverse().find((x) => x.context_window)
   return task ? { tokens: task.context_tokens, window: task.context_window, pct: Math.min(100, (task.context_tokens / task.context_window) * 100) } : null
 })
+// 上下文块的完整提示（≤420px 只留进度条时 title 仍带完整用量，UI 规范 §8.5）
+const contextTitle = computed(() => (context.value
+  ? `${t('detail.context')} ${fmtContext(context.value.tokens, context.value.window)}` : t('detail.context')))
 
 // "/compact [instructions]" typed as a message asks for a compaction instead of a turn of talk.
 const COMPACT = /^\/compact(\s+([\s\S]*))?$/
@@ -3491,7 +3536,7 @@ async function confirmPurge() {
                         :title="a.status === 'error' ? a.error : a.description"
                         @mousedown.prevent="pickAgent(a.name, a.mention)">
                   <span class="plus-icon">{{ a.icon }}</span>
-                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span v-if="!isTeam" class="small muted"> · {{ agentListModel(a) }}</span></span></span>
+                  <span class="plus-text"><strong class="mono"><span v-if="a.crumb" class="ag-crumb">{{ a.crumb }} › </span>{{ a.label }}<span v-if="a.internal" class="src-tag ag-aux-tag">{{ t('chat.agentAux') }}</span><span v-if="a.remote" class="a2a-tag" :title="a.remoteUrl ? t('remoteAgent.badgeTitle', { url: a.remoteUrl }) : ''">{{ remoteBadge(a.remoteProtocol) }}</span></strong><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span v-if="!isTeam" class="small muted"> · {{ agentListModel(a) }}</span></span></span>
                 </button>
               </template>
               <p v-else class="muted small" style="margin: 6px">{{ t('chat.agentCompleteEmpty') }}</p>
@@ -3607,7 +3652,7 @@ async function confirmPurge() {
                 <button v-for="a in agentOptions" :key="a.name" type="button" role="menuitem" class="plus-item"
                         :title="a.status === 'error' ? a.error : a.description" @click="pickAgent(a.name)">
                   <span class="plus-icon">{{ a.icon }}</span>
-                  <span class="plus-text"><strong class="mono">{{ a.label }}</strong><span v-if="a.remote" class="a2a-tag" :title="a.remoteUrl">{{ remoteBadge(a.remoteProtocol) }}</span><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span class="small muted"> · {{ agentListModel(a) }}</span></span></span>
+                  <span class="plus-text"><strong class="mono"><span v-if="a.crumb" class="ag-crumb">{{ a.crumb }} › </span>{{ a.label }}<span v-if="a.internal" class="src-tag ag-aux-tag">{{ t('chat.agentAux') }}</span></strong><span v-if="a.remote" class="a2a-tag" :title="a.remoteUrl ? t('remoteAgent.badgeTitle', { url: a.remoteUrl }) : ''">{{ remoteBadge(a.remoteProtocol) }}</span><span class="hint" :class="{ 'error-text': a.status === 'error' }">{{ a.status === 'error' ? (a.error || t('chat.agentInvalid')) : a.description }}<span class="small muted"> · {{ agentListModel(a) }}</span></span></span>
                   <span v-if="a.name === (session.agent || MAIN_AGENT_NAME)" class="small muted">{{ t('chat.agentCurrent') }}</span>
                   <span v-else-if="a.remote" class="small muted">{{ t('chat.agentSrcRemote') }}</span>
                   <span v-else-if="a.source !== 'main'" class="small muted">{{ t(a.source === 'project' ? 'chat.agentSrcProject' : 'chat.agentSrcSystem') }}</span>
@@ -3633,7 +3678,7 @@ async function confirmPurge() {
             </div>
             <!-- 顺序（2026-12-12 对换）：agent 胶囊、模型（自适应填满/收缩，上限 550px）、
                  上下文用量，缓存命中率垫后 -->
-            <div v-if="context && !sessionRemote" class="ctx" :title="t('detail.context')">
+            <div v-if="context && !sessionRemote" class="ctx" :title="contextTitle">
               <div class="small muted">{{ t('detail.context') }} {{ fmtContext(context.tokens, context.window) }}</div>
               <div class="meter"><div :class="{ hot: context.pct >= 85 }" :style="{ width: context.pct + '%' }"></div></div>
             </div>
@@ -3658,112 +3703,117 @@ async function confirmPurge() {
        outside never closes a dialog: only the explicit buttons do (ADR 0136).
        While the directory picker is open the dialog steps behind it. -->
   <div v-if="creating && !browsing" class="modal-mask fit">
-    <form class="modal" style="max-width: 560px; max-height: 100%; overflow: auto" @submit.prevent="createSession">
-      <div class="row" style="margin-bottom: 10px; flex-wrap: nowrap">
-        <h2 style="margin: 0">＋ {{ t('chat.newTitle') }}</h2>
-        <span class="spacer"></span>
-        <button type="button" class="ghost" @click="creating = false">{{ t('common.cancel') }}</button>
-      </div>
-      <label class="field">
-        <span>{{ t('chat.newCwd') }}</span>
-        <div class="row" style="flex-wrap: nowrap">
-          <input v-model="form.cwd" class="mono" required spellcheck="false" :placeholder="t('chat.pathPlaceholder')" />
-          <button type="button" class="ghost" @click="browsing = true">{{ t('chat.browse') }}</button>
-        </div>
-      </label>
-      <label class="field">
-        <span>{{ t('chat.infoName') }}</span>
-        <input type="text" v-model="form.title" :placeholder="t('chat.untitled')" maxlength="200" />
-      </label>
-      <!-- 选 agent（spec 0116 §6）：选中后它接管模型/开关/限额，卡片列出实际配置；
-           agent 与模型在同一行（2026-12-12），agent 占 1/3 宽、模型占剩下的 2/3；
-           选了 agent 后模型选择归它管、不显示，agent 下拉仍只占 1/3；选回 main 恢复原表单 -->
-      <div class="row" style="margin-bottom: 14px; align-items: flex-start">
-        <label class="field" :title="t('chat.agentPickHint')" style="flex: 0 1 33.33%; min-width: 0; margin: 0">
-          <span>{{ t('chat.agentLabel') }}</span>
-          <select v-model="form.agent" @change="form.agent !== TEAM_VALUE && loadAgentPreview(form.agent, form.cwd.trim())">
-            <option v-for="a in dialogAgentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
-          </select>
-        </label>
-        <label v-if="useDialogAgent && agentPreviewRemote" class="field" :title="t('chat.remoteModelHint')" style="flex: 1; min-width: 0; margin: 0">
-          <span>{{ t('chat.modelLabel') }}</span>
-          <input :value="t('chat.remoteModelHint')" disabled />
-        </label>
-        <label v-else-if="!useDialogAgent" class="field" :title="t('chat.sessionModel')" style="flex: 1; min-width: 0; margin: 0">
-          <span>{{ t('chat.modelLabel') }}</span>
-          <UiSelect
-            v-model="form.choice"
-            :disabled="!form.choice"
-            :options="[
-              { value: 'last', label: `${t('chat.lastUsed')}${form.lastModel ? ' · ' + form.lastModel.label : ''}` },
-              { value: 'random', label: t('chat.randomModel') },
-              ...pickerAuto,
-              ...selectableModels.map((m) => ({
-                value: 'm:' + m.id,
-                label: `${pickName(m)}${m.vision ? ' · Vision' : ''}${modelState(m) ? ' · ' + modelState(m) : ''}`,
-              })),
-            ]"
-          />
-        </label>
-      </div>
-      <p v-if="isTeamChoice(form.agent)" class="hint" style="margin: -6px 0 10px">{{ t('chat.teamPickHint') }}</p>
-      <template v-if="useDialogAgent">
-        <template v-if="agentPreviewRemote">
-          <!-- 远程 A2A Agent 没有本地配置与提示词；不能按本地 brief 判错（ux-review R1） -->
-          <p class="hint" style="margin: 0 0 6px">{{ t('remoteAgent.noYaml') }}</p>
-        </template>
-        <template v-else>
-          <p v-if="agentPreview && agentPreview.brief?.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
-            ⚠ {{ agentPreview.brief?.error || t('chat.agentInvalid') }}
-          </p>
-          <AgentConfigCard v-else-if="agentPreview?.config?.keys && Object.keys(agentPreview.config.keys).length" :config="agentPreview.config" />
-          <p class="hint" style="margin: 0 0 6px">{{ t('chat.agentModelSwapHint') }}</p>
-        </template>
-      </template>
-      <template v-else>
-      <!-- 工具次数、对话时限、压缩阈值一行，1:1:2，一个「跟随默认」管三个（ADR 0059、0047，2026-12-12） -->
-      <div class="row limits-row">
-        <label class="field" :title="t('chat.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
-          <span>{{ t('chat.maxSteps') }}</span>
-          <input type="number" min="0" step="1" v-model.number="form.limits.steps" :disabled="!form.defaults" @input="form.limits.stepsFollow = false" />
-        </label>
-        <label class="field" :title="t('chat.timeoutHint')" style="flex: 1; min-width: 0; margin: 0">
-          <span>{{ t('chat.timeout') }}</span>
-          <input type="number" min="0" step="1" v-model.number="form.limits.timeout" :disabled="!form.defaults" @input="form.limits.timeoutFollow = false" />
-        </label>
-        <label class="field" :title="t('chat.thresholdHint')" style="flex: 2; min-width: 0; margin: 0">
-          <span>{{ t('chat.threshold') }}</span>
-          <div class="row" style="flex-wrap: nowrap; gap: 8px">
-            <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0" v-model.number="form.limits.pct" :disabled="!form.defaults"
-                   @input="form.limits.pctFollow = false" />
-            <output class="limits-pct">{{ form.limits.pct }}%</output>
+    <!-- 新建对话框（UI 规范 §8.4）：标题独立一行，Agent 与模型并排，开关一行三个，
+         Agent 完整配置收进可展开的一行，页脚放错误与按钮；720px 高视口无滚动条 -->
+    <form class="modal ag-newchat" @submit.prevent="createSession">
+      <h2>＋ {{ t('chat.newTitle') }}</h2>
+      <div class="ag-newchat-body">
+        <label class="field">
+          <span>{{ t('chat.newCwd') }}</span>
+          <div class="row ag-newchat-cwd">
+            <input v-model="form.cwd" class="mono" required spellcheck="false" :placeholder="t('chat.pathPlaceholder')" />
+            <button type="button" class="ghost" @click="browsing = true">{{ t('chat.browse') }}</button>
           </div>
         </label>
-      </div>
-      <label class="row limits-follow" :title="t('chat.timeoutHint')">
-        <input type="checkbox" :checked="form.limits.stepsFollow && form.limits.timeoutFollow && form.limits.pctFollow" :disabled="!form.defaults"
-               @change="followLimits(form.limits, $event.target.checked)" />{{ followLimitsLabel(true) }}
-      </label>
-      <p class="hint" style="margin: 0 0 6px" :title="t('chat.newSwitchHint')">
-        {{ form.defaults ? t('chat.newSwitchHint') : t('chat.newDefaultsLoading') }}
-      </p>
-      <div class="row preset-row" style="flex-wrap: wrap; gap: 6px; margin: 0 0 6px">
-        <button v-for="p in SWITCH_PRESETS" :key="p.key" type="button" class="ghost preset-btn"
-                :disabled="!form.defaults" @click="applyPreset(p)">{{ t('chat.newPreset_' + p.key) }}</button>
-      </div>
-      <div class="new-switch-grid">
-        <label v-for="s in visibleNewSwitches" :key="s.key" class="row switch-row" :class="{ wide: s.wide }" :title="t(s.hint)">
-          <input type="checkbox" v-model="form.switches[s.key]" :disabled="!form.defaults" />
-          <span class="ellipsis">{{ t(s.label) }}</span>
+        <label class="field">
+          <span>{{ t('chat.infoName') }}</span>
+          <input type="text" v-model="form.title" :placeholder="t('chat.untitled')" maxlength="200" />
         </label>
+        <!-- 选 agent（spec 0116 §6、ADR 0148 补充）：Agent 格用可搜索层级下拉，模型格
+             始终占位；选了自定义 Agent 时模型由它定义（不可改），远程显示由远端决定 -->
+        <div class="ag-newchat-grid">
+          <div class="field ag-newchat-agent" :title="t('chat.agentPickHint')">
+            <span>{{ t('chat.agentLabel') }}</span>
+            <AgentTreeSelect
+              v-model="form.agent"
+              :options="dialogAgentOptions"
+              :placeholder="t('chat.agentMain')"
+              @change="onDialogAgentChange"
+            />
+            <p v-if="dialogAgentError" class="error-text small ag-newchat-err" :title="dialogAgentError">⚠ {{ dialogAgentError }}</p>
+          </div>
+          <div class="field ag-newchat-model" :title="dialogAgentRemote ? t('chat.remoteModelHint') : (useDialogAgent ? t('chat.agentModelHint') : t('chat.sessionModel'))">
+            <span>{{ t('chat.modelLabel') }}</span>
+            <template v-if="useDialogAgent && dialogAgentRemote">
+              <UiSelect :model-value="''" disabled :options="[{ value: '', label: t('chat.remoteModelHint') }]"
+                        :title="t('chat.remoteModelHint')" />
+            </template>
+            <template v-else-if="useDialogAgent">
+              <UiSelect :model-value="''" disabled :options="[{ value: '', label: dialogAgentModel }]"
+                        :title="dialogAgentModel" />
+              <p class="hint ag-newchat-model-hint">{{ t('chat.agentModelHint') }}</p>
+            </template>
+            <UiSelect v-else
+              v-model="form.choice"
+              :disabled="!form.choice"
+              :options="[
+                { value: 'last', label: `${t('chat.lastUsed')}${form.lastModel ? ' · ' + form.lastModel.label : ''}` },
+                { value: 'random', label: t('chat.randomModel') },
+                ...pickerAuto,
+                ...selectableModels.map((m) => ({
+                  value: 'm:' + m.id,
+                  label: `${pickName(m)}${m.vision ? ' · Vision' : ''}${modelState(m) ? ' · ' + modelState(m) : ''}`,
+                })),
+              ]"
+            />
+          </div>
+        </div>
+        <p v-if="isTeamChoice(form.agent)" class="hint ag-newchat-note">{{ t('chat.teamPickHint') }}</p>
+        <template v-if="useDialogAgent">
+          <template v-if="agentPreviewRemote">
+            <!-- 远程 A2A Agent 没有本地配置与提示词；不能按本地 brief 判错（ux-review R1） -->
+            <p class="hint ag-newchat-note">{{ t('remoteAgent.noYaml') }}</p>
+          </template>
+          <details v-else-if="dialogAgentFoldCount" class="agent-fold ag-newchat-fold">
+            <summary>{{ t('chat.agentConfigFold', { n: dialogAgentFoldCount }) }}</summary>
+            <AgentConfigCard v-if="agentPreview?.config?.keys" :config="agentPreview.config" />
+          </details>
+        </template>
+        <template v-else>
+        <!-- 工具次数、对话时限、压缩阈值一行，1:1:2，一个「跟随默认」管三个（ADR 0059、0047，2026-12-12） -->
+        <div class="row limits-row">
+          <label class="field" :title="t('chat.stepsHint')" style="flex: 1; min-width: 0; margin: 0">
+            <span>{{ t('chat.maxSteps') }}</span>
+            <input type="number" min="0" step="1" v-model.number="form.limits.steps" :disabled="!form.defaults" @input="form.limits.stepsFollow = false" />
+          </label>
+          <label class="field" :title="t('chat.timeoutHint')" style="flex: 1; min-width: 0; margin: 0">
+            <span>{{ t('chat.timeout') }}</span>
+            <input type="number" min="0" step="1" v-model.number="form.limits.timeout" :disabled="!form.defaults" @input="form.limits.timeoutFollow = false" />
+          </label>
+          <label class="field" :title="t('chat.thresholdHint')" style="flex: 2; min-width: 0; margin: 0">
+            <span>{{ t('chat.threshold') }}</span>
+            <div class="row" style="flex-wrap: nowrap; gap: 8px">
+              <input type="range" min="20" max="95" step="1" style="flex: 1; min-width: 0" v-model.number="form.limits.pct" :disabled="!form.defaults"
+                     @input="form.limits.pctFollow = false" />
+              <output class="limits-pct">{{ form.limits.pct }}%</output>
+            </div>
+          </label>
+        </div>
+        <label class="row limits-follow" :title="t('chat.timeoutHint')">
+          <input type="checkbox" :checked="form.limits.stepsFollow && form.limits.timeoutFollow && form.limits.pctFollow" :disabled="!form.defaults"
+                 @change="followLimits(form.limits, $event.target.checked)" />{{ followLimitsLabel(true) }}
+        </label>
+        <p class="hint ag-newchat-note" :title="t('chat.newSwitchHint')">
+          {{ form.defaults ? t('chat.newSwitchHint') : t('chat.newDefaultsLoading') }}
+        </p>
+        <div class="row preset-row">
+          <button v-for="p in SWITCH_PRESETS" :key="p.key" type="button" class="ghost preset-btn"
+                  :disabled="!form.defaults" @click="applyPreset(p)">{{ t('chat.newPreset_' + p.key) }}</button>
+        </div>
+        <div class="new-switch-grid">
+          <label v-for="s in visibleNewSwitches" :key="s.key" class="row switch-row" :class="{ wide: s.wide }" :title="t(s.hint)">
+            <input type="checkbox" v-model="form.switches[s.key]" :disabled="!form.defaults" />
+            <span class="ellipsis">{{ t(s.label) }}</span>
+          </label>
+        </div>
+        <div v-if="form.switches.vision" class="vision-notes">
+          <p v-if="!hasVisionModel" class="warn-line"><UiIcon name="alert" :size="14" /> {{ t('chat.visionNoModel') }}</p>
+          <p v-if="ocr" class="hint">{{ ocr.available ? t('chat.ocrOn') : t('chat.ocrOff') }}<code v-if="!ocr.available" class="mono">{{ ocr.install }}</code></p>
+        </div>
+        </template>
       </div>
-      <div v-if="form.switches.vision" class="vision-notes">
-        <p v-if="!hasVisionModel" class="warn-line"><UiIcon name="alert" :size="14" /> {{ t('chat.visionNoModel') }}</p>
-        <p v-if="ocr" class="hint">{{ ocr.available ? t('chat.ocrOn') : t('chat.ocrOff') }}<code v-if="!ocr.available" class="mono">{{ ocr.install }}</code></p>
-      </div>
-      </template>
-      <p v-if="formError" class="error-text">{{ formError }}</p>
-      <div class="row">
+      <div class="modal-foot ag-newchat-foot">
+        <span v-if="formError" class="error-text small ag-newchat-foot-err" :title="formError">⚠ {{ formError }}</span>
         <span class="spacer"></span>
         <button type="button" class="ghost" @click="creating = false">{{ t('common.cancel') }}</button>
         <button type="submit" :disabled="!form.cwd.trim()">{{ t('chat.newCreate') }}</button>
@@ -3973,12 +4023,10 @@ async function confirmPurge() {
       <!-- 本对话的 agent（spec 0116 §6）：选了 agent 时开关与限额由它的配置接管，
            下面只列实际配置卡片；选回 main 恢复原表单。换下拉即换 agent（下一轮生效）。 -->
       <!-- 群聊不能切成单聊 agent（ADR 0121 v1 边界） -->
-      <label v-if="!isTeam" class="field" :title="t('chat.agentPickHint')">
+      <div v-if="!isTeam" class="field" :title="t('chat.agentPickHint')">
         <span>{{ t('chat.agentLabel') }}</span>
-        <select :value="session.agent || MAIN_AGENT_NAME" @change="tuneAgent($event)">
-          <option v-for="a in agentOptions" :key="a.name" :value="a.name">{{ a.icon }} {{ a.label }}</option>
-        </select>
-      </label>
+        <AgentTreeSelect :model-value="session.agent || MAIN_AGENT_NAME" :options="agentOptions" @change="tuneAgent" />
+      </div>
       <template v-if="sessionIsAgent">
         <p v-if="agentInfo && agentInfo.status !== 'ok'" class="error-text small" style="margin: 0 0 6px">
           ⚠ {{ agentInfo.error || t('chat.agentInvalid') }}

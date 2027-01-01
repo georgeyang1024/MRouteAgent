@@ -158,6 +158,8 @@ const detailEditable = computed(() => !!detail.value?.system && !!detail.value?.
 // 对外显示的名字：YAML 的 name（未定义时就是 agent 名）；路由与保存仍用 agent 名。
 const detailDisplay = computed(() =>
   detail.value?.brief?.display_name || detail.value?.display_name || detail.value?.name || '')
+// 辅助 Agent（internal，UI 规范 §8.2）：列表行与详情头名称行都带「辅助」标记
+const detailInternal = computed(() => !!(detail.value?.internal ?? detail.value?.brief?.internal))
 
 // 场景约束（ADR 0116 第 2 节的钳制表）：哪些 key 在哪些场景不适用；
 // agent 自己定义了的那几项带 ⚠，没定义的照常走各场景的系统配置。
@@ -289,6 +291,7 @@ function copyProject(row) {
       <span v-if="detail.name && detail.name !== detailDisplay" class="mono muted small">{{ detail.name }}</span>
       <span class="src-tag" :class="{ agent: rowSource(detail) === 'project' }"
             :title="rowSource(detail) === 'shadowed' ? t('agentSettings.shadowedHint') : ''">{{ sourceLabel(detail) }}</span>
+      <span v-if="detailInternal" class="src-tag" :title="t('agentSettings.internalHint')">{{ t('agentSettings.internal') }}</span>
       <span class="tag" :class="agentStatus(detail)">{{ statusLabel(detail) }}</span>
       <span v-if="detail.path" class="mono muted small">{{ detail.path }}</span>
     </div>
@@ -449,7 +452,8 @@ function copyProject(row) {
             <template v-else>
               <td class="nowrap">{{ row.icon || '🤖' }}
                 <button class="link mono" :title="row.name" @click="openDetail(row)">{{ row.display_name || row.name }}</button>
-                <span v-if="row.display_name && row.display_name !== row.name" class="mono muted small" style="margin-left: 4px">{{ row.name }}</span></td>
+                <span v-if="row.display_name && row.display_name !== row.name" class="mono muted small" style="margin-left: 4px">{{ row.name }}</span>
+                <span v-if="row.internal" class="src-tag" style="margin-left: 4px" :title="t('agentSettings.internalHint')">{{ t('agentSettings.internal') }}</span></td>
               <td class="nowrap"><span class="src-tag" :class="{ agent: rowSource(row) === 'project' }"
                 :title="rowSource(row) === 'shadowed' ? t('agentSettings.shadowedHint') : ''">{{ sourceLabel(row) }}</span></td>
               <td>{{ row.description || (row.errors || []).join('；') || '—' }}</td>

@@ -964,7 +964,10 @@ details.ev.model-switch > summary .when { color: var(--muted); }
 /* 群待处理列表（票 06）：@ 标记挤在文本前面，窄窗口让文本省略 */
 .composer .team-queue .team-mentions { display: inline-flex; flex: none; gap: 4px; }
 .composer .team-queue .team-mention { color: var(--accent); font-size: 12px; }
-.composer-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+/* 输入区按钮行不换行（UI 规范 §8.5）：停止/发送不缩，说明文字先截断，再缩上下文、
+   Agent 胶囊与模型；极端窄时整行横向滚动作为兜底 */
+.composer-row { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; overflow-x: auto; }
+.composer-row > button { flex: none; white-space: nowrap; }
 .plus { position: relative; flex: none; }
 .plus-btn { width: 32px; height: 32px; padding: 0; border-radius: 50%; font-size: 16px; line-height: 1; }
 .plus-btn.open { background: var(--code-bg); }
@@ -996,17 +999,19 @@ details.ev.model-switch > summary .when { color: var(--muted); }
    必须给小的固定 basis（2026-12-12 二次修复）：
    32(＋)+160(agent)+150(模型)+170(上下文)+~100(命中率)+~150(两按钮)+80(gap)
    ≈ 842 < composer 的 900，排队发送不再跳行 */
-.composer .ctx { min-width: 0; max-width: 220px; flex: 0 1 170px; text-align: left; }
+.composer .ctx { min-width: 0; max-width: 220px; flex: 0 1 150px; text-align: left; }
 .composer .ctx .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-pick { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 270px; }
-.model-pick .small { flex: none; }
-/* 模型选框自适应（2026-12-12 修复换行）：随剩余空间伸缩，上限 550px（用户定）。
-   basis 固定 150px（见 .composer .ctx 的算法），长模型名超出部分由
-   .ui-select-value 的省略号截断，不再把缓存命中/发送按钮挤到下一行 */
-.composer .model-pick { flex: 1 1 150px; min-width: 0; }
+/* 说明性文字（模型标签）最先被压成省略号（UI 规范 §8.5） */
+.model-pick .small { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 模型选框自适应（2026-12-12 修复换行；§8.5 改不换行后的优先级）：最后被压到 72px
+   为止，内部已有省略号，长模型名不再把缓存命中/发送按钮挤到下一行 */
+.composer .model-pick { flex: 1 1 72px; min-width: 72px; }
 .composer .model-pick .ui-select-trigger { flex: 1 1 auto; width: auto; min-width: 72px; max-width: 550px; }
+.composer .agent-slot { flex: 0 1 auto; min-width: 48px; }
 .composer .agent-slot .agent-chip { max-width: 160px; }
-.cache-hit { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: help; }
+.cache-hit { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-variant-numeric: tabular-nums; cursor: help; }
 /* agent 胶囊（ADR 0116）：composer 行内可点的切换胶囊（agent-slot 内，弹层仿 plus-menu）。
    会话列表行、标题旁与轮次头里是同一颗的只读用例；agent 坏了（文件没了或定义有误）整颗转红。 */
 .model-switch-pick { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -1247,10 +1252,11 @@ table.facts { border-collapse: collapse; }
 .switch-row input { flex: none; margin-top: 3px; }
 .switch-row > span { min-width: 0; display: flex; flex-direction: column; }
 .switch-row .hint { margin: 2px 0 0; overflow-wrap: anywhere; }
-.new-switch-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: center; column-gap: 14px; }
-.new-switch-grid .switch-row { padding: 6px 0; align-items: center; }
+/* 新建对话对话框：开关一行三个（UI 规范 §8.4），单行省略，完整说明在 title */
+.new-switch-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 0; justify-content: stretch; }
+.new-switch-grid .switch-row { padding: 5px 0; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
 .new-switch-grid .switch-row input { margin-top: 0; }
-.new-switch-grid .switch-row > span { display: inline; line-height: 1.4; }
+.new-switch-grid .switch-row > span { display: inline; line-height: 1.4; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The conversation settings dialog: its plain switches two to a row, left-aligned
    with the MCP and Skills rows below them (which keep a row each). */
 .tune-switch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; }

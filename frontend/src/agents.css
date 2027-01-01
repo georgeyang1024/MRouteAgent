@@ -7,6 +7,9 @@
 
 :root {
   --ag-row-pad: 12px 4px;
+  --ag-indent: 18px;          /* 层级树每级缩进（UI 规范 §1.3） */
+  --ag-tree-row-h: 32px;      /* 下拉树单行高 */
+  --ag-tree-max-h: 320px;     /* 下拉树列表上限（弹层总高 ≤ 400px） */
   --sf-chip-h: 30px;
   --ag-preview-h: 80vh;
 }
@@ -121,10 +124,12 @@
   .sf-head { flex-wrap: wrap; }
 }
 
-/* ux-review M6：≤420px 保留 .ctx 进度条，隐藏 .cache-hit 与上下文文字行（具体紧凑尺寸
-   等实测再调，不遮挡既有布局） */
+/* ux-review M6 / UI 规范 §8.5：≤420px 保留 .ctx 进度条（收成约 56px 紧凑块，title 仍带完整用量），
+   隐藏 .cache-hit 与上下文文字行；发送/停止始终可见 */
 @media (max-width: 420px) {
+  .composer-row { gap: 6px; }
   .composer .cache-hit { display: none; }
+  .composer .ctx { flex: 0 0 56px; max-width: 56px; min-width: 0; }
   .composer .ctx > .small { display: none; }
 }
 
@@ -266,3 +271,88 @@
 .src-tag.a2a { background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
 .a2a-tag { display: inline-block; padding: 0 5px; border-radius: 7px; font-size: 10px; line-height: 15px;
   vertical-align: 1px; background: var(--secondary); color: var(--secondary-foreground); font-weight: 600; }
+
+/* —— 可搜索的层级下拉（票 12，UI 规范 §8.1）—— */
+.ag-tree-value { flex: 1 1 auto; display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.ag-tree-trigger-ico { flex: none; line-height: 1; }
+.ag-tree-trigger-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ag-tree-trigger .src-tag, .ag-tree-trigger .a2a-tag { flex: none; }
+
+.ag-tree-pop { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.ag-tree-search-row {
+  flex: none; display: flex; align-items: center; gap: 4px; height: 40px;
+  padding: 0 6px 0 10px; border-bottom: 1px solid var(--border);
+  background: var(--panel); position: sticky; top: 0; z-index: 1;
+}
+.ag-tree-search {
+  flex: 1 1 auto; min-width: 0; height: 100%; border: none; border-radius: 0;
+  background: transparent; box-shadow: none; padding: 0; font-size: 13px;
+}
+.ag-tree-search:focus { box-shadow: none; border-color: transparent; outline: none; }
+.ag-tree-clear {
+  flex: none; width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%;
+  background: transparent; color: var(--muted); box-shadow: none;
+}
+.ag-tree-clear:hover { color: var(--text); background: var(--code-bg); opacity: 1; }
+.ag-tree-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 4px; max-height: var(--ag-tree-max-h); }
+.ag-tree-row {
+  display: flex; align-items: center; gap: 6px; height: var(--ag-tree-row-h);
+  padding: 0 8px; border-radius: 5px; font-size: 13px; cursor: pointer;
+  white-space: nowrap; min-width: 0;
+}
+.ag-tree-row:hover, .ag-tree-row.cur { background: var(--secondary); }
+.ag-tree-row.selected { font-weight: 600; }
+.ag-tree-row.context { color: var(--muted); }
+.ag-tree-row .caret {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 16px; height: 16px; padding: 0; border: none; border-radius: 3px;
+  background: transparent; color: var(--muted); box-shadow: none; font-size: 10px; line-height: 1;
+}
+.ag-tree-row button.caret:hover { color: var(--text); background: var(--code-bg); opacity: 1; }
+.ag-tree-ico { flex: none; line-height: 1; }
+.ag-tree-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.ag-tree-row.selected .ag-tree-name { font-weight: 600; }
+.ag-tree-desc {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-size: 12.5px; margin-left: 4px;
+}
+.ag-tree-check { flex: none; color: var(--text); }
+.ag-tree-empty { margin: 0; padding: 12px 10px; }
+.ag-crumb { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ag-hit { background: var(--info-bg); color: var(--info); border-radius: 3px; }
+.ag-aux-tag { margin-left: 4px; }
+
+/* —— 新建对话对话框（票 12，UI 规范 §8.4）—— */
+.modal.ag-newchat {
+  max-width: 600px; width: calc(100vw - 32px); padding: 20px 22px;
+  display: flex; flex-direction: column; max-height: calc(100vh - 48px); overflow: hidden;
+}
+.ag-newchat h2 { flex: none; font-size: 18px; font-weight: 600; margin: 0 0 12px; }
+.ag-newchat-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.ag-newchat .field { margin-bottom: 10px; }
+.ag-newchat .field > span { margin-bottom: 4px; }
+.ag-newchat .ag-newchat-cwd { flex-wrap: nowrap; margin: 0; }
+.ag-newchat-grid {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px;
+  margin-bottom: 10px; align-items: start;
+}
+.ag-newchat-grid .field { margin: 0; }
+.ag-newchat-err { margin: 4px 0 0; }
+.ag-newchat-model-hint { margin: 3px 0 0; }
+.ag-newchat-note { margin: 0 0 6px; }
+.ag-newchat .limits-row { margin-bottom: 6px; }
+.ag-newchat .limits-follow { margin: 6px 0 8px; }
+.ag-newchat .preset-row { flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+.ag-newchat .new-switch-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 0; }
+.ag-newchat .new-switch-grid .switch-row { padding: 5px 0; overflow: hidden; }
+.ag-newchat .vision-notes { margin: 4px 0 6px; }
+.ag-newchat .ag-newchat-fold { margin: 0 0 10px; padding: 0; }
+.ag-newchat .ag-newchat-fold > summary { font-size: 12.5px; }
+.ag-newchat .ag-newchat-fold .agent-config-card { margin: 0 8px 8px; }
+.ag-newchat-foot { flex: none; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); align-items: center; }
+.ag-newchat-foot-err { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 640px) {
+  .modal.ag-newchat { max-height: calc(100vh - 24px); }
+  .ag-newchat-grid { grid-template-columns: 1fr; }
+  .ag-newchat .new-switch-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -7,6 +7,7 @@
 // one button creates it now.
 import { computed, onMounted, ref, watch } from 'vue'
 import UiSelect from '../components/UiSelect.vue'
+import AgentTreeSelect from '../components/AgentTreeSelect.vue'
 import { api, assistantOn } from '../api'
 import { t } from '../i18n'
 import { copyText } from '../clipboard'
@@ -344,17 +345,14 @@ onMounted(load)
     <p class="hint">{{ t('assistants.settingsHint') }}</p>
     <label class="row"><input v-model="form.enabled" type="checkbox" /> <strong>{{ t('assistants.enabled') }}</strong></label>
     <p class="hint">{{ t('assistants.enabledHint') }}</p>
-    <label class="field" style="max-width: 480px">
+    <div class="field" style="max-width: 480px">
       <span>{{ t('assistants.agent') }}</span>
-      <select v-model="form.agent" @change="loadAgentConfig">
-        <option v-for="a in agentOptions" :key="a.name" :value="a.name">
-          {{ a.icon }} {{ a.label }}<template v-if="a.name"> · {{ a.sourceLabel }}</template>
-        </option>
-      </select>
+      <AgentTreeSelect v-model="form.agent" :options="agentOptions" :placeholder="t('chat.agentMain')"
+                       :title="t('chat.agentPickHint')" @change="loadAgentConfig" />
       <p v-if="agentError" class="error-text">{{ t('integrations.agentBroken', { name: chosenAgent.label, error: agentError }) }}</p>
       <p v-for="(w, i) in agentWarnings" :key="i" class="warn-text small">⚠ {{ w }}</p>
       <p class="hint">{{ t('assistants.agentHint') }}</p>
-    </label>
+    </div>
     <label class="field" style="max-width: 480px">
       <span>{{ t('assistants.model') }} <span v-if="covered('model')" class="small muted" style="cursor: help" :title="coveredTitle()">🚫</span></span>
       <UiSelect

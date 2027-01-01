@@ -291,6 +291,10 @@ const messages = {
       agentMissing: 'missing', agentInvalid: 'invalid',
       agentCompleteEmpty: 'No matching agent.', agentLabel: 'Agent',
       agentPickHint: 'The agent this conversation runs under. The keys it defines override the system settings and lock their switches; the model can still be changed in the picker beside the editor.',
+      // 层级下拉与 @ 补全（ADR 0148 补充、UI 规范 §8）
+      agentAux: 'Aux', agentSearchPlaceholder: 'Search agents (name or description)', agentSearchClear: 'Clear search',
+      agentTreeEmpty: 'No matching agent', agentConfigFold: 'Show agent configuration ({n} items)',
+      agentModelHint: 'Model defined by the agent', agentModelFollowSystem: 'Follow the system default',
       // agent 团队（票 02）：建群入口、群时间线空态与删群确认
       teamName: '👥 agent团队',
       teamPickHint: 'Create a team: every available agent joins, with the General agent always present. No agent chip appears in the group.',
@@ -511,6 +515,7 @@ const messages = {
       description: 'Description', statusTitle: 'Status', usedBy: 'Used by',
       status: { ok: 'OK', warn: 'Notes', error: 'Invalid', missing: 'Missing' },
       source: 'Source', chars: 'chars', tools: 'tools', unseen: 'not in this list',
+      internal: 'Aux', internalHint: 'Auxiliary agent: never in the list sent to the model; listed under its parent in the @ list and pickers only when that parent is valid.',
       systemValueHint: 'Rows without the Defined tick follow the system configuration and are not written into the file; each row shows what the system has right now. Every scenario has its own settings page (chat, integration, sentinel) — what is shown here is the chat settings.',
       defined: 'Defined', choose: 'Choose…', remove: 'Remove', clear: 'Clear', chosen: 'Selected',
       promptPlaceholder: 'Example: you are a code reviewer. Read only, never edit.\n<rules>\n- List findings by severity.\n- Never change files.\n</rules>\n(The whole text is the role plus rules; <rules> sections and {cwd} {date} {os} {session_id} placeholders are supported.)',
@@ -1172,6 +1177,10 @@ const messages = {
       agentMissing: '文件缺失', agentInvalid: '定义有误',
       agentCompleteEmpty: '没有匹配的 agent。', agentLabel: 'Agent',
       agentPickHint: '本对话使用的 agent。它定义了的设置覆盖系统配置并锁住对应开关；模型仍可在输入框旁临时换。',
+      // 层级下拉与 @ 补全（ADR 0148 补充、UI 规范 §8）
+      agentAux: '辅助', agentSearchPlaceholder: '搜索 Agent（名字或描述）', agentSearchClear: '清空搜索',
+      agentTreeEmpty: '没有匹配的 Agent', agentConfigFold: '查看 Agent 配置（{n} 项）',
+      agentModelHint: '模型由 Agent 定义', agentModelFollowSystem: '跟随系统默认',
       // agent 团队（票 02）：建群入口、群时间线空态与删群确认
       teamName: '👥 agent团队',
       teamPickHint: '选中即建群：建群时全部可用的 agent 与通用 Agent一起加入，群内不再显示 agent 胶囊。',
@@ -1392,6 +1401,7 @@ const messages = {
       description: '说明', statusTitle: '状态', usedBy: '被谁用着',
       status: { ok: '正常', warn: '有提示', error: '有误', missing: '找不到' },
       source: '来源', chars: '字', tools: '个工具', unseen: '这里看不到',
+      internal: '辅助', internalHint: '辅助 Agent：不进给模型的清单；有有效上级时才在 @ 补全与选择器里列在上级下面。',
       systemValueHint: '没勾「定义」的行走系统配置，不写进文件；每一行显示系统现在是什么。各场景有自己的设置页（对话、接入、值守），这里显示的是对话设置的当前值。',
       defined: '定义', choose: '选择…', remove: '去掉', clear: '清空', chosen: '已选',
       promptPlaceholder: '示例：你是代码评审者。只读不改，输出问题清单。\n<rules>\n- 按严重程度列出问题。\n- 不改动文件。\n</rules>\n（整段＝角色＋规则；可用 <rules> 分节；支持 {cwd} {date} {os} {session_id} 占位符）',

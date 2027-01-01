@@ -12,6 +12,7 @@ import { api } from '../api'
 import { t } from '../i18n'
 import { coveredName, isCovered, modelChoice, slotAgentOptions } from '../slotAgent'
 import UiSelect from '../components/UiSelect.vue'
+import AgentTreeSelect from '../components/AgentTreeSelect.vue'
 
 const SORTS = ['random', 'low', 'high', 'usage', 'delivery', 'speed']
 const SORT_LABELS = { random: 'autoRandomEachTurn', low: 'autoSortLowFirst', high: 'autoSortHighFirst', usage: 'autoSortUsage',
@@ -148,17 +149,14 @@ async function save() {
       <a href="#/settings/system" style="white-space: nowrap">{{ t('integrations.apiNoticeLink') }}</a>
     </div>
     <p class="hint">{{ t('integrations.rootHint') }}</p>
-    <label class="field" style="max-width: 480px">
+    <div class="field" style="max-width: 480px">
       <span>{{ t('integrations.agent') }}</span>
-      <select v-model="form.agent" @change="loadAgentConfig">
-        <option v-for="a in agentOptions" :key="a.name" :value="a.name">
-          {{ a.icon }} {{ a.label }}<template v-if="a.name"> · {{ a.sourceLabel }}</template>
-        </option>
-      </select>
+      <AgentTreeSelect v-model="form.agent" :options="agentOptions" :placeholder="t('chat.agentMain')"
+                       :title="t('chat.agentPickHint')" @change="loadAgentConfig" />
       <p v-if="agentError" class="error-text">{{ t('integrations.agentBroken', { name: chosenAgent.label, error: agentError }) }}</p>
       <p v-for="(w, i) in agentWarnings" :key="i" class="warn-text small">⚠ {{ w }}</p>
       <p class="hint">{{ t('integrations.agentHint') }}</p>
-    </label>
+    </div>
     <label class="field" style="max-width: 480px">
       <span>{{ t('integrations.model') }} <span v-if="covered('model')" class="small muted" style="cursor: help" :title="coveredTitle()">🚫</span></span>
       <UiSelect

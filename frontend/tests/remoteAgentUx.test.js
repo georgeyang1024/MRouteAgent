@@ -12,13 +12,15 @@ test('R1: a remote agent in the new-conversation dialog is never reported as bro
   const src = read('../src/views/Chat.vue')
   assert.match(src, /const agentPreviewRemote = computed\(\(\) => !!agentPreview\.value && isRemoteAgent\(agentPreview\.value\)\)/)
   assert.match(src, /<template v-if="agentPreviewRemote">[\s\S]*?remoteAgent\.noYaml/)
-  assert.match(src, /<label v-if="useDialogAgent && agentPreviewRemote"[\s\S]*?chat\.remoteModelHint/)
-  // 本地 brief 错误只在其非远程分支
-  const start = src.indexOf('<template v-if="useDialogAgent">')
-  const remote = src.indexOf('<template v-if="agentPreviewRemote">', start)
-  const brief = src.indexOf("brief?.status !== 'ok'", start)
-  const localBranch = src.lastIndexOf('<template v-else>', brief)
-  assert.ok(remote > start && localBranch > remote && brief > localBranch)
+  // §8.4 新布局：远程的模型格只读显示「由远程 A2A Agent 决定」
+  assert.match(src, /<template v-if="useDialogAgent && dialogAgentRemote">[\s\S]*?chat\.remoteModelHint/)
+  // 本地 brief 错误只在非远程分支（dialogAgentError 对远程返回空，错误显示在左格下）
+  const err = src.slice(src.indexOf('const dialogAgentError'), src.indexOf('const dialogAgentFoldCount'))
+  assert.match(err, /if \(!useDialogAgent\.value \|\| dialogAgentRemote\.value\) return ''/)
+  assert.match(err, /brief\.status !== 'ok'/)
+  assert.match(src, /<p v-if="dialogAgentError" class="error-text small ag-newchat-err"/)
+  // 远程不渲染 Agent 完整配置折叠行（§12.4）
+  assert.match(src, /<details v-else-if="dialogAgentFoldCount" class="agent-fold ag-newchat-fold">/)
 })
 
 test('R2/R3/R4: remote agent editor probes with url+protocol, single result line with version, fresh results and clear-token', () => {

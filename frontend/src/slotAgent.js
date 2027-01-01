@@ -1,20 +1,25 @@
 // 接入/值守设置页的 agent 下拉与「定义了就锁定」（票 06，spec 0116 §6）。
 // 与 Chat.vue 共用主 agent 的名字和 agent 列表接口；这里只做纯函数，便于 node --test。
 import { MAIN_AGENT_NAME } from './agentComplete.js'
+import { flatAgents } from './agentTree.js'
 
 // 下拉的第一项永远是主 agent（保存时空串），后面是系统 agent、项目 agent 与
 // 远程 A2A agent（票 15，spec 0149 §5：接入/值守设置同样可选远程，带 A2A 徽标）。
+// 层级（ADR 0148 补充）：按树的先序平铺，被同名遮盖的项与无有效上级的辅助
+// Agent 不出现；辅助 Agent 保留 parent/internal 供树形下拉重建层级。
 export function slotAgentOptions(items, labels) {
   const { main, project, system, remote } = labels || {}
   return [
     { name: '', label: main || MAIN_AGENT_NAME, source: 'main', icon: '🤖', ok: true },
-    ...(items || []).map((a) => {
-      const isRemote = a.source === 'remote' || a.kind === 'remote'
+    ...flatAgents(items || []).map((a) => {
+      const isRemote = a.remote
       return {
-        name: a.name, label: a.display_name || a.name, icon: a.icon || '🤖',
+        name: a.name, label: a.label, icon: a.icon,
         source: isRemote ? 'remote' : (a.source === 'project' ? 'project' : 'system'),
-        remote: isRemote, remoteUrl: (a.remote && a.remote.url) || '',
+        remote: isRemote, remoteUrl: a.remoteUrl || '', remoteProtocol: a.remoteProtocol || '',
         ok: a.ok !== false, description: a.description || '',
+        parent: a.parent || '', internal: !!a.internal, crumb: a.crumb || '',
+        shadowed: !!a.shadowed,
         sourceLabel: isRemote ? (remote || '远程 A2A')
           : (a.source === 'project' ? project : system),
       }

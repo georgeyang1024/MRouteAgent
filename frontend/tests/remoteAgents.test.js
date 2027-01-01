@@ -137,7 +137,8 @@ test('slotAgentOptions: remote items keep their source and carry the badge field
     { name: 'far', display_name: 'Far', source: 'remote', remote: { url: 'https://h', protocol: '1.0' }, ok: true },
   ]
   const opts = slotAgentOptions(items, { main: 'Main', project: 'Project', system: 'System', remote: 'Remote A2A' })
-  assert.deepEqual(opts.map((o) => o.source), ['main', 'system', 'project', 'remote'])
+  // ADR 0148 补充：下拉按树的先序排（项目一级在前、系统在后、同级按名字、远程最后）
+  assert.deepEqual(opts.map((o) => o.source), ['main', 'project', 'system', 'remote'])
   const far = opts[3]
   assert.equal(far.remote, true)
   assert.equal(far.remoteUrl, 'https://h')
