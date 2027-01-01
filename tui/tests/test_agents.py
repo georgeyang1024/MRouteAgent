@@ -39,6 +39,25 @@ def test_agent_overview_marks_the_current_one_and_shows_the_model():
     assert "* 通用 agent" in agent_overview(items, "")
 
 
+def test_agent_overview_indents_children_and_marks_internal_under_parent():
+    items = [
+        {"name": "root", "source": "system", "ok": True, "parent": "", "internal": False},
+        {"name": "kid", "source": "system", "ok": True, "parent": "root", "internal": True},
+        {"name": "lonely", "source": "system", "ok": True, "parent": "", "internal": True},
+        {"name": "ghost", "source": "system", "ok": True, "parent": "missing", "internal": True},
+        {"name": "root", "source": "system", "ok": True, "parent": "x", "shadowed": True,
+         "internal": False},
+    ]
+    text = agent_overview(items)
+    lines = text.splitlines()
+    assert "  root" in lines and sum(1 for line in lines if line.strip() == "root") == 1
+    # internal with a valid parent is shown indented and marked; without one it stays hidden.
+    assert "    kid · 辅助" in lines
+    assert "lonely" not in text and "ghost" not in text
+    # the shadowed duplicate does not appear as another row.
+    assert sum(1 for line in lines if line.strip().startswith("root")) == 1
+
+
 textual = pytest.importorskip("textual")
 from mrouteagent_tui.app import ChatApp, Editor  # noqa: E402
 

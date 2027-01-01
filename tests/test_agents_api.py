@@ -313,3 +313,82 @@ def test_writes_need_a_token(client):
     no_auth = TestClient(create_app(client.state))
     r = no_auth.post("/api/agents/system", json={"name": "x", "yaml": AGENT})
     assert r.status_code == 401
+
+
+# -- Agent 层级与 internal（ADR 0148 补充二 / 票 08） ------------------------------
+
+def test_list_parent_is_validated_ordered_and_detail_keeps_raw(client):
+    proj = client.layout["proj"]
+    sys_file(client, "sys-root", "description: 系统根\n")
+    sys_file(client, "sys-child", "description: 系统孩子\nparent: proj-root\n")
+    sys_file(client, "dangling", "description: 指不存在\nparent: ghost\n")
+    sys_file(client, "selfie", "description: 指自己\nparent: selfie\n")
+    sys_file(client, "cyc-a", "description: 环甲\nparent: cyc-b\n")
+    sys_file(client, "cyc-b", "description: 环乙\nparent: cyc-a\n")
+    sys_file(client, "cyc-child", "description: 挂环\nparent: cyc-a\n")
+    proj_file(client, "proj-root", "description: 项目根\n")
+    proj_file(client, "proj-child", "description: 项目孩子\nparent: proj-root\n")
+    out = client.get("/api/agents", params={"cwd": str(proj)}).json()
+    items = out["items"]
+    names = [a["name"] for a in items]
+    # 项目一级在前、系统一级在后，同级按名字；子级跟随父级；环上回一级、挂环保留。
+    assert names == [
+        "proj-root", "proj-child", "sys-child",
+        "cyc-a", "cyc-child", "cyc-b", "dangling", "selfie", "sys-root",
+    ]
+    by = {a["name"]: a for a in items}
+    assert by["proj-root"]["parent"] == "" and by["proj-root"]["internal"] is False
+    assert by["proj-child"]["parent"] == "proj-root"
+    assert by["sys-child"]["parent"] == "proj-root"  # 挂到项目父级下
+    assert by["dangling"]["parent"] == "" and by["dangling"]["status"] == "warn"
+    assert any("parent:" in n and "ghost" in n for n in by["dangling"]["notes"])
+    assert any("parent:" in n and "ghost" in n for n in by["dangling"]["errors"])
+    assert by["selfie"]["parent"] == "" and by["selfie"]["status"] == "warn"
+    assert by["cyc-a"]["parent"] == "" and by["cyc-b"]["parent"] == ""
+    assert by["cyc-a"]["status"] == "warn" and by["cyc-b"]["status"] == "warn"
+    assert by["cyc-child"]["parent"] == "cyc-a"
+    # 详情里的 parent 行仍显示写下的原值，提示与列表一致。
+    detail = client.get("/api/agents/dangling").json()
+    assert detail["config"]["keys"]["parent"] == {"value": "ghost", "source": "agent", "active": True}
+    assert any("parent:" in n and "ghost" in n for n in detail["notes"])
+    raw = client.get("/api/agents/dangling/raw").json()
+    assert raw["keys"]["parent"] == "ghost"
+    detail_cycle = client.get("/api/agents/cyc-a").json()
+    assert detail_cycle["config"]["keys"]["parent"]["value"] == "cyc-b"
+    assert any("成环" in n for n in detail_cycle["notes"])
+
+
+def test_shadowed_system_row_keeps_raw_absent_and_effective_parent_wins(client):
+    proj = client.layout["proj"]
+    proj_file(client, "base", "description: 项目版\n")
+    sys_file(client, "base", "description: 系统版\nparent: kid\n")
+    sys_file(client, "kid", "description: 孩子\nparent: base\n")
+    out = client.get("/api/agents", params={"cwd": str(proj)}).json()
+    rows = [(a["name"], a["source"], bool(a.get("shadowed")), a["parent"]) for a in out["items"]]
+    assert rows == [("base", "project", False, ""), ("kid", "system", False, "base"),
+                    ("base", "system", True, "")]
+    by = {(a["name"], a["source"]): a for a in out["items"]}
+    assert by[("kid", "system")]["status"] == "ok"
+    assert not any("parent:" in n for n in by[("base", "system")]["notes"])
+
+
+def test_internal_is_listed_with_flag_but_not_in_team_selection(client):
+    proj = client.layout["proj"]
+    sys_file(client, "lead", "description: 领头\n")
+    sys_file(client, "helper", "description: 辅助\ninternal: true\nparent: lead\n")
+    items = client.get("/api/agents", params={"cwd": str(proj)}).json()["items"]
+    by = {a["name"]: a for a in items}
+    assert by["helper"]["internal"] is True and by["helper"]["parent"] == "lead"
+    assert by["helper"]["ok"] is True  # still listed for the settings page and the tree select
+    assert all("internal" in a and "parent" in a for a in items)
+    r = client.post("/api/sessions", json={"cwd": str(proj), "team": True})
+    assert r.status_code == 200, r.text
+    gid = r.json()["id"]
+    members = client.get(f"/api/sessions/{gid}/team-members").json()["items"]
+    agents_in_team = [m["agent"] for m in members]
+    assert "lead" in agents_in_team and "helper" not in agents_in_team
+    # 缺文件的已选 agent 也带齐 internal/parent 字段。
+    client.state.db.set_setting("integration_agent", "gone")
+    items = client.get("/api/agents").json()["items"]
+    gone = next(a for a in items if a["name"] == "gone")
+    assert gone["status"] == "missing" and gone["internal"] is False and gone["parent"] == ""

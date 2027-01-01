@@ -292,12 +292,14 @@ def list_agents(cwd: str | None = None, system_dir: str | None = None) -> list[d
 
 
 def available(cwd: str, system_dir: str | None = None, db=None) -> list[dict]:
-    """该工作目录可用的 agent（项目优先，只列加载成功的）：委派段与「找不到
-    agent」的报错列这份。给了 db 时含远程 A2A Agent（被项目/系统同名遮住的不列）。"""
+    """该工作目录可用的 agent（项目优先，只列加载成功的；`internal: true`
+    不进这份清单——它只出现在 Agent 设置页和按名字的解析里，ADR 0148）：委派段与
+    「找不到 agent」的报错列这份。给了 db 时含远程 A2A Agent（被项目/系统同名
+    遮住的不列）。"""
     if db is None and system_dir is not None and not isinstance(system_dir, (str, os.PathLike)):
         db, system_dir = system_dir, None
     local = list_agents(cwd, system_dir)
-    out = [a for a in local if a["ok"]]
+    out = [a for a in local if a["ok"] and not a.get("internal")]
     if db is not None:
         taken = {str(a["name"]).lower() for a in local}
         try:
@@ -310,6 +312,91 @@ def available(cwd: str, system_dir: str | None = None, db=None) -> list[dict]:
                 continue
             out.append(remote_agent.list_item(row))
     return out
+
+
+PARENT_NOTE_PREFIX = "parent: "
+
+
+def resolve_tree(items: list[dict]) -> list[dict]:
+    """已核过的 `parent` 与树先序（纯函数，ADR 0148 补充二）。
+
+    - 每个 item 的 `parent` 换成已核过的值：指向不存在、指向自己、成环的置空
+      （按一级显示）并往 `notes` 里加一条 `parent: ...` 提示；成环时环上每个都
+      回到一级，挂在环上的仍留在原处（它的 parent 指向环上节点，仍然有效）。
+    - 同名遮盖按生效者算：被遮盖项不参与树结构（parent 置空、不加提示），
+      各项对 parent 是否存在的判断只看生效（非 shadowed）的名字。
+    - 顺序为树的先序：项目一级在前、系统一级在后，同级按名字；子级跟在父级后
+      并递归；被遮盖项保留在列表末尾（供设置页收问题，不重复）。"""
+    copies: list[dict] = []
+    for raw in items:
+        item = dict(raw)
+        item["errors"] = list(raw.get("errors") or [])
+        item["notes"] = list(raw.get("notes") or [])
+        item["parent"] = str(raw.get("parent") or "").strip()
+        copies.append(item)
+    effective: dict[str, dict] = {}
+    shadowed: list[dict] = []
+    for item in copies:
+        name = str(item.get("name") or "")
+        if item.get("shadowed") or not name or name in effective:
+            item["parent"] = ""
+            shadowed.append(item)
+        else:
+            effective[name] = item
+    for name, item in effective.items():
+        parent = item["parent"]
+        if not parent:
+            continue
+        if parent == name:
+            item["parent"] = ""
+            item["notes"].append(PARENT_NOTE_PREFIX + "不能指向自己，按一级显示")
+        elif parent not in effective:
+            item["parent"] = ""
+            item["notes"].append(PARENT_NOTE_PREFIX + f"上级 <{parent}> 不存在，按一级显示")
+    state: dict[str, int] = {}
+    for start in list(effective):
+        if state.get(start) == 2:
+            continue
+        path: list[str] = []
+        seen: dict[str, int] = {}
+        cur = start
+        while cur and cur in effective and state.get(cur) != 2 and cur not in seen:
+            seen[cur] = len(path)
+            path.append(cur)
+            cur = effective[cur]["parent"]
+        if cur and cur in seen:
+            cycle = path[seen[cur]:]
+            label = " → ".join(cycle + [cycle[0]])
+            for name in cycle:
+                effective[name]["parent"] = ""
+                effective[name]["notes"].append(PARENT_NOTE_PREFIX + f"成环（{label}），按一级显示")
+        for name in path:
+            state[name] = 2
+    children: dict[str, list[dict]] = {name: [] for name in effective}
+    roots: list[dict] = []
+    for name, item in effective.items():
+        parent = item["parent"]
+        if parent and parent in effective:
+            children[parent].append(item)
+        else:
+            roots.append(item)
+    roots.sort(key=lambda it: (0 if (it.get("source") or "") == "project" else 1, it.get("name") or ""))
+    ordered: list[dict] = []
+
+    def visit(item: dict) -> None:
+        ordered.append(item)
+        for kid in sorted(children.get(str(item.get("name") or ""), []), key=lambda it: it.get("name") or ""):
+            visit(kid)
+
+    for root in roots:
+        visit(root)
+    ordered.extend(shadowed)
+    return ordered
+
+
+def tree(cwd: str | None = None, system_dir: str | None = None) -> list[dict]:
+    """该位置的 agent 清单，带已核过的 `parent` 与树先序（见 resolve_tree）。"""
+    return resolve_tree(list_agents(cwd, system_dir))
 
 
 def check_selection(name, cwd: str, db=None) -> str:
@@ -612,6 +699,11 @@ def assemble(slot: str, definition: dict, cwd: str, settings: dict, *, system_di
         put("computer", "", "system", note="走系统配置：本机（不绑定电脑）")
     put("description", keys["description"], "agent")
     put("icon", keys.get("icon", "🤖"), "agent", note=None if "icon" in keys else "默认值")
+    # parent 只影响显示：详情里的这一行照原样给出写下的值（ADR 0148 补充二）。
+    if "parent" in keys:
+        put("parent", keys["parent"], "agent")
+    else:
+        put("parent", "", "system", note="走系统配置：无上级")
     if keys.get("model") is not None:
         put("model", keys["model"], "agent")
     else:

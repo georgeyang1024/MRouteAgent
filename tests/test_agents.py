@@ -469,3 +469,88 @@ def test_agent_mcp_without_project_server_keeps_project_mcp_closed(layout, setti
     make_agent(layout, "sysonly", "description: 只用系统的\nmcp: [core]\n")
     out = agents.resolve("integration", "sysonly", str(layout["proj"]), settings, system_mcp=("core",))
     assert out["switches"]["project_mcp"] is False
+
+
+# -- Agent 层级（ADR 0148 补充二 / 票 08） ------------------------------------------
+
+def test_resolve_tree_validates_parent_cycles_and_preorder(layout):
+    make_agent(layout, "p-alpha", "description: 项目一级\n")
+    make_agent(layout, "p-root", "description: 项目根\n")
+    make_agent(layout, "p-child", "description: 项目孩子\nparent: p-root\n")
+    make_agent(layout, "z-child", "description: 项目孩子二\nparent: p-root\n")
+    make_agent(layout, "s-root", "description: 系统根\n", system=True)
+    make_agent(layout, "s-child", "description: 系统孩子\nparent: p-root\n", system=True)
+    make_agent(layout, "s-dangling", "description: 指不存在\nparent: ghost\n", system=True)
+    make_agent(layout, "s-self", "description: 指自己\nparent: s-self\n", system=True)
+    make_agent(layout, "cyc-a", "description: 环甲\nparent: cyc-b\n", system=True)
+    make_agent(layout, "cyc-b", "description: 环乙\nparent: cyc-a\n", system=True)
+    make_agent(layout, "cyc-child", "description: 挂环上\nparent: cyc-a\n", system=True)
+    raw = agents.list_agents(str(layout["proj"]))
+    items = agents.resolve_tree(raw)
+    by = {a["name"]: a for a in items}
+    # 项目一级在前、系统在后，同级按名字；子级跟在父级后（同级也按名字）。
+    assert names(items) == [
+        "p-alpha", "p-root", "p-child", "s-child", "z-child",
+        "cyc-a", "cyc-child", "cyc-b", "s-dangling", "s-root", "s-self",
+    ]
+    assert by["p-child"]["parent"] == "p-root"
+    assert by["s-child"]["parent"] == "p-root"  # 系统 child 挂在项目 root 下
+    assert by["s-dangling"]["parent"] == ""
+    assert any(n.startswith(agents.PARENT_NOTE_PREFIX) and "ghost" in n
+               for n in by["s-dangling"]["notes"])
+    assert by["s-self"]["parent"] == ""
+    assert any(n.startswith(agents.PARENT_NOTE_PREFIX) for n in by["s-self"]["notes"])
+    # 环上每个回到一级，挂在环上的仍留在原处。
+    assert by["cyc-a"]["parent"] == "" and by["cyc-b"]["parent"] == ""
+    assert any("成环" in n for n in by["cyc-a"]["notes"])
+    assert any("成环" in n for n in by["cyc-b"]["notes"])
+    assert by["cyc-child"]["parent"] == "cyc-a"
+    assert not any(n.startswith(agents.PARENT_NOTE_PREFIX) for n in by["cyc-child"]["notes"])
+    # resolve_tree 是纯函数：不改 list_agents 的原始 parent。
+    raw_by = {a["name"]: a for a in raw}
+    assert raw_by["s-dangling"]["parent"] == "ghost"
+    assert names(agents.tree(str(layout["proj"]))) == names(items)
+
+
+def test_resolve_tree_shadowing_uses_effective_and_ignores_shadowed(layout):
+    make_agent(layout, "base", "description: 项目版\n")
+    make_agent(layout, "base", "description: 系统版\nparent: kid\n", system=True)
+    make_agent(layout, "kid", "description: 孩子\nparent: base\n", system=True)
+    make_agent(layout, "p2", "description: 项目孩子\nparent: base\n")
+    items = agents.tree(str(layout["proj"]))
+    assert [(a["name"], a.get("source"), bool(a.get("shadowed"))) for a in items] == [
+        ("base", "project", False), ("kid", "system", False), ("p2", "project", False),
+        ("base", "system", True),
+    ]
+    eff = {a["name"]: a for a in items if not a.get("shadowed")}
+    assert eff["kid"]["parent"] == "base" and eff["p2"]["parent"] == "base"
+    assert not any(n.startswith(agents.PARENT_NOTE_PREFIX) for a in eff.values() for n in a["notes"])
+    shadowed = next(a for a in items if a.get("shadowed"))
+    assert shadowed["parent"] == ""
+    assert not any(n.startswith(agents.PARENT_NOTE_PREFIX) for n in shadowed["notes"])
+
+
+def test_available_excludes_internal_even_with_a_valid_parent(layout, settings):
+    make_agent(layout, "lead", "description: 领头\n")
+    make_agent(layout, "helper", "description: 辅助\ninternal: true\nparent: lead\n")
+    assert names(agents.available(str(layout["proj"]))) == ["lead"]
+    listed = {a["name"]: a for a in agents.list_agents(str(layout["proj"]))}
+    assert listed["helper"]["internal"] is True and listed["helper"]["parent"] == "lead"
+    # 按名字仍然能选、能装配（给模型的清单才不含它）。
+    out = agents.resolve("chat", "helper", str(layout["proj"]), settings)
+    assert out["name"] == "helper"
+    with pytest.raises(agents.AgentError) as exc:
+        agents.resolve("chat", "nope", str(layout["proj"]), settings)
+    assert "lead" in str(exc.value) and "helper" not in str(exc.value)
+
+
+@pytest.mark.parametrize("text", [
+    "description: x\nparent: 123\n",
+    "description: x\nparent: 'bad/name'\n",
+    "description: x\nparent: ''\n",
+    "description: x\nparent:\n  - a\n",
+])
+def test_parent_type_and_format_errors(layout, text):
+    make_agent(layout, "badparent", text)
+    items = {a["name"]: a for a in agents.list_agents(str(layout["proj"]))}
+    assert items["badparent"]["ok"] is False and any("parent" in e for e in items["badparent"]["errors"])

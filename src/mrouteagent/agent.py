@@ -1231,6 +1231,22 @@ class Agent:
         self._snapshot_content(session, mode, tool_names, refresh=True,
                                fill_mode=not extra.lstrip().startswith("<mode>"), assembled=assembled)
 
+    def _mark_prompt_stale_if_agent_changed(self, session: dict | None,
+                                            assembled: dict | None = None) -> None:
+        """After a compaction turn stored its prompt snapshot under this turn's
+        agent, look at the agent selected right now: if the conversation has
+        since switched (for example back to the General agent), the snapshot
+        is stale again for the next turn (ADR 0148 补充一)."""
+        if session is None:
+            return
+        row = self.db.get_session(session["id"])
+        if row is None:
+            return
+        current = row.get("agent") or ""
+        used = (assembled or {}).get("name") or ""
+        if current != used:
+            self.db.mark_prompt_snapshot_stale(session["id"])
+
     def describe(self, session: dict, mode: str, assembled: dict | None = None) -> dict:
         """What the next turn of this session would be given: the system prompt
         the tool names, the tool definitions as text, and a token estimate of
@@ -1341,22 +1357,30 @@ class Agent:
         settings = load_settings(self.db)
         ctx = ToolContext(cwd=task["cwd"], settings=settings, manager=self.manager, task=task, db=self.db)
         session = self.db.get_session(task["session_id"])
-        # Turn env vars for shell subprocesses (spec §4.4/§6): only top-level
-        # turns get MROUTEAGENT_SHARED_DIR; delegated AgentTasks do not.
+        # Turn env vars for shell subprocesses (spec §4.4/§6, ADR 0148): the
+        # position comes from _selected_agent (chat/task/integration/assistant),
+        # the agent name is the one this turn really resolves to ('' = General),
+        # the model is filled in by the loop as it picks/switches models, and
+        # only turns without a parent task get MROUTEAGENT_SHARED_DIR.
         meta = {}
         try:
             meta = json.loads(task.get("meta") or "{}")
         except (TypeError, ValueError):
             pass
+        if not isinstance(meta, dict):
+            meta = {}
+        slot, _agent_name = self._selected_agent(session, task)
         ctx.env = {
             "MROUTEAGENT_SESSION_ID": task.get("session_id") or "",
             "MROUTEAGENT_TASK_ID": task.get("id") or "",
-            "MROUTEAGENT_AGENT": task.get("agent") or "",
+            "MROUTEAGENT_AGENT": "",
             "MROUTEAGENT_MODEL": "",
-            "MROUTEAGENT_SLOT": session.get("source") or "task" if session else "task",
+            "MROUTEAGENT_SLOT": slot or "task",
             "MROUTEAGENT_DATA_DIR": str(Path(self.db.path).parent) if self.db.path != ":memory:" else "",
         }
-        if not meta.get("parent_task_id") and (session is None or session.get("source") != "team"):
+        is_subtask = bool(meta.get("parent_task_id")) or (
+            session is not None and (session.get("source") or "") == "subtask")
+        if not is_subtask:
             from . import shared as _shared
             ctx.env["MROUTEAGENT_SHARED_DIR"] = str(_shared.ensure_dir(self.db, task["session_id"]))
         # The agent selected for this conversation (ADR 0116): its assembled
@@ -1367,6 +1391,8 @@ class Agent:
             assembled = self.agent_config(session, settings, task["cwd"], task)
         except agents.AgentError as e:
             raise TaskFailed(str(e)) from None
+        if assembled is not None and assembled.get("name"):
+            ctx.env["MROUTEAGENT_AGENT"] = str(assembled["name"])
         remote_meta = _task_meta(task)
         if remote_meta.get("computer_remote") and assembled is not None:
             # Remote warnings (missing skills/MCP on that node) travel back to
@@ -1476,7 +1502,7 @@ class Agent:
         try:
             return await self._loop(task, emit, settings, box, system, schemas, handlers, tools_tokens, session,
                                     images, images.on and bool(carried), time_limit=time_limit, over=over,
-                                    since=since, assembled=assembled, clock=clock, resume=resume)
+                                    since=since, assembled=assembled, clock=clock, resume=resume, ctx=ctx)
         except TaskFailed as e:
             if over.get("reason"):  # the wrap-up call itself failed: still over the limit
                 # Text written next to refused tool calls is all the conclusion there is.
@@ -1591,6 +1617,10 @@ class Agent:
                              "smaller, so it was left as it was.")
         self.db.update_session(session["id"], messages=json.dumps(messages, ensure_ascii=False))
         self.refresh_session_prompt(session, "chat", tool_names, assembled)  # the history swap broke the cache anyway (ADR 0110)
+        # The conversation may have switched agent while this turn ran: the
+        # snapshot was just stored under this turn's agent, so make it stale
+        # again when the selection now differs (ADR 0148 补充一).
+        self._mark_prompt_stale_if_agent_changed(session, assembled)
         label = model_label(summarizer)
         if label not in stats["models"]:
             stats["models"].append(label)
@@ -1604,7 +1634,8 @@ class Agent:
                     schemas: list[dict], handlers: dict, tools_tokens: int, session: dict | None,
                     images: Any = None, vision: bool = False, time_limit: float = 0,
                     over: dict | None = None, since: float | None = None,
-                    assembled: dict | None = None, clock: Any = None, resume: bool = False) -> str:
+                    assembled: dict | None = None, clock: Any = None, resume: bool = False,
+                    ctx: ToolContext | None = None) -> str:
         """`vision`: the message carries images, so every model of this turn
         is a vision model — the first one, failover, a busy model's stand-in,
         the compaction summarizer, retries (ADR 0053).
@@ -1619,6 +1650,12 @@ class Agent:
             over = {}
         if images is None:
             images = attachments.TurnImages(self.store, False, task.get("id"))
+
+        def set_env_model(current: dict | None) -> None:
+            """Keep MROUTEAGENT_MODEL on the model this step really talks with
+            (ADR 0148): selection, manual switch, busy swap, failover, compaction."""
+            if ctx is not None:
+                ctx.env["MROUTEAGENT_MODEL"] = model_label(current) if current is not None else ""
 
         # A delivered turn is timed from the moment it started to run (ADR
         # 0052), on the run clock (see `run`). Only a wait for a slot or a busy-model switch voids
@@ -1710,6 +1747,7 @@ class Agent:
                 raise TaskFailed("No model is available: none configured, or all are disabled or cooling down.")
             emit("model_selected", {"model": model_label(model), "tier": model["tier"]})
         images.model = model
+        set_env_model(model)
         if chat_session:  # the model in use when the person spoke: the global "last used" (ADR 0027)
             self.db.set_setting("last_chat_model_id", model["id"])
         if resume:
@@ -1758,6 +1796,7 @@ class Agent:
             nonlocal model
             model = new
             images.model = new
+            set_env_model(new)
             if model_label(new) not in stats["models"]:
                 stats["models"].append(model_label(new))
                 self._save_stats(task["id"], stats)
@@ -1821,6 +1860,7 @@ class Agent:
                 system = {"role": "system", "content": self.session_system_prompt(
                     session, mode, task["cwd"], list(handlers), turn_options(self.db, session, settings, assembled),
                     task=task, refresh=True, assembled=assembled)}
+                self._mark_prompt_stale_if_agent_changed(session, assembled)
                 messages = [system, {"role": "user", "content": COMPACTION_RESUME.format(summary=summary)}]
                 if wrap_up_prompt:  # compacted while wrapping up: the summary must not drop the order to stop
                     messages.append({"role": "user", "content": wrap_up_prompt})
@@ -1896,6 +1936,7 @@ class Agent:
                                                          status=e.status, wake=wake)
                     except _ManualModelSwitch:
                         continue  # release the slot in finally, apply the switch at the top
+                    set_env_model(model)
                     if model is None:
                         if self._switch_pending(task["id"]):
                             continue
@@ -2024,6 +2065,7 @@ class Agent:
             # What the model saw in this call, so view_image does not send it again (ADR 0053).
             images.visible = ({i for m in messages for i in (m.get("_images") or [])}
                               if images.sees(model) else set())
+            set_env_model(model)
             results = await asyncio.gather(*(self._run_call(c, handlers, emit, images) for c in calls))
             for call, (text, image_ids) in zip(calls, results):
                 result = {"role": "tool", "tool_call_id": call["id"], "content": text}

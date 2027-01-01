@@ -1234,15 +1234,18 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
                 items.append({"name": name, "display_name": name, "path": "", "source": "system", "system": True,
                               "ok": False, "errors": [f"agent <{name}> 找不到（文件已删除或改名）"],
                               "notes": [], "description": "", "icon": "🤖", "model": None,
-                              "subagents": None, "shadowed": False})
+                              "subagents": None, "internal": False, "parent": "", "shadowed": False})
                 known.add(name)
         for name in [r["agent"] for r in db.all("SELECT DISTINCT agent FROM sessions WHERE agent != ''")]:
             if name not in known:
                 items.append({"name": name, "display_name": name, "path": "", "source": "system", "system": True,
                               "ok": False, "errors": [f"agent <{name}> 找不到（文件已删除或改名）"],
                               "notes": [], "description": "", "icon": "🤖", "model": None,
-                              "subagents": None, "shadowed": False})
+                              "subagents": None, "internal": False, "parent": "", "shadowed": False})
                 known.add(name)
+        # 已核过的 parent 与树先序（ADR 0148 补充二）；仍返回全部条目（含
+        # shadowed 与 internal），由前端按 internal/parent 自己决定选择器展示。
+        items = agents.resolve_tree(items)
         for item in items:
             used = _agent_used(item["name"])
             # A name resolves differently by directory: system rows shadowed
@@ -1268,6 +1271,9 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             try:
                 cfg = state.agent.agent_config(_agent_session(slot, item["name"], here_slot), settings)
                 notes = _agent_warnings(cfg)
+                # parent 的提示与列表的 status: warn 口径一致（ADR 0148）。
+                notes += [n for n in (item.get("notes") or [])
+                          if n.startswith(agents.PARENT_NOTE_PREFIX)]
                 item["status"] = "warn" if notes else "ok"
                 item["errors"] = list(item["errors"]) + notes
             except agents.AgentError:
@@ -1449,11 +1455,17 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             db.get_setting("system_prompt") or DEFAULT_SYSTEM_PROMPT)[0]
         info = {"brief": brief, "config": {k: v for k, v in cfg.items()
                                             if k not in ("agent_skills", "prompt")}}
+        # parent 的提示与列表一致（详情里的 parent 行仍是写下的原值，来自
+        # config.keys['parent']；校验后的值只用于列表/树）。
+        parent_notes = [n for entry in agents.resolve_tree(agents.list_agents(here))
+                        if entry.get("name") == name and not entry.get("shadowed")
+                        for n in (entry.get("notes") or [])
+                        if n.startswith(agents.PARENT_NOTE_PREFIX)]
         info.update(name=name, display_name=cfg.get("display_name") or name, slot=slot, cwd=here,
                     system_config=system_cfg,
                     computer=computers.binding_view(db, cfg.get("computer")),
                     scenario_limits=agents.scenario_limits(),
-                    warnings=cfg["warnings"], notes=cfg["notes"],
+                    warnings=cfg["warnings"], notes=list(cfg["notes"]) + parent_notes,
                     skill_files=cfg["skill_files"], mcp=cfg["mcp"],
                     used=_agent_used(name))
         return info

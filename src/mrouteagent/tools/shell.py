@@ -156,8 +156,16 @@ def tail_text(data: bytes, total: int) -> tuple[str, bool, int]:
     return "\n".join(kept), dropped_head or len(kept) < len(lines), len(kept)
 
 
+TURN_ENV_KEYS = ("MROUTEAGENT_SESSION_ID", "MROUTEAGENT_TASK_ID", "MROUTEAGENT_AGENT",
+                 "MROUTEAGENT_MODEL", "MROUTEAGENT_SLOT", "MROUTEAGENT_DATA_DIR",
+                 "MROUTEAGENT_SHARED_DIR")
+
+
 def child_env(ctx) -> dict[str, str]:
-    """The MROUTEAGENT_* turn variables for shell subprocesses (spec §4.4/§6)."""
+    """The MROUTEAGENT_* turn variables for shell subprocesses (spec §4.4/§6).
+    A parent process's same-named turn variables are dropped first: the turn's
+    value wins, including an empty string, and a turn without a shared dir
+    (a delegated subtask) does not inherit one from the service's own env."""
     env = dict(os.environ)
     path = shutil.which("mrouteagent")
     if not path:
@@ -165,6 +173,8 @@ def child_env(ctx) -> dict[str, str]:
         parent = str(pkg.parent)
         if parent not in env.get("PATH", "").split(os.pathsep):
             env["PATH"] = env.get("PATH", "") + os.pathsep + parent
+    for key in TURN_ENV_KEYS:
+        env.pop(key, None)
     for key, value in (getattr(ctx, "env", None) or {}).items():
         if key.startswith("MROUTEAGENT_"):
             env[key] = str(value)

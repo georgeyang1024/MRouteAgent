@@ -183,13 +183,15 @@ def _task_team_message_id(task: dict | None) -> int:
 def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, caller: str,
                   attachments: list[str] | None = None, before: int | None = None,
                   hop: int = 0, chain: list[str] | None = None,
-                  wrap_up: bool = False) -> str:
+                  wrap_up: bool = False, extra_meta: dict | None = None) -> str:
     """把一条群消息投给某个成员会话：先把该成员没见过的群时间线增量写进它的
     历史，再像普通消息一样投递（ADR 0122）。`before` 是当前群消息 id，它本身
     就是本轮指令，不重复广播；接力时晚于它的上一位回复照样落史。
     `hop` 是自动接力跳数（ADR 0124），成员回复触发的派发 > 0；`chain` 是到
     上一位发言为止的接力成员序列，用于识别互 @ 循环（ADR 0124 修订）。
-    `wrap_up` 标记接力停止后由通用 agent 给出结论的收尾轮，不再触发接力。"""
+    `wrap_up` 标记接力停止后由通用 agent 给出结论的收尾轮，不再触发接力。
+    `extra_meta` 是调用方（面板消息）带给这一轮的元数据（如 via='panel'），
+    群路由自己的键优先，不会被它覆盖。"""
     db = tasks.db
     payload = db.team_broadcast(group_id, member["team_seen"] or 0, before=before,
                                 skip_speaker=member["agent"] or "")
@@ -197,7 +199,7 @@ def team_dispatch(tasks, group_id: str, group_message: str, member: dict, *, cal
     # meta 不再带群上下文正文，但 team_message_id 仍要留：排队列表、撤回、插话
     # 都靠它反查这条群消息派出的轮次（票 04/06）；team_hop/team_chain 供回复 @
     # 路由限深与循环识别。
-    meta: dict = {}
+    meta: dict = dict(extra_meta or {})
     if before:
         meta["team_message_id"] = before
     if hop:
@@ -854,7 +856,7 @@ class TaskManager:
             try:
                 task_id = team_dispatch(self, session_id, text, first,
                                         caller=caller.strip() or "panel",
-                                        attachments=attachments, before=mid)
+                                        attachments=attachments, before=mid, extra_meta=meta)
                 if job_id is not None:
                     db.set_team_job_receipt(job_id, 0, task_id)
             except LookupError as e:
@@ -865,7 +867,7 @@ class TaskManager:
             try:
                 task_id = team_dispatch(self, session_id, text, general,
                                         caller=caller.strip() or "panel",
-                                        attachments=attachments, before=mid)
+                                        attachments=attachments, before=mid, extra_meta=meta)
                 if job_id is not None:
                     db.set_team_job_receipt(job_id, 0, task_id)
             except LookupError as e:
@@ -1327,7 +1329,13 @@ class TaskManager:
         team_group = ""
         if parent:
             team_group = _task_team_group(self.db, self.db.get_task(parent["id"]))
-        child_meta = {"team_group_id": team_group} if team_group else None
+        # 子任务标记上级（MROUTEAGENT_SHARED_DIR 不给有上级任务的轮次，ADR 0143/0148）。
+        child_meta: dict = {}
+        if parent:
+            child_meta["parent_task_id"] = parent["id"]
+        if team_group:
+            child_meta["team_group_id"] = team_group
+        child_meta = child_meta or None
         # Every AgentTask works under the task settings (ADR 0035): the switches
         # of the conversation that started it are not handed down.
         for i, (receipt, spec) in enumerate(zip(receipts, specs)):

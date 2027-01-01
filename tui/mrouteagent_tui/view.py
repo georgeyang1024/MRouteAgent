@@ -420,13 +420,36 @@ def agent_model_text(model) -> str:
 
 def agent_overview(items: list[dict], current: str = "") -> str:
     """/agent's list: one line per available agent, '*' marking the current
-    one (an empty `current` is the main agent)."""
-    lines = ["Agent（* 为当前会话，下一轮生效；/agent <名字> 切换，/agent main 切回通用 agent）：",
-             f"{'*' if not current else ' '} 通用 agent"]
+    one (an empty `current` is the main agent). `/agent` does not collapse:
+    children are indented under their parent; `internal` agents appear only
+    under a valid parent, marked 「辅助」(ADR 0148)."""
+    listed = []
     for item in items or []:
         name = str(item.get("name") or "")
-        if not name or name == "main":  # 'main' is reserved for the main agent
+        if not name or name == "main" or item.get("shadowed"):
             continue
+        listed.append(item)
+    by_name = {str(item.get("name")): item for item in listed}
+
+    def parent_of(item: dict) -> str:
+        parent = str(item.get("parent") or "")
+        return parent if parent and parent != item.get("name") and parent in by_name else ""
+
+    lines = ["Agent（* 为当前会话，下一轮生效；/agent <名字> 切换，/agent main 切回通用 agent）：",
+             f"{'*' if not current else ' '} 通用 agent"]
+    for item in listed:
+        name = str(item.get("name"))
+        parent = parent_of(item)
+        if item.get("internal") and not parent:
+            continue
+        depth, seen, cur = 0, set(), item
+        while True:
+            up = parent_of(cur)
+            if not up or up in seen:
+                break
+            seen.add(up)
+            depth += 1
+            cur = by_name[up]
         if item.get("ok") is False:
             bits = [(item.get("errors") or ["文件缺失或定义有误"])[0]]
         else:
@@ -436,7 +459,10 @@ def agent_overview(items: list[dict], current: str = "") -> str:
             if item.get("subagents"):
                 bits.append("可委派")
             bits = [b for b in bits if b]
-        lines.append(f"{'*' if name == current else ' '} {name}" + (f" · {'、'.join(bits)}" if bits else ""))
+        if item.get("internal"):
+            bits.append("辅助")
+        lines.append(f"{'*' if name == current else ' '} {'  ' * depth}{name}"
+                     + (f" · {'、'.join(bits)}" if bits else ""))
     return "\n".join(lines)
 
 
