@@ -487,8 +487,8 @@
 目标：**720px 高窗口无滚动条**（`max-height: calc(100vh - 48px)` 内全部内容放下）；仅在用户展开「Agent 完整配置」时内部滚动。
 
 - 弹窗：`.modal.ag-newchat`（`max-width: 600px; width: calc(100vw - 32px); padding: 20px 22px; display: flex; flex-direction: column; max-height: calc(100vh - 48px); overflow: hidden;`），正文区 `.ag-newchat-body`（`overflow-y: auto; min-height: 0;` 作为展开后的兜底）。外层 `.modal-mask.fit`（居中、去遮罩滚动）。
-- 结构（自上而下，字段间距 `margin-bottom: 10px`，比现有 14px 收紧）：
-  1. **标题独立一行**：`h2`「＋ 新建对话」（18px/600，`margin: 0 0 12px`）；不再与「取消」按钮同行（按钮移到页脚）。
+- 结构（自上而下，字段间距 `margin-bottom: 8px`，比现有 14px 收紧；开关行 `padding: 4px 0`）：
+  1. **标题独立一行**：`h2`「＋ 新建对话」（18px/600，`margin: 0 0 10px`）；不再与「取消」按钮同行（按钮移到页脚）。
   2. **工作目录**：现有 `input.mono` + 「浏览」`.ghost` 一行（nowrap）；去掉冗余空白。
   3. **标题**：`input`（现在已有的「标题」字段）。
   4. **Agent 与模型并排**：`display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px;`（与现有 1/3 : 2/3 一致）。
