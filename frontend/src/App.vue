@@ -23,10 +23,12 @@ const THEME_ICONS = { auto: 'monitor', light: 'sun', dark: 'moon' }
 // access" (meta.api_enabled, ADR 0145), the assistant page while the
 // sentinel is on (ADR 0073); the /meta read here covers page load/login.
 // 任务与 MCP 服务并入「智能体」页（ADR 0144）：顶栏不再有这两个入口。
+// 顶栏顺序（ADR 0145 修订，2027-01-02 校正）：「智能体」紧挨在「模型设置」前面：
+// 对话 / 接入* / 值守* / 记忆 / 统计 / 智能体 / 模型设置 / 系统设置
 const apiOn = ref(false)
-const tabs = computed(() => ['chat', 'agents', ...(apiOn.value ? ['integrations'] : []),
+const tabs = computed(() => ['chat', ...(apiOn.value ? ['integrations'] : []),
                              ...(assistantOn.value ? ['assistants'] : []),
-                             'memory', 'stats', 'models', 'settings'])
+                             'memory', 'stats', 'agents', 'models', 'settings'])
 const views = { integrations: Integrations, assistants: Assistants, memory: Memory, stats: Stats, models: Models, settings: Settings }
 watch(auth, async (state) => {
   if (state !== 'in') return

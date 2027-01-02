@@ -8,9 +8,15 @@ import { fileURLToPath } from 'node:url'
 
 const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 
-test('top navigation keeps 智能体 before 模型设置 (ADR 0144/0145 revision)', () => {
+test('top navigation places 智能体 immediately before 模型设置 (ADR 0144/0145 revision)', () => {
   const app = read('../src/App.vue')
-  assert.match(app, /const tabs = computed\(\(\) => \['chat', 'agents',[\s\S]*?'memory', 'stats', 'models', 'settings'\]\)/)
+  // 对话 / 接入* / 值守* / 记忆 / 统计 / 智能体 / 模型设置 / 系统设置
+  const tabsLine = app.slice(app.indexOf('const tabs = computed'), app.indexOf('const views ='))
+  assert.match(tabsLine, /\['chat',\s*\.\.\.\(apiOn\.value \? \['integrations'\] : \[\]\),\s*\.\.\.\(assistantOn\.value \? \['assistants'\] : \[\]\),\s*'memory', 'stats', 'agents', 'models', 'settings'\]\)/)
+  const order = ['chat', 'integrations', 'assistants', 'memory', 'stats', 'agents', 'models', 'settings']
+  const positions = order.map((k) => tabsLine.indexOf("'" + k + "'"))
+  assert.ok(positions.every((p, i) => p > 0 && (i === 0 || p > positions[i - 1])), 'tabs appear in the expected order')
+  assert.ok(tabsLine.indexOf("'agents', 'models'") > 0, 'agents is immediately before models')
   const i18n = read('../src/i18n.js')
   assert.match(i18n, /nav: \{ chat: '对话', agents: '智能体', integrations: '接入', assistants: '值守', memory: '记忆', stats: '统计', models: '模型设置', settings: '系统设置' \}/)
   assert.match(i18n, /nav: \{ chat: 'Chat', agents: 'Agents', integrations: 'Integrations', assistants: 'Sentinel', memory: 'Memory', stats: 'Stats', models: 'Model settings', settings: 'System settings' \}/)

@@ -85,8 +85,8 @@
 
 ### 2.1 顶栏顺序与显示条件
 
-- 中文导航：`对话 / 智能体 / 接入* / 值守* / 记忆 / 统计 / 模型设置 / 系统设置`；英文：`Chat / Agents / Integrations* / Sentinel* / Memory / Stats / Model settings / System settings`。
-- **「智能体」排在「模型设置」之前**（中文显示名「智能体」，英文 `Agents`）；原顶栏「任务」「智能体服务」两个入口移除。
+- 中文导航：`对话 / 接入* / 值守* / 记忆 / 统计 / 智能体 / 模型设置 / 系统设置`；英文：`Chat / Integrations* / Sentinel* / Memory / Stats / Agents / Model settings / System settings`。
+- **「智能体」紧挨在「模型设置」前面**（2027-01-02 校正：此前误放在「对话」之后；中文显示名「智能体」，英文 `Agents`）；原顶栏「任务」「智能体服务」两个入口移除。
 - `接入*` 显示条件由 `integrationsOn` 改为 **`meta.api_enabled`**（`/api/meta` 现算：任一令牌勾着 `API 接入`）；`值守*` 仍看 `meta.assistant_enabled`。
 - 外观沿用 `.topbar nav a`（13.5px / 500，active 用 `--secondary` 底 + 600）。
 
