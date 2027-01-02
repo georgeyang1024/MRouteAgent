@@ -51,3 +51,23 @@
 - 上传：文件名取 basename 清理、服务端不执行、413 边收边断；取消 panel 联动终端 revoke。
 
 风险 1/2 请 @architect 改进票 00/01 契约后再开工那两票；风险 3、4 分别需要票 02 落地方式和 ADR 口径拍板。
+
+## 票 13 交付检查（2027-01-02，本机可验证部分）
+
+> 证据均在 `feat/a2a-shared-files` HEAD `862d89e` 复跑通过；未验证项写明原因，不当作已通过。
+
+| # | 风险 | 状态 | 证据 / 说明 |
+|---|---|---|---|
+| 1 | 电脑令牌 × `panel` 迁移（高） | ✅ 已闭环 | `db.py` 迁移在 `BEGIN IMMEDIATE` 内、`ADD COLUMN panel` 前按旧规则识别 computer-only 并置 `panel=0`；`tests/test_access.py::test_migration_keeps_legacy_computer_only_tokens_computer_only`、`::test_migration_http_level_switch_on_and_off` 通过。 |
+| 2 | 新建电脑令牌默认 `panel=1`（中） | ✅ 已闭环 | 只给 `computer` 新建时 `panel=false`；显式 `{panel: true, computer: true}` 保持 `panel=true`（`::test_create_token_explicit_panel_with_computer_stays_panel`）。 |
+| 3 | A2A 令牌隔离用冒号名歧义（中） | ✅ 已闭环 | `caller=f"a2a:{token_id}"`，隔离读 `meta.a2a.token_id`；`test_a2a.py` 用 `we:hook` 断言；`test_a2a_custom.py` 覆盖跨令牌/团队/追加隔离。 |
+| 4 | A2A 读接口免令牌（中） | ⚠️ 按既定口径保留（已知风险上报） | 本轮未收紧（ADR 0145/decision-log §8.8/§11）；如需收紧另开统一面板读鉴权。 |
+| 5 | 共享文件无配额无期限（中·已接受） | ⚠️ 接受；部署水位提醒待 8730 部署时落实 | 上限 `shared_upload_max_mb` 1–10240 生效（`test_shared_files.py` 413 用例）；磁盘水位提示属部署检查项，本机未接触 8730。 |
+| 6 | `public-url/verify` 内网探测原语（低） | ⚠️ 接受（仅管理员）；正确性缺陷已修 | 管理员专属、5s/64KiB、不跟随重定向、`trust_env=False`；H-02 修复 1.0 名片识别与自定义 Agent 选取（`test_access.py::test_verify_public_url_card_shapes_and_proxy_errors`、`::test_verify_public_url_a2a_main_false_uses_system_custom_agent`）。 |
+| 7 | `/shared/-/ping` 指纹（低） | ✅ 核对通过 | 返回键 `mrouteagent`、值为进程启动随机 hex、不含版本号；`test_shared_files.py::test_ping_headers_and_safe_paths`。 |
+| 8 | `a2a-sdk` 依赖面（低） | ⚠️ 部分 | `pyproject.toml` 已钉 `a2a-sdk>=1.0,<2`、实装 1.4.1；`pip-audit` 未在本机执行（环境限制，部署前补跑）。 |
+| 9 | A2A `contextId` 铺会话/工作目录（低） | ⚠️ 已记录残留风险（接受） | 工作目录按令牌分目录；未加清理/软上限（spec §11 已记录）；同 `(token, agent, contextId)` 现复用同一会话（B-02 修复）降低铺量。 |
+| 10 | 令牌明文存库/列表回明文（低·既有） | ⚠️ 按已定口径本轮保留（另开票） | decision-log §9.1、UI 规范 §11 已拍板；本轮未改。 |
+| 11 | `POST /api/agents/remote/probe` 出站探测（低·已接受） | ✅ 约束已落地 | panel 令牌写方法、URL 严格校验、不跟随重定向、10s 超时、名片 ≤256KiB、token 不回显不进 detail/日志；`tests/test_remote_agents.py` 覆盖。 |
+
+**本机复跑测试**：前端 `npm test` 331 passed / 0 failed + 构建成功；`desktop/tests` 61 passed / 1 skipped；后端 A2A/共享文件/访问权限/Agents/dx 定向批次 164 passed + 215 passed / 5 skipped + 215 passed / 2 skipped / 1 failed（该 1 failed 为基线 `d23c907` 同样存在的 Windows 时序失败 `test_task_messages.py::test_messages_reset_the_time_limit`）。独立审查发现的 2 BLOCKER + 9 HIGH + 11 MEDIUM 已修复（见 decision-log §12），L-03/L-04 留待后续。
