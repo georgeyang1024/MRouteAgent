@@ -92,17 +92,18 @@ const badge = computed(() => remoteBadge(form.protocol))
       </div>
       <p v-if="formError" class="error-text small">{{ formError }}</p>
 
-      <div class="row" style="flex-wrap: nowrap">
-        <label class="field" style="flex: 1 1 60%">
+      <!-- 首行：图标在前（72px 定宽）、名字在后（参考 Agent 编辑弹窗首行，2026-12-31） -->
+      <div class="remote-id-row">
+        <label class="field remote-icon-field">
+          <span class="field-label">{{ t('remoteAgent.icon') }}</span>
+          <input v-model="form.icon" class="remote-icon-input" />
+          <span v-if="problemText('icon')" class="error-text small">{{ problemText('icon') }}</span>
+        </label>
+        <label class="field remote-name-field">
           <span class="field-label">{{ t('remoteAgent.name') }}</span>
           <input v-model="form.name" class="mono" :disabled="editing"
                  :placeholder="t('remoteAgent.nameHint')" spellcheck="false" />
           <span v-if="problemText('name')" class="error-text small">{{ problemText('name') }}</span>
-        </label>
-        <label class="field" style="flex: 0 0 72px">
-          <span class="field-label">{{ t('remoteAgent.icon') }}</span>
-          <input v-model="form.icon" style="text-align: center" />
-          <span v-if="problemText('icon')" class="error-text small">{{ problemText('icon') }}</span>
         </label>
       </div>
       <label class="field">
@@ -120,27 +121,24 @@ const badge = computed(() => remoteBadge(form.protocol))
         <input v-model="form.url" class="mono" :placeholder="t('remoteAgent.urlHint')" spellcheck="false" />
         <span v-if="problemText('url')" class="error-text small">{{ problemText('url') }}</span>
       </label>
-      <label class="field">
+      <div class="field">
         <span class="field-label">{{ t('remoteAgent.protocol') }}</span>
-        <span class="row" style="gap: 14px">
-          <label class="row" style="gap: 4px; flex: none"><input v-model="form.protocol" type="radio" value="1.0" />
-            {{ t('remoteAgent.protocol') }} 1.0</label>
-          <label class="row" style="gap: 4px; flex: none"><input v-model="form.protocol" type="radio" value="0.3.0" />
-            {{ t('remoteAgent.protocol') }} 0.3.0</label>
-        </span>
+        <div class="proto-options" role="radiogroup" :aria-label="t('remoteAgent.protocol')">
+          <label class="proto-opt"><input v-model="form.protocol" type="radio" value="1.0" /><span>1.0</span></label>
+          <label class="proto-opt"><input v-model="form.protocol" type="radio" value="0.3.0" /><span>0.3.0</span></label>
+        </div>
         <span v-if="problemText('protocol')" class="error-text small">{{ problemText('protocol') }}</span>
         <span class="hint">{{ t('remoteAgent.protocolHint') }}</span>
-      </label>
-      <label class="field">
+      </div>
+      <div class="field">
         <span class="field-label">{{ t('remoteAgent.token') }}
           <span v-if="hasToken" class="src-tag">{{ t('remoteAgent.tokenSet') }}</span></span>
         <input v-model="form.token" type="password" autocomplete="new-password" :disabled="clearToken"
                :placeholder="t('remoteAgent.tokenHint')" />
         <span v-if="problemText('token')" class="error-text small">{{ problemText('token') }}</span>
         <span v-if="editing" class="hint">{{ t('remoteAgent.tokenEditHint') }}
-          <label class="row" style="gap: 4px; display: inline-flex"><input v-model="clearToken" type="checkbox" />
-            {{ t('remoteAgent.tokenClear') }}</label></span>
-      </label>
+          <label class="remote-clear-token"><input v-model="clearToken" type="checkbox" /><span>{{ t('remoteAgent.tokenClear') }}</span></label></span>
+      </div>
 
       <div class="row" style="align-items: center">
         <button type="button" class="ghost" :disabled="probing || !probeOk" @click="runProbe">

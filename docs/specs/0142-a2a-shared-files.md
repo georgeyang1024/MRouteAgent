@@ -11,6 +11,8 @@ date: 2026-12-30
 
 本文是各票共同遵守的**接口契约**。ADR 正文的「实现细节」是需求侧权威；本文把名字、路径、状态码、迁移顺序钉死，有冲突时以 ADR 为准并在 PR 里指出本文需改。
 
+> **修订（2026-12-31，见 ADR 0144/0146 修订与 UI 规范 §5.1/§5.4/§8.4）**：① 电脑传输（`/api/computer/*`）的令牌权限并入「API 接入」：取消 `computer` 勾选项与「电脑专用令牌」，`/api/computer/*` 改看令牌的 `api` 位；升级时 `computer=1` 且 `api=0` 的令牌置 `api=1`（原 `panel=0` 保持）；令牌接口仍收旧名 `computer` 并进 `api`，响应不再输出 `computer`，`/api/auth/check` 不再输出 `computer`。② 系统配置页「访问令牌」卡片去掉「电脑」列、新建行去掉「电脑」勾选与「电脑专用」提示，卡片内加默认收起的「令牌功能说明」使用说明卡片（标准见 UI 规范 §5.4）。③ 新建对话弹窗的开关恢复**两列多行**（不再一行三个）。④ 顶栏「智能体」在「模型设置」前面（ADR 0144 第 6 节旧文字作废）。下文相应处已按修订改写。
+
 > 约定：本服务所有面板接口都在 `/api` 前缀下（`app.py` 把 `build_api` 挂在 `/api`）；ADR 里简写的 `/sessions/...` 即 `/api/sessions/...`。`/shared/`、`/a2a/`、`/.well-known/` 不在 `/api` 下。
 
 ## 1. 数据库与设置
@@ -24,7 +26,7 @@ date: 2026-12-30
 | `sessions` | `share_id` | `TEXT NOT NULL DEFAULT ''` | 32 位小写 hex，随机会话级；旧会话首用时补 |
 | `tasks` | `shared_files` | `TEXT NOT NULL DEFAULT '[]'` | JSON 字符串数组，相对共享目录的路径，按定稿识别顺序去重 |
 
-旧列 `external`/`webhook`/`a2a` 留在表里，代码不再读写（`a2a` 列若旧库存在也不写；如不存在无需新增）。`computer` 保留且继续独立。
+旧列 `external`/`webhook`/`a2a` 留在表里，代码不再读写（`a2a` 列若旧库存在也不写；如不存在无需新增）。`computer` 列保留在表里但代码不再读写（2026-12-31 修订：并入 `api`，迁移 `UPDATE tokens SET api=1 WHERE computer=1 AND api=0` 并记警告，一次性标记 `computer_api_merged`）。
 
 ### 1.2 新设置键（`DEFAULT_SETTINGS`）
 
@@ -85,24 +87,24 @@ API 入口白名单（免 `panel` 检查，但仍先要有效令牌；**只按�
 
 **测试要求（防漏）**：票 01 对白名单内每条路径做「无 `panel` 令牌 → 非 403」断言，并对 `/api` 下所有写方法路由表逐一枚举断言「无 `panel` 令牌 → 403，白名单除外」——新增写接口若未分类会直接红，避免漏收或漏放。
 
-`/api/auth/check` 响应：`{"ok": true, "admin": bool, "terminal": bool, "computer": bool, "panel": bool}`；无 `panel` 时 403（body 带 `detail` 文案键，前端登录框显示「这个令牌只用于 API 接入」）。
+`/api/auth/check` 响应：`{"ok": true, "admin": bool, "terminal": bool, "panel": bool, "api": bool}`（2026-12-31 修订：不再输出 `computer`；`/api/computer/*` 是否放行看 `api`）；无 `panel` 时 403（body 带 `detail` 文案键，前端登录框显示「这个令牌只用于 API 接入」）。
 
 **终端**：WebSocket `/api/terminal` 握手校验有效令牌且 `panel=1`、`terminal=1`；否则拒绝连接（关闭码沿用现有拒绝方式）。取消 `panel` 时执行 `state.terminal.revoke(tid)`（与取消 `terminal` 相同）。
 
 **令牌增删改**（`/api/tokens*`，全部仅管理员）：
 
-- 请求体接受 `api`、`panel`、`admin`、`terminal`、`computer` 及旧名 `external`、`webhook`、`a2a`：
+- 请求体接受 `api`、`panel`、`admin`、`terminal` 及旧名 `external`、`webhook`、`a2a`、`computer`（2026-12-31 修订：`computer` 作为并入 `api` 的旧名，不再有独立的电脑权限列）：
   - 若给了 `api`：以 `api` 为准（忽略旧名）。
-  - 只给旧名：`api = external OR webhook OR a2a`（只给其中一部分时，其余按未给处理——即只对给出的旧名取或；全部给出且全 false → `api=false`）。
-  - 响应只有 `api`（不再输出 `external`/`webhook`/`a2a`）。
-- `panel` 默认 true（新建不传时 true）。**例外（安全复核风险 2）**：请求只勾了 `computer`、没给 `panel` 且没有 `api`/`admin`/`terminal` 时，`panel=false`（新建的电脑专用令牌仍是 computer-only，不获得面板写权限）；显式 `panel=true` 或还勾了 `api`/`admin`/`terminal` 则按默认 true。
+  - 只给旧名：`api = external OR webhook OR a2a OR computer`（只给其中一部分时，其余按未给处理——即只对给出的旧名取或；全部给出且全 false → `api=false`）。
+  - 响应只有 `api`（不再输出 `external`/`webhook`/`a2a`/`computer`）。
+- `panel` 默认 true（新建不传时 true）；2026-12-31 起「只勾 `computer` 自动 `panel=false`」的电脑专用例外取消（`computer` 只是 `api` 的旧名）。显式 `panel=true/false` 照常。
 - 规则（400）：
   - `panel=false` 且 `admin=true` → 400（先取消管理员）。
   - `panel=false` 时自动 `terminal=false`（并 revoke 终端），不报 400；若请求同时显式 `terminal=true` → 400。
   - `panel=false` 时显式 `admin=true` 或 `terminal=true` → 400（需先勾 `panel`）。
   - `admin=true` 而 `panel` 未给 → 自动 `panel=true`。
   - 最后一个管理员不能取消（现有 `LastAdminError`，不变）。
-  - `computer=true` 的 `computer_only` 判定改为：`computer` 且无 `api` 且无 `admin` 且无 `panel` 且无 `terminal`（原看 `external/webhook`）。
+  - ~~`computer=true` 的 `computer_only` 判定~~（2026-12-31 取消：`computer` 并入 `api`，不再有电脑专用令牌与 `computer_only` 拦截；`/api/computer/*` 仍拒绝带 `Origin` 的请求，仍要有效令牌 + `api` 位）。
 
 **入口开关（404 行为）**：
 - `api_enabled(db)` 为假（精确列表，与今天 `integration_enabled=false` / `assistant_enabled=false` 时一致）：

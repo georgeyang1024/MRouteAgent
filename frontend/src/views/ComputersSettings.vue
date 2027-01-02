@@ -22,7 +22,6 @@ const formError = ref('')
 const saving = ref(false)
 const testing = ref(false)
 const formResult = ref(null)
-const prepOpen = ref(false)
 const localBackends = ref(['mrouteagent'])
 const modelOptions = ref([])
 const modelsLoading = ref(false)
@@ -438,13 +437,14 @@ async function remove(c) {
       </article>
     </div>
 
-    <details class="comp-prep" :open="prepOpen" @toggle="prepOpen = $event.target.open">
+    <!-- 使用说明卡片标准（UI 规范 §5.4）：默认收起的 details.usage-card，summary 文件夹图标 + 标题 + 箭头 -->
+    <details class="usage-card comp-prep">
       <summary>
         <UiIcon name="folder" :size="15" />
         <span>{{ t('computers.prepTitle') }}</span>
-        <span class="comp-prep-chev"></span>
+        <span class="usage-card-chev"></span>
       </summary>
-      <div class="comp-prep-body">
+      <div class="usage-card-body">
         <p class="hint">{{ t('computers.prepIntro') }}</p>
         <ol class="comp-prep-list">
           <li>{{ t('computers.prepStep1') }}</li>
@@ -453,12 +453,12 @@ async function remove(c) {
         </ol>
         <div class="comp-token-table">
           <div class="comp-token-row head">
-            <span>{{ t('computers.tokenPerm') }}</span><span>{{ t('computers.tokenComputer') }}</span>
+            <span>{{ t('computers.tokenPerm') }}</span><span>{{ t('computers.tokenApi') }}</span>
             <span>{{ t('computers.tokenOther') }}</span>
           </div>
           <div class="comp-token-row">
             <span>{{ t('computers.tokenSpecial') }}</span>
-            <span><input type="checkbox" checked disabled /> {{ t('computers.tokenComputer') }}</span>
+            <span><input type="checkbox" checked disabled /> {{ t('computers.tokenApi') }}</span>
             <span>☐ {{ t('computers.tokenOther') }}</span>
           </div>
         </div>

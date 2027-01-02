@@ -20,9 +20,8 @@ const tokens = ref([])
 const newTokenName = ref('')
 const newTokenPanel = ref(true) // may sign in and use the panel (ADR 0146; default ticked)
 const newTokenAdmin = ref(false) // may manage the tokens (ADR 0061)
-const newTokenApi = ref(false) // API access: integrations, webhook and A2A (ADR 0144/0145)
+const newTokenApi = ref(false) // API access: integrations, webhook, A2A and computer transport (ADR 0144/0146 修订)
 const newTokenTerminal = ref(false) // may use the web terminal (ADR 0062)
-const newTokenComputer = ref(false) // may call the computer transport endpoints (ADR 0130)
 const createdToken = ref(null)
 // 勾上管理员会同时勾上界面操作与终端；取消界面操作会一并取消管理员与终端（ADR 0146）
 watch(newTokenPanel, (value) => { if (!value) { newTokenAdmin.value = false; newTokenTerminal.value = false } })
@@ -119,14 +118,12 @@ async function createToken() {
     createdToken.value = await api.post('/tokens', {
       name: newTokenName.value, panel: newTokenPanel.value, api: newTokenApi.value,
       admin: newTokenAdmin.value, terminal: newTokenTerminal.value,
-      computer: newTokenComputer.value,
     })
     newTokenName.value = ''
     newTokenPanel.value = true
     newTokenApi.value = false
     newTokenAdmin.value = false
     newTokenTerminal.value = false
-    newTokenComputer.value = false
     copiedId.value = null
     await loadTokens()
   } catch (e) {
@@ -301,7 +298,6 @@ async function save() {
             <th class="nowrap" :title="t('settings.tokenAdminHint')">{{ t('settings.tokenAdmin') }}</th>
             <th class="nowrap" :title="t('settings.tokenApiHint')">{{ t('settings.tokenApi') }}</th>
             <th class="nowrap" :title="t('settings.tokenTerminalHint')">{{ t('settings.tokenTerminal') }}</th>
-            <th class="nowrap" :title="t('settings.tokenComputerHint')">{{ t('settings.tokenComputer') }}</th>
             <th class="shrink">{{ t('common.actions') }}</th>
           </tr>
         </thead>
@@ -321,8 +317,6 @@ async function save() {
             <td><input type="checkbox" :checked="tok.terminal" :disabled="!tok.panel"
                        :title="flagTitle(tok, 'terminal')"
                        @change="setFlag(tok, 'terminal', $event.target.checked)" /></td>
-            <td><input type="checkbox" :checked="tok.computer" :title="flagTitle(tok, 'computer')"
-                       @change="setFlag(tok, 'computer', $event.target.checked)" /></td>
             <td class="nowrap shrink">
               <div class="row" style="flex-wrap: nowrap">
                 <button v-if="tok.token" class="ghost" @click="copyToken(tok.token, tok.id)">
@@ -339,14 +333,12 @@ async function save() {
       </table>
       </div>
       <p v-if="adminCount === 1" class="hint">{{ t('settings.lastAdmin') }}</p>
-      <div class="callout warn small" style="margin-top: 8px">{{ t('settings.tokenComputerOnlyHint') }}</div>
       <div class="row" style="margin-top: 10px">
         <input v-model="newTokenName" :placeholder="t('settings.tokenName')" style="max-width: 240px" @keyup.enter="createToken" />
         <label class="row small" :title="t('settings.tokenPanelHint')"><input v-model="newTokenPanel" type="checkbox" /> {{ t('settings.tokenPanel') }}</label>
         <label class="row small" :title="newTokenPanel ? t('settings.tokenAdminHint') : t('settings.tokenNeedsPanel')"><input v-model="newTokenAdmin" type="checkbox" :disabled="!newTokenPanel" /> {{ t('settings.tokenAdmin') }}</label>
         <label class="row small" :title="t('settings.tokenApiHint')"><input v-model="newTokenApi" type="checkbox" /> {{ t('settings.tokenApi') }}</label>
         <label class="row small" :title="newTokenPanel ? t('settings.tokenTerminalHint') : t('settings.tokenNeedsPanel')"><input v-model="newTokenTerminal" type="checkbox" :disabled="!newTokenPanel" /> {{ t('settings.tokenTerminal') }}</label>
-        <label class="row small" :title="t('settings.tokenComputerHint')"><input v-model="newTokenComputer" type="checkbox" /> {{ t('settings.tokenComputer') }}</label>
         <button type="button" @click="createToken">{{ t('settings.createToken') }}</button>
       </div>
       <p v-if="!newTokenPanel" class="hint">{{ t('settings.panelOffHint') }}</p>
@@ -359,6 +351,23 @@ async function save() {
           </button>
         </div>
       </div>
+      <!-- 使用说明卡片标准（UI 规范 §5.4）：默认收起的 details.usage-card -->
+      <details class="usage-card">
+        <summary>
+          <UiIcon name="folder" :size="15" />
+          <span>{{ t('settings.tokenGuideTitle') }}</span>
+          <span class="usage-card-chev"></span>
+        </summary>
+        <div class="usage-card-body">
+          <ul>
+            <li>{{ t('settings.tokenGuidePanel') }}</li>
+            <li>{{ t('settings.tokenGuideAdmin') }}</li>
+            <li>{{ t('settings.tokenGuideApi') }}</li>
+            <li>{{ t('settings.tokenGuideTerminal') }}</li>
+          </ul>
+          <p class="hint">{{ t('settings.tokenGuideNote') }}</p>
+        </div>
+      </details>
     </div>
     <div class="card">
       <h2 class="row" style="gap: 8px; flex-wrap: wrap">

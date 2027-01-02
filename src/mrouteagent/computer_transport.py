@@ -30,7 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from . import SERVER_NAME, __version__, agents, computer_backends, computers, files
 from .agent import (OverLimit, TaskFailed, is_team_member_session, load_settings,
                     over_limit_reason, team_member_prompt_section)
-from .auth import (computer_only, extract_token, has_computer)
+from .auth import extract_token, has_computer
 from .db import FINAL_STATUSES
 
 log = logging.getLogger(__name__)

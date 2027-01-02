@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS remote_agents (
 - 选了远程 Agent 的会话：
   - 模型选择禁用并提示「由远程 A2A Agent 决定」；隐藏/禁用上下文用量、`/compact`、附件/共享文件上传与拖入（提示远程只收文字）；输入框旁 Agent 胶囊显示 A2A 徽标。
 - 新建对话对话框选远程 Agent（UX R1）：按 `kind === 'remote'` 跳过本地 `brief.status !== 'ok'` 的报错渲染，不显示 `agentModelSwapHint`；模型位置显示只读「由远程 A2A Agent 决定」（不隐藏整格，保持布局占位）。
+- **修订（2026-12-31）**：添加/编辑弹窗首行改为**图标在前、名字在后**（参考 Agent 编辑弹窗首行）；「A2A 协议」单选圆圈与文字对齐、选项文字只写 `1.0` / `0.3.0`，表单校验原因码（empty/chars/fragment/query/scheme/credentials/host 等）都有中英文案、不显示原始 i18n key。
 - 远程 Agent 编辑器交互（UX R2–R5，@main 按 ux-review 实现）：R2 选 (a)「测试连接」只要求 URL+协议（token 可选），不要求名字，允许先测再起名；R3 成功结果只渲染一次「已连上。名片：」+ 下一行 `{名片名} · {描述} · v{版本}`，整个结果块 `aria-live="polite"`，失败一行「连接失败：{原因}（detail）」；R4 URL/协议/令牌任一改动即清空旧探测结果（与 H3 验证结果同规则），勾「清除令牌」时令牌输入框禁用，协议 radio 文案只写 `1.0`/`0.3.0` 并在下方写「不会自动升降级；连接本服务要用 1.0」；R5 远程会话 Agent 胶囊的 `A2A` 徽标 `title` 显示远端地址。
 - 远程轮次在对话/任务里的显示：普通用户消息 + 回复文本；不显示工具调用/步数/模型切换；任务详情显示 `meta.remote_agent` 的远端名称/协议/任务 id 可缺省。
 

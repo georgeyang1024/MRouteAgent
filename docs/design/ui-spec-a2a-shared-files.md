@@ -247,18 +247,17 @@
 
 ### 5.1 列顺序与勾选项
 
-- 表格列（顺序固定）：`名称 | 令牌 | 最近使用 | 界面操作 | 管理员 | API 接入 | 终端 | 电脑 | 操作`。整张表包 `.table-wrap`（卡片宽度不够时横向滚动）。
+- 表格列（顺序固定）：`名称 | 令牌 | 最近使用 | 界面操作 | 管理员 | API 接入 | 终端 | 操作`（2026-12-31 修订：去掉「电脑」列，电脑传输并入「API 接入」，见 §5.4）。整张表包 `.table-wrap`（卡片宽度不够时横向滚动）。
 - 表头 `title` 提示与新建卡片勾选项**同一份文案**（i18n key `settings.tokenPanel` 等）：
 
 | 勾选项 | 中 / 英 | 位置 | 默认 | 提示文案（中文，节选） |
 | --- | --- | --- | --- | --- |
 | `panel` | 界面操作 / Panel | 管理员**之前** | **勾选**（新建与升级） | 「这个令牌能不能登录面板、在面板里做操作（写接口）和使用网页终端。取消后只能调 API 接入、A2A 与 MCP，不能登录面板。」 |
 | `admin` | 管理员 / Administrator | 紧跟 panel | 不勾 | 「管理访问令牌与管理员专属设置（对外地址、通用 Agent 的 A2A 开关等）。管理员令牌一定有界面操作；勾上时界面操作和终端一并勾上。最后一个管理员不能取消。」 |
-| `api` | API 接入 / API access | 替换原 external/webhook/a2a 三列 | 不勾 | 「这个令牌能不能用三个对外入口：接入 API、值守 webhook 与 A2A。至少一个令牌勾着「API 接入」时入口才开着；没勾的令牌调这些接口回 403。」 |
+| `api` | API 接入 / API access | 替换原 external/webhook/a2a 三列；2026-12-31 起还包含电脑传输 | 不勾 | 「这个令牌能不能用四个对外入口：接入 API、值守 webhook、A2A 与电脑传输（`/api/computer/*`）。至少一个令牌勾着「API 接入」时接入/值守/A2A 入口才开着；没勾的令牌调这些接口回 403。」 |
 | `terminal` | 终端 / Terminal | API 接入之后 | 不勾 | 「能不能用「系统设置 → 终端」的网页终端；没有界面操作时不能用。」 |
-| `computer` | 电脑 / Computer | 最后 | 不勾 | 沿用现有电脑专用令牌说明（只把「外部接入或 webhook」改为「API 接入」）。 |
 
-- 旧的「外部 API 接入」「Webhook」「A2A」列与新建勾选项从界面移除；前端不再发送 `external/webhook/a2a`，只发 `api/panel/admin/terminal/computer`。
+- 旧的「外部 API 接入」「Webhook」「A2A」列、以及「电脑」列（2026-12-31 并入 API 接入）从界面移除；前端不再发送 `external/webhook/a2a/computer`，只发 `api/panel/admin/terminal`。
 
 ### 5.2 行内联动规则（列表与新建行一致）
 
@@ -269,12 +268,30 @@
 | 取消「界面操作」（该令牌是最后一个管理员） | 「界面操作」勾选框置灰不可点，`title`「最后一个管理员不能取消：先给另一个令牌勾上管理员」 | — |
 | 「界面操作」未勾时 | 「管理员」「终端」置灰且未勾，`title`「要先勾上「界面操作」」 | 提交前不发这两项 |
 | 勾上「界面操作」 | 管理员、终端恢复可点（不自动勾） | — |
-| 「电脑」 | 独立，不受 panel 影响 | `{ computer: bool }` |
 
-- 新建令牌行（flex wrap，gap 8px，与现有 `SystemSettings.vue:241-248` 同结构）：`名称输入框` → `界面操作`（默认勾）→ `管理员` → `API 接入` → `终端` → `电脑` → 「新建令牌」按钮。
+- 新建令牌行（flex wrap，gap 8px，与现有 `SystemSettings.vue:241-248` 同结构）：`名称输入框` → `界面操作`（默认勾）→ `管理员` → `API 接入` → `终端` → 「新建令牌」按钮。
 - 新建行在「界面操作」未勾时，行下显示一条 `.hint`：「不勾「界面操作」= 只用于接口：不能登录面板；仍可用 API 接入、A2A 与 MCP。」
-- 原有 `tokenComputerOnlyHint` 的 `.callout.warn.small` 保留，文案改为「只勾「电脑」且其它都不勾 = 电脑专用令牌…（去掉「外部接入/webhook」，写「API 接入」）」。
+- 「电脑」独立勾选项与 `tokenComputerOnlyHint` 的 `.callout.warn.small` 移除（2026-12-31：电脑传输并入「API 接入」，见 §5.4）。
 - 表内所有勾选框沿用 `input[type=checkbox]:not(.toggle)`（16px、选中 `--primary` 打勾，`style.css:237-252`）。
+
+### 5.4 使用说明卡片（标准组件）与「令牌功能说明」（2026-12-31）
+
+**使用说明卡片**是全站说明性折叠卡片的统一标准（先有「电脑设置 → 远程电脑准备说明」，现抽为共用样式类）：
+
+- 结构：原生 `<details class="usage-card">`（**默认收起**，不加 `open`；用户点击 `summary` 展开/收起）+ `<summary><UiIcon name="folder" :size="15" /><span>标题</span><span class="usage-card-chev"></span></summary>` + `<div class="usage-card-body">…</div>`。整卡即 `<details>` 本身（不自造按钮、不写 JS 展开逻辑）。`ComputersSettings.vue` 的「远端电脑准备说明」改用同一组类（`class="usage-card"` / `usage-card-body`），内层列表沿用 `.comp-prep-list` 等。
+- 外观（`style.css` 的 `.usage-card*`，全部用 CSS 变量，深浅色自动翻转）：`border: 1px solid var(--border); border-radius: var(--comp-panel-radius, 10px); background: var(--card); overflow: hidden; margin-top: 14px`；`summary`：`display: flex; align-items: center; gap: 9px; padding: 12px 14px; cursor: pointer; font-size: 13px; font-weight: 550; color: var(--text); user-select: none`，hover 底 `var(--secondary)`，focus-visible 内描边 `var(--ring)`，隐藏 `::-webkit-details-marker`；标题前的 `UiIcon name="folder"` 为 `--muted`；右侧 `.usage-card-chev` 是 8×8 的 `border-right/bottom` 折线箭头（`transform: rotate(45deg)`，展开时 `rotate(-135deg)`，过渡 `var(--comp-motion, .15s)`；`prefers-reduced-motion` 下 `transition: none`）；`summary` 整行可点、语义与键盘（Enter/Space）由原生 `summary` 提供。
+- 正文 `.usage-card-body`：`padding: 4px 16px 14px; border-top: 1px solid var(--border); font-size: 12.5px; line-height: 1.6; color: var(--muted)`；段落/列表可用 `.hint`、`ul/li`、`strong`（`--text`）、`code`（`--secondary` 底）。
+- 以后新增的「使用说明 / 准备说明 / 功能说明」类描述卡片一律用这套类，不再各写一套折叠样式。
+
+**「令牌功能说明」卡片**（`SystemSettings.vue` 的访问令牌卡片内，表格与新建区之后）：
+
+- `<details class="usage-card">`（默认收起），`summary`：图标 `folder` + 文案「令牌功能说明」（i18n `settings.tokenGuideTitle`）。
+- 正文（`usage-card-body`）逐项说明四个勾选项与规则，文案走 i18n（`settings.tokenGuide*`，中英成对）：
+  1. **界面操作**：登录面板、在面板里操作（写接口）和使用网页终端；新建默认勾上；取消后只能调 API 接入、A2A 与 MCP，不能登录面板。
+  2. **管理员**：管理访问令牌与管理员专属设置（对外地址、通用 Agent 的 A2A 开关等）；一定有界面操作，勾上时终端一并勾上；最后一个管理员不能取消。
+  3. **API 接入**：一个开关管四个对外入口——接入 API、值守 webhook、A2A 与电脑传输（`/api/computer/*`，远程电脑用它）；至少一个令牌勾着时接入/值守/A2A 入口才开着；不勾界面操作也可以只开这一项，作纯接口令牌；管理员令牌不会自动拥有它。
+  4. **终端**：网页终端（服务所在机器的 shell）；没有界面操作时不能用。
+  5. 令牌只在创建时显示一次明文；升级与「电脑」的旧勾选按 ADR 0144/0146 迁移。
 
 ### 5.3 登录框与 403 回退
 
@@ -479,11 +496,11 @@
      - 右：模型（`UiSelect`）。**选了 Agent（非通用、非团队）时**：`disabled`，显示的取值 = 该 Agent 定义的模型（`pin` → 模型名；`auto` → 跟随系统排序项），无定义时显示「跟随系统默认」；格下 `.hint`「模型由 Agent 定义」（选通用 Agent/团队时恢复原可选状态与「最后使用/随机/…」列表）。模型选择不再被隐藏（旧版选了 Agent 就隐藏模型格，新布局保留格子占位，避免行高跳动）。
      - Agent 无效（`status !== 'ok'`）：在左格下 `.error-text.small`「⚠ {原因}」。
   5. **限额行**（仅非 Agent 模式）：现有 1:1:2 的「工具限制次数 / 对话时限 / 压缩阈值」+「跟随默认」+ 提示 + 预设按钮行，保持一行与紧凑间距（`margin-bottom: 6px`）。
-  6. **开关一行三个**：`.new-switch-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 0; }`；每项单行（checkbox 16px + 13px 标签，**不换行**，`white-space: nowrap; overflow: hidden; text-overflow: ellipsis`，完整说明放 `title`）；`.wide` 跨 3 列（例如需要整行的项）；`vision-notes` 紧随开关区（`.warn-line` / `.hint`，最多 2 行）。高度按 4–5 个普通开关 + 1 个 wide 约 3 行 × 28px。
+  6. **开关两列多行**（2026-12-31 修订，恢复旧排列）：`.new-switch-grid { display: grid; grid-template-columns: repeat(2, auto); justify-content: center; column-gap: 14px; }`（基础样式在 `style.css`，`agents.css` 不再覆盖列数）；`.switch-row { padding: 6px 0; align-items: center; }`，checkbox 16px + 13px 标签；`.wide` 仍可跨两列（`grid-column: 1 / -1`，目前没有项用）；`vision-notes` 紧随开关区（`.warn-line` / `.hint`，最多 2 行）。按 12–14 个开关两列约 6–7 行 × 28px。
   7. **Agent 完整配置（选了 Agent 时）**：收进可展开的**一行** `<details class="agent-fold ag-newchat-fold">`，`summary`：`查看 Agent 配置（{n} 项）`（沿用 `details` chevron 样式）；展开显示现有 `AgentConfigCard`。默认收起，展开后正文区出现内部滚动（弹窗本身不撑出屏幕）。
   8. **页脚 `.modal-foot`**（`flex: none; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border)`）：左侧错误文案（`.error-text.small`，最多一行省略 `title` 完整）+ `.spacer` + 「取消」`.ghost` + 「创建」主按钮。
-- 高度预算（720px 视口 → 弹窗 ≤ 672px；内容约 530–560px）：标题 34 + 目录 50 + 标题 50 + Agent/模型行 58 + 限额/跟随/提示 100 + 预设 26 + 开关 3 行 84 + 配置行 32 + 页脚 48 + 间距 ≈ 540px。**新增错误/提示 1–2 行仍在 672px 内**；展开配置或 vision 多行时正文区滚动。实测验收：720 高视口（1280×720）打开新建对话框 `scrollHeight <= clientHeight`（正文区未溢出）。
-- 移动端（≤640px）：Agent/模型改单列（`grid-template-columns: 1fr`）；开关 2 列（`repeat(2, minmax(0,1fr))`）；弹窗 `max-height: calc(100vh - 24px)`。
+- 高度预算（720px 视口 → 弹窗 ≤ 672px；两列多行开关约 6 行）：标题 34 + 目录 50 + 标题 50 + Agent/模型行 58 + 限额/跟随/提示 100 + 预设 26 + 开关 6 行 144 + 配置行 32 + 页脚 48 + 间距 ≈ 596px。**新增错误/提示 1–2 行仍在 672px 内**；展开配置或 vision 多行时正文区滚动。实测验收：720 高视口（1280×720）打开新建对话框 `scrollHeight <= clientHeight`（正文区未溢出）。
+- 移动端（≤640px）：Agent/模型改单列（`grid-template-columns: 1fr`）；开关保持两列多行（`repeat(2, minmax(0,1fr))` 占满宽）；弹窗 `max-height: calc(100vh - 24px)`。
 
 ### 8.5 输入区按钮行（`.composer-row`）不换行
 
@@ -506,7 +523,7 @@
 | 宽度 | 规则 |
 | --- | --- |
 | `≤760px` | 顶栏 nav 横向滚动（现有）；A2A 设置地址行的地址段可独立换行；系统配置表格 `.table-wrap` 横向滚动 |
-| `≤640px` | A2A 行 `.ag-row` 改 `28px 1fr` + 开关与预览按钮换到主体下方右对齐（`.ag-actions { grid-column: 2; justify-content: flex-start; }`）；A2A 对话列表表格最小宽 560px 横向滚动；只读查看器/共享文件预览层全屏；对外地址控件行按钮换行占整行（保存、验证各 flex:1）；新建对话框 Agent/模型单列、开关 2 列；composer 隐藏 `.cache-hit` |
+| `≤640px` | A2A 行 `.ag-row` 改 `28px 1fr` + 开关与预览按钮换到主体下方右对齐（`.ag-actions { grid-column: 2; justify-content: flex-start; }`）；A2A 对话列表表格最小宽 560px 横向滚动；只读查看器/共享文件预览层全屏；对外地址控件行按钮换行占整行（保存、验证各 flex:1）；新建对话框 Agent/模型单列（开关本来就是两列多行）；composer 隐藏 `.cache-hit` |
 
 ### 9.2 无障碍
 
@@ -604,11 +621,11 @@
 
 - 外壳：`.modal-mask.fit` + `.modal.agent-dialog`（520px，圆角 12px，`--panel` 底，`--shadow-md`）。头部 `.modal-head`：`h3` 标题「添加远程 Agent」/「编辑远程 Agent」+ 当前协议 `.src-tag.a2a` 徽标（随协议选择即时变化）+ `.spacer` + `.ghost`「关闭」。
 - 字段（自上而下，`.field` 间距 10px，label 12.5px muted，字段错误 `.error-text.small` 贴在字段下）：
-  1. **名字 + 图标** 同一行：名字（`flex: 1`，`.mono`，新建可填、编辑 `disabled`；placeholder「字母、数字、- 和 _；保存后不可改」）+ 图标（`0 0 72px`，居中，默认 🤖，最多 8 字符）。
+  1. **图标 + 名字** 同一行（2026-12-31 修订：参考 Agent 编辑弹窗首行，**图标排在前面**）：图标（`72px` 固定列，居中，默认 🤖，最多 8 字符）+ 名字（`flex: 1`，`.mono`，新建可填、编辑 `disabled`；placeholder「字母、数字、- 和 _；保存后不可改」）；两格顶部对齐、标签基线一致（`.remote-id-row { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px; align-items: start; }`）。
   2. **显示名**（placeholder 带 `{name}` 提示留空用名字；≤60 字）。
   3. **说明**（`textarea rows=2`，≤200 字）。
-  4. **服务地址**（`.mono`，placeholder `http(s)://主机[:端口][/路径前缀]`，去尾斜杠保存；校验同 spec 0149 §1：仅 http/https、拒凭据/查询串/片段/空白/引号/反斜杠/括号/控制字符、端口 ≤65535；可按需指向 `https://host/a2a/agents/<名字>`）。
-  5. **A2A 协议**：单选两个（`1.0` 在前、默认选中；`0.3.0` 在后），行内说明一句 `.hint`：「按所选版本严格校验远端名片，不自动升降级；本服务对外只讲 1.0，连本服务要用 1.0。」。
+  4. **服务地址**（`.mono`，placeholder `http(s)://主机[:端口][/路径前缀]`，去尾斜杠保存；校验同 spec 0149 §1：仅 http/https、拒凭据/查询串/片段/空白/引号/反斜杠/括号/控制字符、端口 ≤65535；可按需指向 `https://host/a2a/agents/<名字>`）。地址校验的错误文案按 `remoteAgents.js` 返回的原因补全（empty/chars/fragment/query/scheme/credentials/host），不出现原始 i18n key。
+  5. **A2A 协议**：单选两个（`1.0` 在前、默认选中；`0.3.0` 在后），选项文字只写 `1.0` / `0.3.0`（不重复字段标签）；单选圆圈与文字垂直居中、横向对齐，`.agent-dialog input[type=radio]` / `[type=checkbox]` 不被 `width: 100%` 撑开（2026-12-31 修订）；行内说明一句 `.hint`：「按所选版本严格校验远端名片，不自动升降级；本服务对外只讲 1.0，连本服务要用 1.0。」。
   6. **令牌（可选）**：`type=password`、`autocomplete="new-password"`、placeholder「每次请求都带 Bearer 头」。编辑时：`has_token` 为真在标签旁显示 `.src-tag`「已设置」；下方 `.hint`「留空表示不改；勾「清除令牌」才删掉」+ 行内「清除令牌」checkbox（勾上后输入框置灰 / 忽略新输入）；**任何位置不回显已有令牌**。新建时留空＝不带令牌。
 - **测试连接**（字段区下方，与结果同一行，可换行）：
   - 按钮 `.ghost`「测试连接」→ 请求中 `loader` 旋转 +「测试中…」，禁止重复点；表单（地址/协议/名字）不合法时置灰。

@@ -28,14 +28,16 @@ def test_computer_token_rules_and_gate(tmp_path, monkeypatch):
     admin_token = state.db.new_default_token
     with live_server(state) as base:
         with httpx.Client(base_url=base, timeout=10, trust_env=False) as h:
-            # token API exposes the computer flag
-            r = h.post("/api/tokens", json={"name": "pc", "computer": True}, headers=_panel_headers(admin_token))
+            # 2026-12-31 (ADR 0144/0146 revision): `computer` is a legacy alias of `api`;
+            # the API-only token (no panel) still calls the computer transport
+            r = h.post("/api/tokens", json={"name": "pc", "computer": True, "panel": False},
+                       headers=_panel_headers(admin_token))
             assert r.status_code == 200, r.text
             pc = r.json()["token"]
-            assert r.json()["computer"] is True
+            assert r.json()["api"] is True and "computer" not in r.json()
             listed = h.get("/api/tokens", headers=_panel_headers(admin_token)).json()
-            assert any(t["computer"] for t in listed)
-            # gate: no token / admin without computer bit / Origin / computer-only
+            assert any(t["name"] == "pc" and t["api"] and "computer" not in t for t in listed)
+            # gate: no token / admin without API access / Origin / API-only
             r = h.get("/api/computer/hello")
             assert r.status_code == 401 and r.json()["code"] == "unauthorized"
             r = h.get("/api/computer/hello", headers=_panel_headers(admin_token))
@@ -44,30 +46,35 @@ def test_computer_token_rules_and_gate(tmp_path, monkeypatch):
             assert r.status_code == 200 and r.json()["backends"] == ["mrouteagent"]
             r = h.get("/api/computer/hello", headers={**_panel_headers(pc), "Origin": "http://evil.example"})
             assert r.status_code == 403 and r.json()["code"] == "forbidden"
-            # computer-only token cannot touch the panel, MCP, auth check or webhook
-            assert h.get("/api/sessions", headers=_panel_headers(pc)).status_code == 403
+            # an API-only token cannot use panel writes, auth check or the terminal,
+            # but the API entries (integrations, webhook, A2A, computer) are open to it
             assert h.post("/api/sessions", json={"cwd": str(work)}, headers=_panel_headers(pc)).status_code == 403
+            assert h.put("/api/settings", json={"max_concurrency": 2}, headers=_panel_headers(pc)).status_code == 403
             assert h.post("/api/auth/check", headers=_panel_headers(pc)).status_code == 403
-            assert h.post("/mcp", json={}, headers=_panel_headers(pc)).status_code == 403
-            assert h.post("/api/assistants/webhook", json={}, headers=_panel_headers(pc)).status_code == 403
-            # open panel reads without a token stay open (ADR 0044)
-            assert h.get("/api/sessions").status_code == 200
+            assert h.post("/api/assistants/webhook", json={}, headers=_panel_headers(pc)).status_code != 403
+            # a plain token without API access is refused on the transport
+            r = h.post("/api/tokens", json={"name": "plain"}, headers=_panel_headers(admin_token))
+            plain = r.json()
+            assert h.get("/api/computer/hello", headers=_panel_headers(plain["token"])).status_code == 403
+            # legacy `computer: true` on an update folds into `api` (panel untouched)
+            r = h.put(f"/api/tokens/{plain['id']}", json={"computer": True}, headers=_panel_headers(admin_token))
+            assert r.status_code == 200 and r.json()["token"]["api"] is True and "computer" not in r.json()["token"]
+            assert r.json()["token"]["panel"] is True
+            assert h.get("/api/computer/hello", headers=_panel_headers(plain["token"])).status_code == 200
+            assert h.post("/api/sessions", json={"cwd": str(work)},
+                          headers=_panel_headers(plain["token"])).status_code == 200
+            # turning API access off takes the transport away again
+            r = h.put(f"/api/tokens/{plain['id']}", json={"computer": False}, headers=_panel_headers(admin_token))
+            assert r.status_code == 200 and r.json()["token"]["api"] is False
+            assert h.get("/api/computer/hello", headers=_panel_headers(plain["token"])).status_code == 403
             # admin + computer token still behaves like a normal token and calls the transport
             r = h.post("/api/tokens", json={"name": "adm-pc", "admin": True, "computer": True},
                        headers=_panel_headers(admin_token))
             both = r.json()["token"]
-            assert h.get("/api/sessions", headers=_panel_headers(both)).status_code == 200
             assert h.post("/api/sessions", json={"cwd": str(work)}, headers=_panel_headers(both)).status_code == 200
             assert h.get("/api/computer/hello", headers=_panel_headers(both)).status_code == 200
-            # ticking computer on a plain token turns it computer-only
-            r = h.post("/api/tokens", json={"name": "plain"}, headers=_panel_headers(admin_token))
-            plain = r.json()
-            assert h.get("/api/computer/hello", headers=_panel_headers(plain["token"])).status_code == 403
-            r = h.put(f"/api/tokens/{plain['id']}", json={"computer": True}, headers=_panel_headers(admin_token))
-            assert r.status_code == 200 and r.json()["token"]["computer"] is True
-            assert h.get("/api/computer/hello", headers=_panel_headers(plain["token"])).status_code == 200
-            assert h.post("/api/sessions", json={"cwd": str(work)},
-                          headers=_panel_headers(plain["token"])).status_code == 403
+            # open panel reads without a token stay open (ADR 0044)
+            assert h.get("/api/sessions").status_code == 200
         # later requests no longer work after the token is deleted
     state.db.close()
 

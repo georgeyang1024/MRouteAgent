@@ -38,26 +38,21 @@ def hash_token(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def has_computer(row) -> bool:
-    """Whether the token may call the computer transport endpoints (ADR 0130)."""
-    return bool(row and row.get("computer"))
-
-
 def has_api(row) -> bool:
     """Whether the token may use the API entry points (ADR 0144/0145)."""
     return bool(row and row.get("api"))
 
 
+def has_computer(row) -> bool:
+    """Whether the token may call the computer transport endpoints (ADR 0130).
+    2026-12-31 (ADR 0144/0146 revision): the computer transport is governed by
+    the same API access bit as integrations, webhook and A2A."""
+    return has_api(row)
+
+
 def has_panel(row) -> bool:
     """Whether the token may use the web panel (ADR 0146)."""
     return bool(row and row.get("panel"))
-
-
-def computer_only(row) -> bool:
-    """A token ticked for computers and nothing else: only /api/computer/*."""
-    if not has_computer(row):
-        return False
-    return not any(bool(row.get(k)) for k in ("admin", "api", "panel", "terminal"))
 
 
 def extract_token(headers) -> str:

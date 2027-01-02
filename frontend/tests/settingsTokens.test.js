@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 
-test('SystemSettings token card uses panel/api flags and drops external/webhook', () => {
+test('SystemSettings token card uses panel/api flags and drops external/webhook/computer', () => {
   const src = read('../src/views/SystemSettings.vue')
   assert.match(src, /<div v-if="tokens\.length" class="table-wrap">[\s\S]*?<table/)
   assert.match(src, /<\/table>\s*<\/div>/)
@@ -14,12 +14,42 @@ test('SystemSettings token card uses panel/api flags and drops external/webhook'
   assert.match(src, /newTokenApi/)
   assert.doesNotMatch(src, /newTokenExternal|newTokenWebhook|tokenExternal|tokenWebhook/)
   assert.doesNotMatch(src, /tok\.external|tok\.webhook/)
+  // 2026-12-31：电脑传输并入 API 接入，令牌表不再有「电脑」列与「电脑」勾选
+  assert.doesNotMatch(src, /newTokenComputer|tokenComputer|tok\.computer|setFlag\(tok, 'computer'/)
   assert.match(src, /setFlag\(tok, 'panel'/)
   assert.match(src, /setFlag\(tok, 'api'/)
   assert.match(src, /panel: false, admin: false/)
   assert.match(src, /admin: true, panel: true, terminal: true/)
   assert.match(src, /:disabled="!tok\.panel \|\| lastAdmin\(tok\)"/)
   assert.match(src, /panelOffConfirm/)
+})
+
+test('access token card has a collapsed usage card「令牌功能说明」and the standard usage-card adopted', () => {
+  const src = read('../src/views/SystemSettings.vue')
+  // 默认收起的 details.usage-card，summary 文件夹图标 + 标题 + 箭头，正文列出四项权限
+  const card = src.slice(src.indexOf('<details class="usage-card">'), src.indexOf('</details>', src.indexOf('<details class="usage-card">')))
+  assert.match(card, /<summary>[\s\S]*?<UiIcon name="folder" :size="15" \/>[\s\S]*?settings\.tokenGuideTitle[\s\S]*?class="usage-card-chev"/)
+  assert.doesNotMatch(card, /<details class="usage-card" open/)
+  for (const key of ['tokenGuidePanel', 'tokenGuideAdmin', 'tokenGuideApi', 'tokenGuideTerminal', 'tokenGuideNote']) {
+    assert.match(card, new RegExp('settings\\.' + key))
+  }
+  assert.match(card, /class="usage-card-body"/)
+  // 电脑设置页的「远程电脑准备说明」改用同一套使用说明卡片标准
+  const computers = read('../src/views/ComputersSettings.vue')
+  assert.match(computers, /<details class="usage-card comp-prep">/)
+  assert.match(computers, /class="usage-card-chev"/)
+  assert.match(computers, /class="usage-card-body"/)
+  assert.doesNotMatch(computers, /comp-prep-chev|comp-prep-body/)
+  // 标准样式在 style.css：默认收起由 details 决定，箭头展开旋转，全部变量无裸十六进制
+  const style = read('../src/style.css')
+  assert.match(style, /\.usage-card \{ margin-top: 14px; border: 1px solid var\(--border\)/)
+  assert.match(style, /\.usage-card > summary \{[^}]*display: flex; align-items: center; gap: 9px; padding: 12px 14px/)
+  assert.match(style, /\.usage-card > summary::-webkit-details-marker \{ display: none; \}/)
+  assert.match(style, /\.usage-card-chev \{[^}]*transform: rotate\(45deg\)/)
+  assert.match(style, /\.usage-card\[open\] \.usage-card-chev \{ transform: rotate\(-135deg\); \}/)
+  assert.match(style, /\.usage-card-body \{[^}]*border-top: 1px solid var\(--border\)/)
+  const rules = style.slice(style.indexOf('.usage-card {'), style.indexOf('@media (prefers-reduced-motion: reduce) {\n  .usage-card'))
+  assert.doesNotMatch(rules, /#[0-9a-fA-F]{3,8}\b/)
 })
 
 test('SystemSettings adds public address card, verify and shared upload limit; footer save omits unchanged keys', () => {
@@ -59,7 +89,15 @@ test('i18n has the panel-only login text and every verify reason in both languag
   const text = read('../src/i18n.js')
   assert.match(text, /panelOnly: 'This token is for API access only/)
   assert.match(text, /panelOnly: '这个令牌只用于 API 接入/)
-  assert.match(text, /tokenComputerOnlyHint: '电脑专用令牌只能调 \/api\/computer\/\*（不能登录\/写面板、\/mcp、终端、API 接入、webhook）/)
+  // 2026-12-31: token guide card keys exist in both languages, old computer-only hint removed
+  for (const key of ['tokenGuideTitle', 'tokenGuidePanel', 'tokenGuideAdmin', 'tokenGuideApi', 'tokenGuideTerminal', 'tokenGuideNote']) {
+    const hits = text.split(key + ':').length - 1
+    assert.equal(hits, 2, `${key} exists in en and zh`)
+  }
+  assert.match(text, /tokenGuideTitle: '令牌功能说明'/)
+  assert.match(text, /tokenGuideTitle: 'What each token permission does'/)
+  assert.match(text, /tokenApiHint: '这个令牌能不能用四个对外入口：接入 API、值守 webhook、A2A 与电脑传输/)
+  assert.doesNotMatch(text, /tokenComputerOnlyHint|tokenComputerHint/)
   for (const key of ['idlePromptTitle', 'idlePromptHint', 'inputPromptTitle', 'inputPromptHint']) {
     const hits = text.split(key + ':').length - 1
     assert.ok(hits >= 2, `${key} exists in en and zh`)

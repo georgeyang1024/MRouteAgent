@@ -122,7 +122,7 @@
   - 操作列：`.comp-actions`（「测试连接」「编辑」「删除」次级/危险按钮），启用开关 `.comp-switch`（原生 checkbox，键盘可达）。
   - 测试连接就地结果：`.comp-result`（跨列 `.ok/.bad/.warn`），失败时展示机器码分类文案。
 - 空状态：`.comp-empty`（虚线框 + monitor 图标 + 「还没有电脑，点『添加电脑』开始」）。
-- 准备说明折叠面板：`.comp-prep` + `.comp-prep-body` + `.comp-prep-list` + `.comp-token-table`（远端令牌权限示意：只勾「电脑」列打勾、其余列空）；明确「只勾电脑=电脑专用」「给其它全不勾的普通令牌补勾电脑会变专用」。
+- 准备说明折叠面板（**使用说明卡片标准**，`docs/design/ui-spec-a2a-shared-files.md` §5.4）：`<details class="usage-card">` + `summary`（`folder` 图标 + 标题 + `.usage-card-chev`）+ `.usage-card-body` + `.comp-prep-list` + `.comp-token-table`（2026-12-31 修订：远端令牌权限示意改为只勾「API 接入」、其余列空；电脑传输并入 API 接入，不再有「电脑专用令牌」）。
 - 添加/编辑弹窗：复用 `.modal-mask`/`.modal`/`.modal-head`/`.modal-body`/`.modal-foot`；表单 `.comp-form` + `.row2`；字段标识/显示名/后端/地址/令牌（密码框，留空不改）/工作目录/启用开关；`.comp-testbox`（`.show/.ok/.bad/.warn`，未保存也可测试）；`.comp-form-error`；后端 `select` 的 P1 项 `disabled`。
 
 ### 5.2 Agent 运行电脑（P0-6，AC6/AC13）
@@ -148,8 +148,7 @@
 
 ### 5.5 令牌设置（`SystemSettings.vue`，P0-3，AC4）
 
-- 令牌表加「电脑」列：`setFlag(tok,'computer',checked)`；新建令牌加「电脑」勾选。
-- 复用 `.callout`（warn）展示合规提示：「只勾『电脑』= 电脑专用：只能用于 `/api/computer/*`，不能登录/写面板、调 `/mcp`、终端、外部接入、webhook；补勾任一其它权限位后行为与普通令牌一致；给其它全不勾的普通令牌补勾电脑会变专用」。管理员令牌不自动拥有 computer 位，勿把管理员令牌填入电脑设置。
+- **2026-12-31 修订**：电脑传输的令牌权限并入「API 接入」（详见 `docs/adr/0144`、`0146` 修订与 `docs/design/ui-spec-a2a-shared-files.md` §5.1/§5.4）。令牌表不再有「电脑」列，新建令牌不再有「电脑」勾选；使用电脑传输的令牌只勾「API 接入」（不要勾界面操作）。原「电脑专用令牌」与 `.callout` 合规提示取消。
 
 ---
 
@@ -198,7 +197,7 @@
 | P0-1 电脑注册表 | 列表卡、状态点、绑定 agent、空状态 | §5.1 `.comp-item`/`.comp-dot`/`.comp-bound`/`.comp-empty` |
 | P0-2 电脑设置页 | 四屏之①完整形态 | §5.1 全节 |
 | P0-2 添加/编辑/测试/删除 | 表单弹窗、测试成功/各失败态、删除二次确认 | §5.1 `.comp-form`/`.comp-testbox`/`ConfirmDialog` |
-| P0-3 电脑专用令牌 | 令牌表「电脑」列 + 合规提示 + 公网 http 警告 | §5.5、`.comp-notice.warn` |
+| P0-3 电脑令牌（2026-12-31 并入 API 接入） | 令牌只勾「API 接入」；公网 http 警告保留 | §5.5、`.comp-notice.warn` |
 | P0-4/P0-5 控制与文件通道 | 失败分类提示（不在界面直露协议）、产物卡片 | §2.3、§5.4 |
 | P0-6 agent 绑定电脑 | 运行电脑行、下拉、告警、列表/详情徽标 | §5.2 `.pc-bind-row`/`.pc-chip` |
 | P0-7 团队联动与可见性 | 成员胶囊/署名徽标、失败 notice | §5.3 |

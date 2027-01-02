@@ -19,7 +19,7 @@ from . import a2a, asr, llm, prices, shared
 from .agent import Agent
 from .api import build_api
 from .tasks import team_timeline_listener
-from .auth import computer_only, extract_token, has_computer
+from .auth import extract_token, has_computer
 from .assistant import AssistantManager
 from .db import Database, default_data_dir
 from .magpie import MagpieCosts
@@ -170,9 +170,9 @@ class McpSwitch:
 
 class ComputerGate:
     """Outermost guard for the computer transport (ADR 0130 §2): every
-    /api/computer/* method (GET included) needs a token with the computer bit,
-    browser Origins are refused outright, and a computer-only token may not
-    touch any other API, /mcp or the panel login check."""
+    /api/computer/* method (GET included) needs a token with API access (the
+    old `computer` bit was folded into `api` on 2026-12-31, ADR 0144/0146
+    revision), and browser Origins are refused outright."""
 
     def __init__(self, app, state: State):
         self.app = app
@@ -203,15 +203,6 @@ class ComputerGate:
                     await resp(scope, receive, send)
                     return
                 self.state.db.touch_token(row["id"])
-            else:
-                token = extract_token(headers)
-                if token:
-                    row = self.state.db.find_token(token)
-                    if row is not None and computer_only(row):
-                        resp = JSONResponse({"detail": "computer-only tokens may only call /api/computer/*",
-                                             "code": "forbidden"}, status_code=403)
-                        await resp(scope, receive, send)
-                        return
         await self.app(scope, receive, send)
 
 

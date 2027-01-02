@@ -109,7 +109,7 @@ test('Chat.vue compiles and wires AgentTreeSelect into the new-chat dialog and s
   }
 })
 
-test('new-conversation dialog layout (§8.4): independent title row, agent+model grid, 3-column switches, fold, footer', () => {
+test('new-conversation dialog layout (§8.4): independent title row, agent+model grid, two-column switches, fold, footer', () => {
   const chat = read('../src/views/Chat.vue')
   const css = read('../src/agents.css')
   const start = chat.indexOf('v-if="creating && !browsing"')
@@ -138,6 +138,10 @@ test('new-conversation dialog layout (§8.4): independent title row, agent+model
   // 5-6. 限额行、跟随默认、预设、三列开关、vision notes
   assert.match(block, /class="row limits-row"/)
   assert.match(block, /class="new-switch-grid"/)
+  // 2026-12-31: 开关恢复两列多行（不再一行三个）
+  const baseCss = read('../src/style.css')
+  assert.match(baseCss, /\.new-switch-grid \{ display: grid; grid-template-columns: repeat\(2, auto\); justify-content: center; column-gap: 14px; \}/)
+  assert.doesNotMatch(css, /\.ag-newchat \.new-switch-grid \{[^}]*repeat\(3/)
   assert.match(block, /form\.switches\.vision[\s\S]*?vision-notes/)
   // 7. Agent 完整配置折叠成一行 details，远程不出现
   assert.match(block, /<details v-else-if="dialogAgentFoldCount" class="agent-fold ag-newchat-fold">[\s\S]*?chat\.agentConfigFold[\s\S]*?<AgentConfigCard/)
@@ -147,25 +151,25 @@ test('new-conversation dialog layout (§8.4): independent title row, agent+model
 
   // 布局常量与响应式（720 高视口 = 672px 内，内容约 540px；只在展开配置时正文区滚动）
   assert.match(css, /\.modal\.ag-newchat \{[^}]*max-width: 600px[^}]*padding: 20px 22px[^}]*display: flex; flex-direction: column; max-height: calc\(100vh - 48px\); overflow: hidden;/)
-  assert.match(css, /\.ag-newchat h2 \{[^}]*font-size: 18px[^}]*margin: 0 0 12px/)
+  assert.match(css, /\.ag-newchat h2 \{[^}]*font-size: 18px[^}]*margin: 0 0 10px/)
   assert.match(css, /\.ag-newchat-body \{[^}]*flex: 1 1 auto; min-height: 0; overflow-y: auto/)
   assert.match(css, /\.ag-newchat-grid \{[^}]*grid-template-columns: minmax\(0, 1fr\) minmax\(0, 2fr\); gap: 12px/)
-  assert.match(css, /\.ag-newchat \.new-switch-grid \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); column-gap: 12px/)
   assert.match(css, /\.ag-newchat-foot \{[^}]*flex: none; margin-top: 12px; padding-top: 10px; border-top: 1px solid var\(--border\)/)
   assert.match(css, /\.ag-newchat-foot-err \{[^}]*overflow: hidden; text-overflow: ellipsis; white-space: nowrap/)
-  assert.match(css, /@media \(max-width: 640px\) \{[\s\S]*?\.modal\.ag-newchat \{ max-height: calc\(100vh - 24px\); \}[\s\S]*?\.ag-newchat-grid \{ grid-template-columns: 1fr; \}[\s\S]*?\.ag-newchat \.new-switch-grid \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/)
-  // 720px 视口高度预算（UI 规范 §8.4）：标题/目录/标题/Agent+模型/限额/预设/开关/配置/页脚 + 间距 ≈ 540 ≤ 672
-  const budget = { title: 34, cwd: 50, name: 50, agentModel: 58, limits: 100, presets: 26, switches: 84, fold: 32, foot: 48, gaps: 60 }
+  assert.match(css, /@media \(max-width: 640px\) \{[\s\S]*?\.modal\.ag-newchat \{ max-height: calc\(100vh - 24px\); \}[\s\S]*?\.ag-newchat-grid \{ grid-template-columns: 1fr; \}[\s\S]*?\.ag-newchat \.new-switch-grid \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); justify-content: stretch; \}/)
+  // 720px 视口高度预算（UI 规范 §8.4）：标题/目录/标题/Agent+模型/限额/预设/两列六行开关/配置/页脚 + 间距 ≈ 626 ≤ 672
+  const budget = { title: 34, cwd: 50, name: 50, agentModel: 58, limits: 100, presets: 26, switches: 168, fold: 32, foot: 48, gaps: 60 }
   const total = Object.values(budget).reduce((a, b) => a + b, 0)
   assert.ok(total <= 720 - 48, `new-chat dialog budget ${total}px fits 672px at 720-high viewport`)
 })
 
-test('new-switch-grid base CSS: three columns, single-line ellipsis, wide spans all columns', () => {
+test('new-switch-grid base CSS: two columns multi-row (restored 2026-12-31), wide spans all columns', () => {
   const style = read('../src/style.css')
-  assert.match(style, /\.new-switch-grid \{ display: grid; grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); column-gap: 12px; row-gap: 0; justify-content: stretch; \}/)
-  assert.match(style, /\.new-switch-grid \.switch-row \{[^}]*min-width: 0; white-space: nowrap; \}/)
-  assert.match(style, /\.new-switch-grid \.switch-row > span \{[^}]*overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/)
+  assert.match(style, /\.new-switch-grid \{ display: grid; grid-template-columns: repeat\(2, auto\); justify-content: center; column-gap: 14px; \}/)
+  assert.match(style, /\.new-switch-grid \.switch-row \{ padding: 6px 0; align-items: center; \}/)
+  assert.match(style, /\.new-switch-grid \.switch-row > span \{ display: inline; line-height: 1\.4; \}/)
   assert.match(style, /\.new-switch-grid \.switch-row\.wide \{ grid-column: 1 \/ -1; \}/)
+  assert.doesNotMatch(style, /\.new-switch-grid \{[^}]*repeat\(3/)
   // 会话设置弹窗的开关仍是 2 列
   assert.match(style, /\.tune-switch-grid \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/)
 })

@@ -259,31 +259,9 @@
 .comp-empty p { margin: 0; max-width: 420px; font-size: 13px; line-height: 1.6; }
 .comp-loading { margin: 24px 0; text-align: center; color: var(--muted); font-size: 13px; }
 
-/* --- 远端准备说明（折叠面板） --- */
-.comp-prep {
-  margin-top: 18px; border: 1px solid var(--comp-line); border-radius: var(--comp-panel-radius);
-  background: var(--comp-surface); box-shadow: var(--comp-shadow-card); overflow: hidden;
-}
-.comp-prep summary {
-  list-style: none; display: flex; align-items: center; gap: 9px; padding: 13px 16px;
-  cursor: pointer; font-size: 13px; font-weight: 550; color: var(--text); user-select: none;
-  transition: background var(--comp-motion);
-}
-.comp-prep summary::-webkit-details-marker { display: none; }
-.comp-prep summary:hover { background: var(--comp-surface-subtle); }
-.comp-prep summary:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
-.comp-prep summary .ui-icon { color: var(--muted); flex: none; }
-.comp-prep-chev {
-  margin-left: auto; width: 8px; height: 8px; flex: none;
-  border-right: 1.8px solid var(--muted); border-bottom: 1.8px solid var(--muted);
-  transform: rotate(45deg); transition: transform var(--comp-motion);
-}
-.comp-prep[open] .comp-prep-chev { transform: rotate(-135deg); }
-.comp-prep-body { padding: 4px 16px 16px; border-top: 1px solid var(--comp-line); }
-.comp-prep-body .small, .comp-prep-body .hint { font-size: 12.5px; line-height: 1.6; }
+/* --- 远端准备说明（使用说明卡片 .usage-card，标准样式在 style.css，2026-12-31） --- */
 .comp-prep-list { margin: 10px 0 0; padding-left: 20px; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
 .comp-prep-list li { margin: 4px 0; }
-.comp-prep code { background: var(--secondary); padding: 1px 5px; border-radius: 4px; color: var(--text); }
 .comp-token-table {
   margin-top: 12px; border: 1px solid var(--comp-line); border-radius: 10px;
   overflow: hidden; font-size: 12.5px; background: var(--card);
@@ -432,7 +410,7 @@
 /* --- 减少动效 --- */
 @media (prefers-reduced-motion: reduce) {
   .comp-item, .comp-page .comp-switch input[type="checkbox"], .comp-page .comp-switch input[type="checkbox"]::after,
-  .comp-prep summary, .comp-prep-chev { transition: none; }
+  .usage-card > summary, .usage-card-chev { transition: none; }
 }
 
 /* 电脑后端模型选择（ADR 0135）。 */

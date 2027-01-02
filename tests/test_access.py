@@ -11,7 +11,7 @@ from starlette.testclient import TestClient
 
 from mrouteagent import access
 from mrouteagent.app import State, create_app
-from mrouteagent.auth import computer_only, hash_token
+from mrouteagent.auth import hash_token
 from mrouteagent.db import Database
 
 
@@ -88,8 +88,9 @@ def test_migration_with_switch_on_and_idempotency(tmp_path):
     db.close()
 
 
-def test_migration_keeps_legacy_computer_only_tokens_computer_only(tmp_path):
-    """security-a2a-shared-files-design risk 1 + W5 HTTP-level assertions."""
+def test_migration_folds_legacy_computer_tokens_into_api_access(tmp_path):
+    """2026-12-31 (ADR 0144/0146 revision): the legacy computer bit folds into
+    api; the old computer-only token keeps panel=0 and still works on /api/computer/*."""
     path = tmp_path / "old.db"
     _old_db(path, api_enabled=True, tokens=[
         {"name": "pc", "computer": True},
@@ -97,16 +98,16 @@ def test_migration_keeps_legacy_computer_only_tokens_computer_only(tmp_path):
     ])
     db = Database(path)
     pc = next(t for t in db.list_tokens() if t["name"] == "pc")
-    assert pc["panel"] == 0 and computer_only(pc)
+    assert pc["panel"] == 0 and pc["api"] == 1
+    assert db.has_setting("computer_api_merged")
     assert db.get_setting("api_enabled") is True
     db.close()
-    # W5: after migration the old computer-only token still works on /api/computer/*
-    # and is refused by ComputerGate on every other /api write.
     state = State(path)
     headers = {"Authorization": "Bearer nat_pc"}
     with TestClient(create_app(state)) as c:
         hello = c.get("/api/computer/hello", headers=headers)
         assert hello.status_code == 200, hello.text
+        # panel writes stay refused for the old computer-only token (panel=0)
         for method, url, body in (
             ("post", "/api/sessions", {"cwd": str(tmp_path)}),
             ("put", "/api/settings", {"max_concurrency": 2}),
@@ -114,7 +115,49 @@ def test_migration_keeps_legacy_computer_only_tokens_computer_only(tmp_path):
         ):
             r = c.request(method.upper(), url, headers=headers, json=body)
             assert r.status_code == 403, (url, r.status_code, r.text[:200])
-            assert r.json()["detail"] == "computer-only tokens may only call /api/computer/*"
+            assert r.json().get("code") == "panel_forbidden", r.text[:200]
+        # ... but it is now an API-access token: the integration entry lets it through the gate
+        r = c.post("/api/integrations/messages", json={}, headers=headers)
+        assert r.status_code != 403, (r.status_code, r.text[:200])
+    state.db.close()
+
+
+def test_migration_computer_into_api_runs_once_and_computer_transport_uses_api(tmp_path):
+    path = tmp_path / "d.db"
+    s = State(path)
+    old = s.db.create_token("pc-old", api=False, panel=False)
+    s.db.execute("UPDATE tokens SET computer = 1 WHERE id = ?", (old["id"],))
+    s.db.close()
+    db = Database(path)
+    row = db.one("SELECT * FROM tokens WHERE name = 'pc-old'")
+    assert row["api"] == 1 and row["panel"] == 0
+    assert db.has_setting("computer_api_merged")
+    # the stamp makes it one-shot: turning api off by hand stays off after a restart
+    db.execute("UPDATE tokens SET api = 0 WHERE id = ?", (row["id"],))
+    db.close()
+    db = Database(path)
+    assert db.one("SELECT api FROM tokens WHERE id = ?", (row["id"],))["api"] == 0
+    db.close()
+    # HTTP matrix: api bit opens /api/computer/*; a plain token is refused there
+    state = State(tmp_path / "h.db")
+    api_only = state.db.create_token("api-only", api=True, panel=False)
+    plain = state.db.create_token("plain")
+    with TestClient(create_app(state)) as c:
+        ok = c.get("/api/computer/hello", headers={"Authorization": f"Bearer {api_only['token']}"})
+        assert ok.status_code == 200, ok.text
+        # browser Origin is still refused on the computer transport
+        assert c.get("/api/computer/hello", headers={"Authorization": f"Bearer {api_only['token']}",
+                                                    "Origin": "http://evil.example"}).status_code == 403
+        denied = c.get("/api/computer/hello", headers={"Authorization": f"Bearer {plain['token']}"})
+        assert denied.status_code == 403
+        # no panel bit: panel writes are still blocked, API entries are not
+        assert c.post("/api/sessions", json={"cwd": str(tmp_path)},
+                      headers={"Authorization": f"Bearer {api_only['token']}"}).status_code == 403
+        # an API-only token cannot even check in (no panel); the panel token sees no `computer` key
+        assert c.post("/api/auth/check", headers={"Authorization": f"Bearer {api_only['token']}"}).status_code == 403
+        check = c.post("/api/auth/check",
+                       headers={"Authorization": f"Bearer {state.db.new_default_token}"}).json()
+        assert check["panel"] is True and "computer" not in check and "api" in check
     state.db.close()
 
 
@@ -201,8 +244,11 @@ def test_panel_permission_and_api_entry_matrix(state, tmp_path):
         concrete = path.replace("{task_id}", "rcpt_missing").replace("{tid}", "1")
         concrete = concrete.replace("{session_id}", "s_x").replace("{id}", "x")
         response = c.request(method, concrete)
-        if access.is_api_entry_path(method, "/api" + path.replace("{task_id}", "x").replace("{session_id}", "x")
-                                    .replace("{tid}", "x").replace("{id}", "x")):
+        if path.startswith("/api/computer/"):
+            # 2026-12-31: the computer transport is an API entrance gated by `api`
+            assert response.status_code != 403, (method, path, response.status_code)
+        elif access.is_api_entry_path(method, "/api" + path.replace("{task_id}", "x").replace("{session_id}", "x")
+                                      .replace("{tid}", "x").replace("{id}", "x")):
             assert response.status_code != 403, (method, path, response.status_code)
         else:
             assert response.status_code == 403, (method, path, response.status_code)
@@ -231,6 +277,14 @@ def test_token_rules_and_legacy_names(state):
     # last administrator cannot step down (a second admin was created above)
     admin.put(f"/api/tokens/{r.json()['id']}", json={"admin": False, "panel": True})
     assert admin.put(f"/api/tokens/{default['id']}", json={"admin": False, "panel": False}).status_code == 400
+    # 2026-12-31: `computer` is only a legacy name for `api`; responses never carry it
+    pc = admin.post("/api/tokens", json={"name": "pc-legacy", "computer": True}).json()
+    assert pc["api"] is True and pc["panel"] is True and "computer" not in pc
+    assert admin.post("/api/tokens", json={"name": "pc-off", "computer": False}).json()["api"] is False
+    off = admin.put(f"/api/tokens/{pc['id']}", json={"computer": False}).json()["token"]
+    assert off["api"] is False and "computer" not in off
+    check = admin.post("/api/auth/check").json()
+    assert "computer" not in check and check["panel"] is True
 
 
 def test_retired_settings_and_new_settings(state):
@@ -350,16 +404,18 @@ async def test_verify_public_url_a2a_main_false_uses_system_custom_agent(state, 
     assert f"{url}/.well-known/agent-card.json" not in seen
 
 
-def test_create_token_explicit_panel_with_computer_stays_panel(state):
+def test_create_token_computer_alias_folds_into_api(state):
     admin = _make_panel(state)
     both = admin.post("/api/tokens", json={"name": "both", "panel": True, "computer": True})
     assert both.status_code == 200
     body = both.json()
-    assert body["panel"] is True and body["computer"] is True
+    assert body["api"] is True and body["panel"] is True and "computer" not in body
+    # 2026-12-31: no computer-only lock any more — a token asking only for the legacy
+    # computer bit is a normal API-access token (panel stays on by default)
     pc = admin.post("/api/tokens", json={"name": "pc", "computer": True}).json()
-    assert pc["panel"] is False and pc["computer"] is True
+    assert pc["api"] is True and pc["panel"] is True and "computer" not in pc
     plain = admin.post("/api/tokens", json={"name": "plain"}).json()
-    assert plain["panel"] is True
+    assert plain["panel"] is True and plain["api"] is False
 
 
 def test_public_url_verify_ping_and_card(state, tmp_path):

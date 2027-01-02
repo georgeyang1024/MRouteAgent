@@ -327,9 +327,9 @@
   max-width: 600px; width: calc(100vw - 32px); padding: 20px 22px;
   display: flex; flex-direction: column; max-height: calc(100vh - 48px); overflow: hidden;
 }
-.ag-newchat h2 { flex: none; font-size: 18px; font-weight: 600; margin: 0 0 12px; }
+.ag-newchat h2 { flex: none; font-size: 18px; font-weight: 600; margin: 0 0 10px; }
 .ag-newchat-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-.ag-newchat .field { margin-bottom: 10px; }
+.ag-newchat .field { margin-bottom: 8px; }
 .ag-newchat .field > span { margin-bottom: 4px; }
 .ag-newchat .ag-newchat-cwd { flex-wrap: nowrap; margin: 0; }
 .ag-newchat-grid {
@@ -340,11 +340,11 @@
 .ag-newchat-err { margin: 4px 0 0; }
 .ag-newchat-model-hint { margin: 3px 0 0; }
 .ag-newchat-note { margin: 0 0 6px; }
-.ag-newchat .limits-row { margin-bottom: 6px; }
+.ag-newchat .limits-row { margin-bottom: 4px; }
 .ag-newchat .limits-follow { margin: 6px 0 8px; }
-.ag-newchat .preset-row { flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
-.ag-newchat .new-switch-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 0; }
-.ag-newchat .new-switch-grid .switch-row { padding: 5px 0; overflow: hidden; }
+.ag-newchat .preset-row { flex-wrap: wrap; gap: 6px; margin: 0 0 4px; }
+/* 开关两列多行（2026-12-31 改回原样式）：基础规则在 style.css，这里不再覆盖列数 */
+.ag-newchat .new-switch-grid .switch-row { padding: 4px 0; overflow: hidden; }
 .ag-newchat .vision-notes { margin: 4px 0 6px; }
 .ag-newchat .ag-newchat-fold { margin: 0 0 10px; padding: 0; }
 .ag-newchat .ag-newchat-fold > summary { font-size: 12.5px; }
@@ -354,5 +354,6 @@
 @media (max-width: 640px) {
   .modal.ag-newchat { max-height: calc(100vh - 24px); }
   .ag-newchat-grid { grid-template-columns: 1fr; }
-  .ag-newchat .new-switch-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ag-newchat .new-switch-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); justify-content: stretch; }
+  .ag-newchat .new-switch-grid .switch-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }

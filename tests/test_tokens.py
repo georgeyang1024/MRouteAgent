@@ -124,11 +124,11 @@ def test_auth_check_tells_the_panel_whether_a_token_is_valid(state):
     token = state.db.list_tokens()[0]["token"]
     r = c.post("/api/auth/check", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200 and r.json() == {"ok": True, "admin": True, "terminal": True,
-                                                 "computer": False, "panel": True, "api": False}
+                                                 "panel": True, "api": False}
     plain = state.db.create_token("plain")["token"]
     r = c.post("/api/auth/check", headers={"Authorization": f"Bearer {plain}"})
     assert r.json() == {"ok": True, "admin": False, "terminal": False,
-                        "computer": False, "panel": True, "api": False}
+                        "panel": True, "api": False}
 
 
 def test_an_old_database_makes_its_oldest_token_the_administrator(tmp_path):

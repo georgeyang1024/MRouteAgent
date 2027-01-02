@@ -500,3 +500,21 @@
   - 其余 Windows 环境固有失败（`test_changes_split` CRLF/只读 `.git`、`test_tokens` 权限位、`test_computer_backends` >150s、`test_features`/`test_generate*`/`test_scratch`/`test_winproc`）均在基线 `d23c907` 复现，非本轮回归。
 - **未验证（环境限制，交付前需在有环境的机器补齐）**：18730 容器端到端（本机 Docker daemon 未运行）；8730 备份/迁移/瞬态重启与反向代理下 `public-url/verify` 实测；`pip-audit`（a2a-sdk 依赖面）；真实浏览器 720px/树弹层/预览层走查；TUI 测试（`textual` 未装，仅代码与纯函数核对）；Linux 全量基线（本机全量运行超时，仅分文件定向）。
 - **安全清单**：`docs/security/security-a2a-shared-files-design.md` 末尾已补「交付检查（本机可验证部分）」逐条打勾。
+
+## 13. 评审返工（2026-12-31/2027-01-02，版本仍 0.8.0）
+
+**老板逐条意见与落实：**
+
+1. **新建对话弹窗开关恢复两列多行**（ADR 0148、UI 规范 §8.4、spec 0142 修订）：`style.css` 的 `.new-switch-grid` 改回 `repeat(2, auto)` 居中两列（原旧样式），`agents.css` 去掉三列覆盖，`.ag-newchat` 字段间距 8px / 开关行 padding 4px 0 / 标题间距 10px，两列六行在 1280×720 视口实测 `bodyScroll == bodyClient (529)`、弹窗高 663px ≤ 672px，无内部滚动条。
+2. **顶栏「智能体」排在「模型设置」前面**：实测 0.8.0 顶栏为「对话 / 智能体 / 接入 / 记忆 / 统计 / 模型设置 / 系统设置」（`App.vue` tabs 顺序与 i18n 已如此）；ADR 0144 第 6 节残留的「排在模型设置后面」旧文字按 ADR 0145 修订改正，前端测试 `frontend/tests/uiTweaks.test.js` 钉住顺序。
+3. **「添加远程 Agent」弹窗对齐**（UI 规范 §12.2、spec 0149 修订）：首行改为**图标在前**（72px 定宽列）+ 名字在后，与 Agent 编辑弹窗首行同构；协议改为独立 `.proto-options` 单选组（选项只写 `1.0` / `0.3.0`，圆圈与文字垂直居中），`.agent-dialog` 不再把 radio/checkbox 撑成 `width:100%`，字段内 `.hint` / `.error-text` 不再被 `.field > span` 覆盖字号与颜色；补齐 `remoteAgent.form.*` 缺失的原因码文案（empty/chars/fragment/query/scheme/credentials/host，中英成对），不再显示原始 i18n key。
+4. **电脑接入并入 API 接入**（ADR 0144/0146/0130 修订、spec 0142 §2/§1 修订）：取消 `computer` 勾选项与「电脑专用令牌」；`/api/computer/*` 改由令牌的 `api` 位放行（仍拒绝 `Origin`、仍需有效令牌）；`/api/tokens` 仍接受旧名 `computer`/`external`/`webhook`/`a2a` 并进 `api`，响应与 `/api/auth/check` 不再输出 `computer`；一次性迁移 `_migrate_computer_into_api`（`computer=1 AND api=0 → api=1`，标记 `computer_api_merged`，记警告）；`computers.ensure_self_token` 改为创建 `api=1, panel=0` 的受管令牌；系统配置访问令牌表去掉「电脑」列与新建行「电脑」勾选，去掉 `tokenComputerOnlyHint` 提示；电脑设置「远程电脑准备说明」与相关文案改为只勾「API 接入」（不勾界面操作）。
+5. **令牌功能说明 + 「使用说明卡片」标准**（UI 规范 §5.4、ADR 0146 修订）：`style.css` 新增 `.usage-card` 标准类（`details` 默认收起、`summary` 文件夹图标 + 标题 + `.usage-card-chev` 箭头、`.usage-card-body`）；电脑设置「远程电脑准备说明」改用同一套类；系统配置访问令牌卡片内新增默认收起的「令牌功能说明」卡片（展开逐条说明界面操作 / 管理员 / API 接入 / 终端与令牌只显示一次、旧电脑勾选迁移）。
+
+**验证（本机 Windows / 部署后的 WSL 8731）：**
+
+- 前端：`node --test` **336 passed / 0 failed**（新增 `uiTweaks.test.js` 4 条；更新 `agentTreeUi.test.js` / `settingsTokens.test.js`）。
+- 后端：`tests/test_access.py` 14 passed；`tests/test_tokens.py` + `tests/test_computer_transport.py` 18 passed / 1 条既有 Windows 权限位失败；`test_remote_agents + test_a2a + test_a2a_custom + test_assistant + test_integrations + test_slot_agent + test_agents + test_agents_api + test_dx_agent` **215 passed**；`test_computers`/`test_computer_files`/`test_tasks_remote` 同批通过（仅基线环境失败）。
+- 部署后 Playwright（Edge headless，1280×720）核对：顶栏顺序正确；新建对话 6 行×2 列、无滚动；远程 Agent 弹窗图标（y=116,h=35）与名称（y=116）顶对齐、协议 radio 13px 垂直居中、标签顺序「图标→Agent 名→…→A2A 协议→…」、无原始 key；访问令牌表头无「电脑」、新建勾选无「电脑」；「令牌功能说明」与「远端电脑准备说明」均默认收起、点击展开、正文正常。
+- 部署：WSL 8731 重新部署（`deploy-20270102-115352.log`，退出码 0），`/api/meta` version 0.8.0。迁移把受管令牌 `local-computers`（原 computer=1）并入 `api=1` → `api_enabled` 变为 true（接入页/A2A 入口随「API 接入」开关打开，符合合并语义）；该令牌仍 `panel=0`。`/api/auth/check` 返回 `{ok, admin, terminal, panel, api}`（不再有 `computer`）。
+- 未在本机完成：18730 容器与 8730 部署（环境限制同 §12）。

@@ -852,6 +852,40 @@ class Database:
                 )
                 self._conn.execute("UPDATE tasks SET session_id = ? WHERE id = ?", (sid, t["id"]))
         self._migrate_a2a_shared_files()
+        self._migrate_computer_into_api()
+
+    def _migrate_computer_into_api(self) -> None:
+        """One-shot migration (2026-12-31, ADR 0144/0146 revision): fold the old
+        `computer` token bit into `api`. Existing computer tokens get api=1 (so
+        remote computers keep working) and keep their panel value (legacy
+        computer-only tokens still have panel=0); the old column stays in the
+        table for downgrade and is no longer read or written."""
+        token_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tokens)")}
+        if not token_cols or "api" not in token_cols or "computer" not in token_cols:
+            return
+        settings_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(settings)")}
+        if settings_cols and self._conn.execute(
+                "SELECT 1 FROM settings WHERE key = 'computer_api_merged'").fetchone():
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if settings_cols and self._conn.execute(
+                    "SELECT 1 FROM settings WHERE key = 'computer_api_merged'").fetchone():
+                self._conn.execute("COMMIT")
+                return
+            names = [r["name"] for r in self._conn.execute(
+                "SELECT name FROM tokens WHERE computer = 1 AND api = 0 ORDER BY id")]
+            if names:
+                self._conn.execute("UPDATE tokens SET api = 1 WHERE computer = 1 AND api = 0")
+                log.warning("旧「电脑」权限已并入「API 接入」：这些令牌现在可调接入、值守 webhook、A2A 与电脑传输：%s",
+                            ", ".join(names))
+            if settings_cols:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES('computer_api_merged', '1')")
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def _migrate_a2a_shared_files(self) -> None:
         """One-shot migration for A2A / shared files / token api+panel (ADR 0144–0146).
@@ -1081,28 +1115,23 @@ class Database:
     def create_token(self, name: str, api: bool = False, admin: bool = False,
                      terminal: bool | None = None, panel: bool = True,
                      computer: bool = False, external: bool = False,
-                     webhook: bool = False, explicit_panel: bool = False) -> dict:
+                     webhook: bool = False) -> dict:
         """A new token. `terminal` left out follows `admin`; `panel` is on by
-        default (ADR 0144–0146). Old names are accepted for callers and folded
-        into `api`. `explicit_panel` marks a caller that named `panel` on
-        purpose: an explicit panel+computer request keeps panel on."""
+        default (ADR 0144–0146). Old names — including `computer`, folded into
+        `api` on 2026-12-31 — are accepted for callers and merged into `api`;
+        the legacy `computer` column is no longer written."""
         value = new_token()
         now = time.time()
         name = name.strip()[:60] or "default"
         terminal = admin if terminal is None else terminal
-        api = bool(api or external or webhook)
-        # Only `computer` requested: keep the ADR 0130 computer-only lock
-        # (security-a2a-shared-files-design risk 2). An explicit panel request
-        # (ADR 0146) is not flipped off.
-        if panel is True and not explicit_panel and not any((api, admin, terminal)) and computer:
-            panel = False
+        api = bool(api or external or webhook or computer)
         panel = True if admin else bool(panel)
         terminal = bool(terminal) if panel else False
         self.execute(
-            "INSERT INTO tokens(name, token, token_hash, prefix, created_at, api, admin, terminal, panel, computer) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tokens(name, token, token_hash, prefix, created_at, api, admin, terminal, panel) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (name, value, hash_token(value), value[:12], now, int(api), int(bool(admin)),
-             int(terminal), int(panel), int(bool(computer))),
+             int(terminal), int(panel)),
         )
         row = self.one("SELECT * FROM tokens WHERE token_hash = ?", (hash_token(value),))
         out = dict(row)
@@ -1124,23 +1153,20 @@ class Database:
             if admin is False and row["admin"] and self._admin_count() <= 1:
                 raise LastAdminError("the last administrator token must stay an administrator; "
                                      "make another token administrator first")
-            if api is None and (external is not None or webhook is not None):
+            if api is None and (external is not None or webhook is not None or computer is not None):
+                # Legacy names (computer included, 2026-12-31) fold into `api`.
                 api = bool((row.get("api") if external is None else external)
-                           or (row.get("api") if webhook is None else webhook))
+                           or (row.get("api") if webhook is None else webhook)
+                           or (row.get("api") if computer is None else computer))
             changes = {k: int(bool(v)) for k, v in
                        (("api", api), ("admin", admin), ("terminal", terminal),
-                        ("panel", panel), ("computer", computer)) if v is not None}
+                        ("panel", panel)) if v is not None}
             if panel is False:
                 changes["terminal"] = 0
             if admin:
                 changes["panel"] = 1
                 if terminal is None:
                     changes.setdefault("terminal", 1)
-            # Adding `computer` to a plain token makes it computer-only (ADR 0130).
-            if ("computer" in changes and changes["computer"] and "panel" not in changes
-                    and not changes.get("api") and not changes.get("admin") and not changes.get("terminal")
-                    and not any(row.get(k) for k in ("api", "admin", "terminal"))):
-                changes["panel"] = 0
             if changes:
                 sets = ", ".join(f"{k} = ?" for k in changes)
                 self.execute(f"UPDATE tokens SET {sets} WHERE id = ?", (*changes.values(), token_id))

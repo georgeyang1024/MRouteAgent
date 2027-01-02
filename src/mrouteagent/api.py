@@ -557,7 +557,7 @@ class TokenIn(BaseModel):
     panel: bool = True  # 界面操作（默认勾着，ADR 0146）
     admin: bool = False  # may manage the tokens (ADR 0061)
     terminal: bool | None = None  # may use the web terminal (ADR 0062); left out it follows admin
-    computer: bool = False  # may call the computer transport endpoints (ADR 0130)
+    computer: bool | None = None  # 旧名：2026-12-31 起并入 api（ADR 0144/0146 修订），不再有独立的电脑权限
     # 旧名收下并按「或」合并进 api；响应不再输出
     external: bool | None = None
     webhook: bool | None = None
@@ -3803,24 +3803,23 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         middleware, and the login box shows that it is API-only."""
         row = db.find_token(extract_token(request.headers)) or {}
         return {"ok": True, "admin": bool(row.get("admin")), "terminal": bool(row.get("terminal")),
-                "computer": bool(row.get("computer")), "panel": bool(row.get("panel")),
-                "api": bool(row.get("api"))}
+                "panel": bool(row.get("panel")), "api": bool(row.get("api"))}
 
     def _token_out(t: dict) -> dict:
         out = {"id": t["id"], "name": t["name"], "prefix": t["prefix"],
                "created_at": t["created_at"], "last_used_at": t["last_used_at"],
                "api": bool(t.get("api")), "panel": bool(t.get("panel")),
-               "admin": bool(t.get("admin")), "terminal": bool(t.get("terminal")),
-               "computer": bool(t.get("computer"))}
+               "admin": bool(t.get("admin")), "terminal": bool(t.get("terminal"))}
         if t.get("token"):
             out["token"] = t["token"]  # stored in plain text, so the panel can copy it again
         return out
 
     def _api_from_body(body) -> bool | None:
-        """Fold legacy external/webhook/a2a names into `api` (spec §2)."""
+        """Fold legacy external/webhook/a2a names into `api` (spec §2).
+        2026-12-31: `computer` is a legacy name for `api` as well (ADR 0144/0146 revision)."""
         if body.api is not None:
             return bool(body.api)
-        legacy = [bool(v) for v in (body.external, body.webhook, body.a2a) if v is not None]
+        legacy = [bool(v) for v in (body.external, body.webhook, body.a2a, body.computer) if v is not None]
         return any(legacy) if legacy else None
 
     def _check_token_permissions(body, *, creating: bool, current=None) -> tuple[bool, bool | None, bool | None]:
@@ -3846,10 +3845,6 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
             panel = True
         if creating and admin and terminal is None:
             terminal = True
-        explicit_panel = "panel" in getattr(body, "model_fields_set", set())
-        if creating and not explicit_panel and panel is True \
-                and not any((api, admin, terminal)) and body.computer:
-            panel = False
         return api, panel, terminal
 
     def _a2a_readonly(session_id: str) -> None:
@@ -3910,8 +3905,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         _admin(request)
         api, panel, terminal = _check_token_permissions(body, creating=True)
         out = db.create_token(body.name, api=bool(api), panel=bool(panel),
-                              admin=bool(body.admin), terminal=terminal, computer=body.computer,
-                              explicit_panel="panel" in body.model_fields_set)
+                              admin=bool(body.admin), terminal=terminal)
         return {**_token_out(out), "token": out["token"]}
 
     # Async: taking the terminal away drops that token's terminal connections,
@@ -3926,7 +3920,7 @@ def build_api(state: Any, allowed_origins: Iterable[str] = ()) -> FastAPI:
         api, panel, terminal = _check_token_permissions(body, creating=False, current=current)
         try:
             row = db.update_token(tid, api=api, panel=panel, admin=body.admin,
-                                  terminal=terminal, computer=body.computer)
+                                  terminal=terminal)
         except LastAdminError as e:
             raise HTTPException(400, str(e)) from None
         if row is None:

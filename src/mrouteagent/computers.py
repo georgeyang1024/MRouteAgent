@@ -57,18 +57,18 @@ SELF_TOKEN_NAME = "local-computers"
 
 
 def ensure_self_token(db) -> str:
-    """The managed computer-only token for records that target this service.
+    """The managed API-only token for records that target this service.
 
     Self-target computers (ADR 0135) do not ask the user to paste a token: the
-    service keeps one dedicated computer-only token, reused across records.
+    service keeps one dedicated API-only token, reused across records.
     """
     row = db.one(
-        "SELECT id, token FROM tokens WHERE name = ? AND computer = 1 AND admin = 0 "
-        "AND api = 0 AND panel = 0 AND terminal = 0 ORDER BY id LIMIT 1",
+        "SELECT id, token FROM tokens WHERE name = ? AND admin = 0 "
+        "AND api = 1 AND panel = 0 AND terminal = 0 ORDER BY id LIMIT 1",
         (SELF_TOKEN_NAME,))
     if row is not None and row.get("token"):
         return str(row["token"])
-    return str(db.create_token(SELF_TOKEN_NAME, computer=True)["token"])
+    return str(db.create_token(SELF_TOKEN_NAME, api=True, panel=False)["token"])
 
 
 def _clean_target(value: Any) -> str:
@@ -488,7 +488,7 @@ def record_dispatch_result(db, computer_id: str, code: str) -> None:
         "unreachable": ("offline", "不可达"),
         "timeout": ("offline", "超时"),
         "unauthorized": ("unauthorized", "令牌无效或已失效"),
-        "forbidden": ("unauthorized", "令牌缺少「电脑」权限"),
+        "forbidden": ("unauthorized", "令牌缺少「API 接入」权限"),
         "incompatible": ("incompatible", "不兼容"),
         "workdir": ("error", "远程工作目录不可用"),
     }
@@ -517,7 +517,7 @@ def error_text(computer: dict | None, code: str, detail: str = "", fallback_id: 
     if code == "unauthorized":
         return f"电脑「{name}」认证失败：令牌无效或已失效"
     if code == "forbidden":
-        return f"电脑「{name}」拒绝接入：令牌缺少「电脑」权限"
+        return f"电脑「{name}」拒绝接入：令牌缺少「API 接入」权限"
     if code == "incompatible":
         return f"电脑「{name}」不兼容" + (f"：{detail}" if detail else "：缺少电脑传输能力")
     if code == "workdir":
@@ -641,7 +641,7 @@ async def test_connection(db, *, url: str, token: str, workdir: str, backend: st
         if code == "unauthorized":
             message = "令牌无效或已失效"
         elif code == "forbidden":
-            message = "令牌缺少「电脑」权限"
+            message = "令牌缺少「API 接入」权限"
         elif code == "timeout":
             message = "连接超时"
         elif code == "incompatible":
@@ -692,7 +692,7 @@ async def probe_backends(db, *, url: str, token: str, http=None) -> dict:
             if code == "unauthorized":
                 message = "令牌无效或已失效"
             elif code == "forbidden":
-                message = "令牌缺少「电脑」权限"
+                message = "令牌缺少「API 接入」权限"
             elif code == "timeout":
                 message = "连接超时"
             elif code == "incompatible":
@@ -724,7 +724,7 @@ async def fetch_models(db, *, url: str, token: str, backend: str = "mrouteagent"
             if code == "unauthorized":
                 message = "令牌无效或已失效"
             elif code == "forbidden":
-                message = "令牌缺少「电脑」权限"
+                message = "令牌缺少「API 接入」权限"
             elif code == "timeout":
                 message = "连接超时"
             elif code == "incompatible":
